@@ -42,7 +42,7 @@ inotion paths
 ## برد HTML
 
 ```bash
-inotion board --theme light -o ./board.html --open
+inotion board --board-theme light -o ./board.html --open
 ```
 
 ## Google Calendar
