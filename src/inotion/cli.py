@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import os
+import webbrowser
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -11,7 +13,16 @@ from inotion import __version__
 from inotion.calendar_google import connect_calendar, create_event, get_calendar_service, revoke_local_token
 from inotion.paths import client_secret_path, config_dir, db_path, default_timezone, google_token_path
 from inotion.repository import Repository
-from inotion.ui import console, hint_line, success, task_detail_panel, tasks_table, welcome_panel
+from inotion.board_html import render_board
+from inotion.ui import (
+    console,
+    hint_line,
+    success,
+    tags_table_styles,
+    task_detail_panel,
+    tasks_table,
+    welcome_panel,
+)
 from inotion.util_dt import parse_local_datetime
 
 app = typer.Typer(
@@ -25,7 +36,19 @@ def _repo() -> Repository:
 
 
 @app.callback(invoke_without_command=True)
-def _default(ctx: typer.Context) -> None:
+def _default(
+    ctx: typer.Context,
+    theme: Optional[str] = typer.Option(
+        None,
+        "--theme",
+        help="تم ترمینال dark|light (قبل از ساب‌کامند، مثال: inotion --theme light list)",
+    ),
+) -> None:
+    if theme is not None:
+        t = theme.lower().strip()
+        if t not in ("dark", "light"):
+            raise typer.BadParameter("مقدار --theme باید dark یا light باشد.")
+        os.environ["INOTION_THEME"] = t
     if ctx.invoked_subcommand is None:
         c = console()
         c.print(welcome_panel())
@@ -34,7 +57,8 @@ def _default(ctx: typer.Context) -> None:
             hint_line(
                 [
                     ("inotion add", '"عنوان" --tag کار'),
-                    ("inotion list", "--tag کار --status todo"),
+                    ("inotion --theme light list", "تم روشن"),
+                    ("inotion board", "-o board.html --open"),
                     ("inotion cal connect", "اتصال تقویم"),
                 ]
             )
@@ -87,6 +111,45 @@ def cmd_add(
     c.print(success(f"تسک [bold]#{tid}[/bold] ساخته شد."))
 
 
+@app.command("board")
+def cmd_board(
+    output: Path = typer.Option(
+        Path("inotion-board.html"),
+        "--output",
+        "-o",
+        help="مسیر فایل HTML خروجی",
+    ),
+    board_theme: Optional[str] = typer.Option(
+        None,
+        "--board-theme",
+        help="تم صفحه dark|light (پیش‌فرض: همان INOTION_THEME یا dark)",
+    ),
+    open_browser: bool = typer.Option(
+        False,
+        "--open/--no-open",
+        help="باز کردن فایل در مرورگر پیش‌فرض",
+    ),
+    tag: list[str] = typer.Option(None, "--tag", "-t"),
+    status: Optional[str] = typer.Option(None, "--status", "-s"),
+    q: Optional[str] = typer.Option(None, "--q"),
+) -> None:
+    """خروجی برد کانبان به صورت یک فایل HTML زیبا (فونت وزیرمتن)."""
+    r = _repo()
+    rows = r.list_tasks(status=status, tag_names=list(tag) if tag else None, q=q)
+    r.close()
+    v = (board_theme or os.environ.get("INOTION_THEME", "dark")).lower().strip()
+    if v not in ("dark", "light"):
+        v = "dark"
+    html = render_board(rows, variant=v)  # type: ignore[arg-type]
+    out = output.expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html, encoding="utf-8")
+    c = console()
+    c.print(success(f"برد نوشته شد:\n[bold]{out.resolve()}[/bold]\n({len(rows)} تسک)"))
+    if open_browser:
+        webbrowser.open(out.resolve().as_uri())
+
+
 @app.command("list")
 def cmd_list(
     tag: list[str] = typer.Option(None, "--tag", "-t"),
@@ -116,6 +179,79 @@ def cmd_show(task_id: int = typer.Argument(..., metavar="ID")) -> None:
     c.print(task_detail_panel(t))
 
 
+def _edit_interactive(task_id: int) -> None:
+    from rich.prompt import Confirm, Prompt
+
+    r = _repo()
+    t = r.get_task(task_id)
+    if not t:
+        r.close()
+        raise typer.BadParameter(f"تسک #{task_id} پیدا نشد.")
+    c = console()
+    new_title = Prompt.ask("عنوان", default=t.get("title") or "")
+    if not str(new_title).strip():
+        r.close()
+        raise typer.BadParameter("عنوان نباید خالی باشد.")
+    cur_status = (t.get("status") or "todo").lower()
+    new_status = Prompt.ask(
+        "وضعیت",
+        default=cur_status,
+        choices=["todo", "doing", "done"],
+        show_choices=True,
+    )
+    cur_due = t.get("due_at")
+    due_default = _short_due_display(cur_due) if cur_due else ""
+    due_in = Prompt.ask(
+        "سررسید (خالی=بدون تغییر، -=حذف، مثال 2026-05-01 10:30)",
+        default=due_default,
+    )
+    clear_due = False
+    due_norm: str | None = None
+    di = due_in.strip()
+    if di == "-":
+        clear_due = True
+    elif di == "" or (cur_due and di == due_default):
+        pass
+    else:
+        due_norm = parse_local_datetime(di, default_timezone()).isoformat()
+
+    body_update: str | None = None
+    if Confirm.ask("توضیح را در ویرایشگر سیستم باز کنم؟", default=False):
+        edited = typer.edit(t.get("body") or "")
+        body_update = None if edited is None else edited.strip()
+    else:
+        hint = "فعلاً: " + (t.get("body") or "")[:120]
+        if t.get("body") and len(t.get("body") or "") > 120:
+            hint += "…"
+        c.print(f"[muted]{hint}[/muted]")
+        line = Prompt.ask("توضیح یک‌خطی (خالی=بدون تغییر)", default="", show_default=False)
+        if line.strip():
+            body_update = line.strip()
+
+    ok = r.update_task(
+        task_id,
+        title=new_title,
+        status=new_status,
+        due_at=due_norm,
+        clear_due=clear_due,
+        body=body_update,
+    )
+    r.close()
+    if not ok:
+        raise typer.BadParameter("ذخیره نشد.")
+    c.print(success("ذخیره شد (حالت تعاملی)."))
+
+
+def _short_due_display(due: str | None) -> str:
+    if not due:
+        return ""
+    try:
+        dt = datetime.fromisoformat(due.replace("Z", "+00:00"))
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return due[:16]
+
+
 @app.command("edit")
 def cmd_edit(
     task_id: int = typer.Argument(..., metavar="ID"),
@@ -123,8 +259,19 @@ def cmd_edit(
     body: Optional[str] = typer.Option(None, "--body"),
     due: Optional[str] = typer.Option(None, "--due"),
     status: Optional[str] = typer.Option(None, "--status"),
+    interactive: bool = typer.Option(
+        False,
+        "-i",
+        "--interactive",
+        help="پرسش قدم‌به‌قدم در ترمینال (با --title/--body/... همزمان نزن)",
+    ),
 ) -> None:
     """ویرایش تسک."""
+    if interactive and any(x is not None for x in (title, body, due, status)):
+        raise typer.BadParameter("با --interactive از --title/--body/--due/--status استفاده نکن.")
+    if interactive:
+        _edit_interactive(task_id)
+        return
     r = _repo()
     due_norm = None
     if due is not None:
@@ -172,7 +319,8 @@ def cmd_tags() -> None:
     c = console()
     from rich.table import Table
 
-    t = Table(box=None, show_header=True, header_style="bold #E5E7EB")
+    header_style, _ = tags_table_styles()
+    t = Table(box=None, show_header=True, header_style=header_style)
     t.add_column("Tag", style="tag")
     t.add_column("Tasks", justify="right", style="muted")
     for row in rows:

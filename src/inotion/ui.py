@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Iterable
+import os
+from typing import Any, Iterable, Literal
 
 from rich import box
 from rich.align import Align
@@ -11,6 +12,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
+
+Variant = Literal["dark", "light"]
 
 # Calm, paper-like palette (Notion-adjacent without copying assets)
 INOTION_THEME = Theme(
@@ -28,9 +31,30 @@ INOTION_THEME = Theme(
     }
 )
 
+LIGHT_THEME = Theme(
+    {
+        "brand": "bold #111827 on #E8E7E4",
+        "muted": "dim #6B7280",
+        "accent": "italic #6D28D9",
+        "ok": "#059669",
+        "warn": "#D97706",
+        "id": "bold #2563EB",
+        "title": "bold #111827",
+        "done": "strike dim #9CA3AF",
+        "tag": "#5B21B6",
+        "rule": "dim #D1D5DB",
+    }
+)
+
+
+def get_ui_variant() -> Variant:
+    v = os.environ.get("INOTION_THEME", "dark").lower().strip()
+    return "light" if v == "light" else "dark"
+
 
 def console() -> Console:
-    return Console(theme=INOTION_THEME, soft_wrap=True)
+    theme = LIGHT_THEME if get_ui_variant() == "light" else INOTION_THEME
+    return Console(theme=theme, soft_wrap=True)
 
 
 def banner_subtitle() -> Text:
@@ -40,6 +64,8 @@ def banner_subtitle() -> Text:
     t.append("تگ و فیلتر ", style="muted")
     t.append("· ", style="rule")
     t.append("خروجی CSV/JSON ", style="muted")
+    t.append("· ", style="rule")
+    t.append("برد HTML ", style="muted")
     t.append("· ", style="rule")
     t.append("Google Calendar", style="accent")
     return t
@@ -51,9 +77,10 @@ def welcome_panel() -> Panel:
         Align.center(Text("task workspace", style="muted")),
         Align.center(banner_subtitle()),
     )
+    border = "#D1D5DB" if get_ui_variant() == "light" else "#5B5E61"
     return Panel.fit(
         body,
-        border_style="#5B5E61",
+        border_style=border,
         subtitle="[muted]inotion --help[/muted]",
         subtitle_align="center",
         padding=(1, 4),
@@ -61,11 +88,14 @@ def welcome_panel() -> Panel:
 
 
 def tasks_table(rows: list[dict[str, Any]], *, title: str | None = None) -> Table:
+    v = get_ui_variant()
+    border_style = "#E5E7EB" if v == "light" else "#4B5563"
+    header_style = "bold #111827" if v == "light" else "bold #E5E7EB"
     table = Table(
         title=title,
         box=box.ROUNDED,
-        border_style="#4B5563",
-        header_style="bold #E5E7EB",
+        border_style=border_style,
+        header_style=header_style,
         row_styles=["none", "dim"],
         show_lines=False,
         padding=(0, 1),
@@ -93,7 +123,6 @@ def tasks_table(rows: list[dict[str, Any]], *, title: str | None = None) -> Tabl
 def _short_due(due: str | None) -> str:
     if not due:
         return "—"
-    # Expect ISO; show date part if long
     if "T" in due:
         return due.split("T", 1)[0]
     return due[:10] if len(due) >= 10 else due
@@ -123,9 +152,10 @@ def task_detail_panel(task: dict[str, Any]) -> Panel:
         blocks.append(Text(""))
     blocks.append(footer)
     content = Group(*blocks)
+    border = "#CBD5E1" if get_ui_variant() == "light" else "#6B7280"
     return Panel(
         content,
-        border_style="#6B7280",
+        border_style=border,
         title="[bold]Task[/bold]",
         padding=(1, 2),
     )
@@ -154,3 +184,10 @@ def print_kv(c: Console, data: dict[str, Any]) -> None:
     for k, v in data.items():
         t.add_row(k, str(v))
     c.print(t)
+
+
+def tags_table_styles() -> tuple[str, str]:
+    """(header_style, border_style) for plain Table in tags command."""
+    if get_ui_variant() == "light":
+        return "bold #111827", "#E5E7EB"
+    return "bold #E5E7EB", "#4B5563"

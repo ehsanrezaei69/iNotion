@@ -133,6 +133,7 @@ class Repository:
         body: str | None = None,
         status: str | None = None,
         due_at: str | None = None,
+        clear_due: bool = False,
         calendar_event_id: str | None = None,
         clear_calendar_event: bool = False,
     ) -> bool:
@@ -147,7 +148,9 @@ class Repository:
         if status is not None:
             fields.append("status = ?")
             params.append(status)
-        if due_at is not None:
+        if clear_due:
+            fields.append("due_at = NULL")
+        elif due_at is not None:
             fields.append("due_at = ?")
             params.append(due_at)
         if clear_calendar_event:

@@ -21,3 +21,17 @@ def test_add_list_filter_tags(tmp_path: Path) -> None:
         assert len(w2) == 2
     finally:
         r.close()
+
+
+def test_clear_due(tmp_path: Path) -> None:
+    db = tmp_path / "c.db"
+    r = Repository(db)
+    try:
+        tid = r.add_task("Due task", due_at="2026-05-01T10:00:00Z")
+        ok = r.update_task(tid, clear_due=True, title="Due task")
+        assert ok
+        row = r.get_task(tid)
+        assert row is not None
+        assert row["due_at"] is None
+    finally:
+        r.close()
