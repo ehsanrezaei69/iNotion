@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def connect(db_file: Path) -> sqlite3.Connection:
@@ -32,6 +32,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 CHECK (status IN ('todo', 'doing', 'done')),
             due_at TEXT,
             calendar_event_id TEXT,
+            position INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -49,14 +50,36 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
         CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
+        CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
         """
     )
+    migrate_schema(conn)
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if row is None:
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
+    conn.commit()
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """Upgrade older SQLite files (e.g. add tasks.position)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if cols and "position" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position)")
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    if row is not None:
+        try:
+            v = int(row["value"])
+        except (TypeError, ValueError):
+            v = 1
+        if v < SCHEMA_VERSION:
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
     conn.commit()
 
 

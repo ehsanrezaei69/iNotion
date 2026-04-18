@@ -29,6 +29,13 @@ class Repository:
     def close(self) -> None:
         self._conn.close()
 
+    def _next_position(self, status: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(position), -1) AS m FROM tasks WHERE status = ?",
+            (status,),
+        ).fetchone()
+        return int(row["m"]) + 1 if row else 0
+
     def _ensure_tag(self, cur: sqlite3.Cursor, name: str) -> int:
         name = name.strip()
         if not name:
@@ -48,13 +55,14 @@ class Repository:
         status: str = "todo",
     ) -> int:
         now = _utc_now_iso()
+        pos = self._next_position(status)
         cur = self._conn.cursor()
         cur.execute(
             """
-            INSERT INTO tasks(title, body, status, due_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO tasks(title, body, status, due_at, position, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (title, body, status, due_at, now, now),
+            (title, body, status, due_at, pos, now, now),
         )
         tid = int(cur.lastrowid)
         for t in tags or []:
@@ -119,11 +127,51 @@ class Repository:
             WHERE {' AND '.join(where)}
             GROUP BY t.id
             ORDER BY CASE t.status WHEN 'todo' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END,
-                     t.due_at IS NULL, t.due_at, t.updated_at DESC
+                     t.position ASC,
+                     t.id ASC
         """
 
         rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    def apply_board(self, board: dict[str, list[int]]) -> None:
+        allowed = {"todo", "doing", "done"}
+        flat: list[tuple[str, int, int]] = []
+        for st, ids in board.items():
+            if st not in allowed:
+                raise ValueError(f"invalid column: {st}")
+            for pos, tid in enumerate(ids):
+                flat.append((st, int(tid), pos))
+        seen: set[int] = set()
+        for st, tid, _pos in flat:
+            if tid in seen:
+                raise ValueError("duplicate task id in board payload")
+            seen.add(tid)
+        all_ids = {int(r["id"]) for r in self._conn.execute("SELECT id FROM tasks").fetchall()}
+        if seen != all_ids:
+            raise ValueError("board must list every task id exactly once")
+        now = _utc_now_iso()
+        cur = self._conn.cursor()
+        for st, tid, pos in flat:
+            cur.execute(
+                "UPDATE tasks SET status = ?, position = ?, updated_at = ? WHERE id = ?",
+                (st, pos, now, tid),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"task {tid} missing")
+        self._conn.commit()
+
+    def set_task_tags(self, task_id: int, tag_names: list[str]) -> None:
+        cur = self._conn.cursor()
+        cur.execute("DELETE FROM task_tags WHERE task_id = ?", (task_id,))
+        for raw in tag_names:
+            gid = self._ensure_tag(cur, raw.strip())
+            if raw.strip():
+                cur.execute(
+                    "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)",
+                    (task_id, gid),
+                )
+        self._conn.commit()
 
     def update_task(
         self,
@@ -134,6 +182,7 @@ class Repository:
         status: str | None = None,
         due_at: str | None = None,
         clear_due: bool = False,
+        position: int | None = None,
         calendar_event_id: str | None = None,
         clear_calendar_event: bool = False,
     ) -> bool:
@@ -145,7 +194,11 @@ class Repository:
         if body is not None:
             fields.append("body = ?")
             params.append(body)
+        status_changed = False
         if status is not None:
+            row_st = self._conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            cur_st = row_st["status"] if row_st else None
+            status_changed = cur_st is not None and cur_st != status
             fields.append("status = ?")
             params.append(status)
         if clear_due:
@@ -153,6 +206,12 @@ class Repository:
         elif due_at is not None:
             fields.append("due_at = ?")
             params.append(due_at)
+        if position is not None:
+            fields.append("position = ?")
+            params.append(position)
+        elif status is not None and status_changed:
+            fields.append("position = ?")
+            params.append(self._next_position(status))
         if clear_calendar_event:
             fields.append("calendar_event_id = NULL")
         elif calendar_event_id is not None:

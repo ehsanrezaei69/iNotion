@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>iNotion — Web</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo">iNotion</span>
+      <span class="tagline">برد محلی · Agent</span>
+    </div>
+    <div class="quick-add">
+      <input type="text" id="new-title" placeholder="تسک جدید…" autocomplete="off" />
+      <button type="button" id="btn-add" class="btn primary">افزودن</button>
+      <button type="button" id="btn-refresh" class="btn ghost">بازخوانی</button>
+    </div>
+  </header>
+
+  <section class="agent-panel">
+    <label for="agent-input">دستور برای Agent (نیاز به <code>OPENAI_API_KEY</code>)</label>
+    <textarea id="agent-input" rows="4" placeholder="مثال:&#10;- این لیست را به تسک تبدیل کن: ...&#10;- جلسه بازبینی فردا ۱۰ صبح ۴۵ دقیقه در تقویم بگذار&#10;- تسک‌های مربوط به پروژه X را done کن"></textarea>
+    <div class="agent-row">
+      <label class="chk"><input type="checkbox" id="agent-with-tasks" checked /> ضمیمه کردن لیست فعلی تسک‌ها به پرامپت</label>
+      <button type="button" id="btn-agent" class="btn accent">اجرای Agent</button>
+    </div>
+    <pre id="agent-out" class="agent-out" hidden></pre>
+  </section>
+
+  <main class="board">
+    <section class="column" data-status="todo">
+      <div class="col-head"><h2>در انتظار</h2><span class="count" data-col-count="todo">0</span></div>
+      <div class="col-body" id="col-todo"></div>
+    </section>
+    <section class="column" data-status="doing">
+      <div class="col-head"><h2>در حال انجام</h2><span class="count" data-col-count="doing">0</span></div>
+      <div class="col-body" id="col-doing"></div>
+    </section>
+    <section class="column" data-status="done">
+      <div class="col-head"><h2>انجام‌شده</h2><span class="count" data-col-count="done">0</span></div>
+      <div class="col-body" id="col-done"></div>
+    </section>
+  </main>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card">
+      <h3>ویرایش تسک <span id="edit-id"></span></h3>
+      <label>عنوان<input type="text" id="edit-title" /></label>
+      <label>توضیح<textarea id="edit-body" rows="3"></textarea></label>
+      <label>تگ‌ها (با ویرگول)<input type="text" id="edit-tags" placeholder="کار, فوری" /></label>
+      <label>سررسید<input type="text" id="edit-due" placeholder="2026-05-01 14:30 یا خالی" /></label>
+      <label>وضعیت
+        <select id="edit-status">
+          <option value="todo">todo</option>
+          <option value="doing">doing</option>
+          <option value="done">done</option>
+        </select>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" id="btn-cancel">انصراف</button>
+        <button type="button" class="btn danger" id="btn-delete">حذف</button>
+        <button type="button" class="btn primary" id="btn-save">ذخیره</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

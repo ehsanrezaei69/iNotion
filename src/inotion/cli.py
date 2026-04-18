@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -59,6 +61,7 @@ def _default(
                     ("inotion add", '"عنوان" --tag کار'),
                     ("inotion --theme light list", "تم روشن"),
                     ("inotion board", "-o board.html --open"),
+                    ("inotion web", "--port 8765"),
                     ("inotion cal connect", "اتصال تقویم"),
                 ]
             )
@@ -430,6 +433,35 @@ def cal_event(
         r.update_task(task_id, calendar_event_id=str(eid))
         r.close()
         c.print(success(f"به تسک #{task_id} لینک شد."))
+
+
+@app.command("web")
+def cmd_web(
+    host: str = typer.Option("127.0.0.1", "--host", help="فقط لوکال پیشنهاد می‌شود"),
+    port: int = typer.Option(8765, "--port", "-p"),
+    open_browser: bool = typer.Option(True, "--open/--no-open", help="باز کردن مرورگر"),
+) -> None:
+    """رابط وب کانبان (مثل Trello) + ورودی Agent روی http://127.0.0.1:PORT"""
+    try:
+        import uvicorn
+    except ImportError:
+        console().print(
+            "[warn]وابستگی وب نصب نیست. اجرا کن:[/warn] [bold]pip install 'inotion[web]'[/bold]"
+        )
+        raise typer.Exit(1)
+    from inotion.web.app import create_app
+
+    url = f"http://{host}:{port}/"
+    if open_browser:
+
+        def _open() -> None:
+            time.sleep(0.6)
+            webbrowser.open(url)
+
+        threading.Thread(target=_open, daemon=True).start()
+
+    console().print(success(f"وب iNotion روی [link={url}]{url}[/link] (Ctrl+C برای توقف)"))
+    uvicorn.run(create_app(), host=host, port=port, log_level="info")
 
 
 @app.command("version")

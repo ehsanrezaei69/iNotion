@@ -23,6 +23,19 @@ def test_add_list_filter_tags(tmp_path: Path) -> None:
         r.close()
 
 
+def test_apply_board_reorders(tmp_path: Path) -> None:
+    db = tmp_path / "board.db"
+    r = Repository(db)
+    try:
+        a = r.add_task("A")
+        b = r.add_task("B")
+        r.apply_board({"todo": [b, a], "doing": [], "done": []})
+        rows = r.list_tasks()
+        assert [x["id"] for x in rows if x["status"] == "todo"] == [b, a]
+    finally:
+        r.close()
+
+
 def test_clear_due(tmp_path: Path) -> None:
     db = tmp_path / "c.db"
     r = Repository(db)

@@ -2,7 +2,7 @@
 
 Simple and local — تسک، تگ، فیلتر، خروجی و تقویم بدون اشتراک ماهانه.
 
-ابزار **لوکال** برای مدیریت تسک با **تگ**، **فیلتر**، **خروجی JSON/CSV** و اتصال اختیاری به **Google Calendar**. رابط خط فرمان با **Rich** طراحی شده؛ برد HTML با `inotion board` و تم **روشن/تیره** با `--theme` یا `INOTION_THEME`.
+ابزار **لوکال** برای مدیریت تسک با **تگ**، **فیلتر**، **خروجی JSON/CSV** و اتصال اختیاری به **Google Calendar**. رابط خط فرمان با **Rich**؛ برد HTML با `inotion board`؛ **رابط وب** با کشیدن-و-رها (شبیه Trello) و **ورودی Agent** برای تبدیل متن آزاد به تسک/جلسه.
 
 ## نصب (توسعه)
 
@@ -10,7 +10,7 @@ Simple and local — تسک، تگ، فیلتر، خروجی و تقویم بد�
 cd iNotion
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,web]"
 inotion --help
 ```
 
@@ -23,6 +23,7 @@ inotion list
 inotion --theme light list
 inotion list -t کار --status todo
 inotion board -o ./board.html --open
+inotion web --port 8765
 inotion export ./tasks.json -f json
 ```
 
@@ -44,6 +45,24 @@ inotion paths
 ```bash
 inotion board --board-theme light -o ./board.html --open
 ```
+
+## رابط وب (کانبان تعاملی)
+
+نیاز به نصب اختیاری: `pip install 'inotion[web]'` (شامل FastAPI، Uvicorn، OpenAI برای Agent).
+
+```bash
+inotion web --port 8765 --open
+```
+
+مرورگر را روی `http://127.0.0.1:8765/` باز می‌کند (فقط لوکال). می‌توانی تسک بکشی بین ستون‌ها، اضافه/ویرایش/حذف کنی.
+
+## Agent (متن → تسک / تقویم)
+
+1. `export OPENAI_API_KEY=...` (کلید از [OpenAI](https://platform.openai.com/)).
+2. اختیاری: `export INOTION_AGENT_MODEL=gpt-4.1-mini`
+3. در همان صفحهٔ وب، متن خواسته‌ها را در کادر Agent بنویس (لیست تسک، درخواست جلسه با زمان، …) و **اجرای Agent** را بزن.
+
+Agent با JSON برنامه‌ریزی می‌کند؛ اگر تقویم Google را قبلاً با `inotion cal connect` وصل کرده باشی، می‌تواند رویداد هم بسازد.
 
 ## Google Calendar
 
