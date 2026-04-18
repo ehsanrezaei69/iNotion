@@ -1,6 +1,8 @@
 # iNotion
 
-ابزار **لوکال** برای مدیریت تسک با **تگ**، **فیلتر**، **خروجی JSON/CSV** و اتصال اختیاری به **Google Calendar**. رابط خط فرمان با **Rich** طراحی شده تا خوانا و تمیز باشد.
+Simple and local — تسک، تگ، فیلتر، خروجی و تقویم بدون اشتراک ماهانه.
+
+ابزار **لوکال** برای مدیریت تسک با **تگ**، **فیلتر**، **خروجی JSON/CSV** و اتصال اختیاری به **Google Calendar**. رابط خط فرمان با **Rich** طراحی شده؛ برد HTML با `inotion board` و تم **روشن/تیره** با `--theme` یا `INOTION_THEME`.
 
 ## نصب (توسعه)
 
@@ -18,7 +20,9 @@ inotion --help
 inotion init
 inotion add "جمع‌آوری نیازمندی‌ها" -t کار -t فاز1 --due "2026-04-22 10:00"
 inotion list
+inotion --theme light list
 inotion list -t کار --status todo
+inotion board -o ./board.html --open
 inotion export ./tasks.json -f json
 ```
 
@@ -29,6 +33,17 @@ inotion paths
 ```
 
 پایگاه SQLite معمولاً زیر پوشهٔ دادهٔ کاربر سیستم‌عامل است؛ می‌توانی با `INOTION_DB` مسیر را عوض کنی.
+
+## تم (روشن / تیره)
+
+- `inotion --theme light list` (گزینهٔ سراسری قبل از ساب‌کامند)
+- یا `export INOTION_THEME=light`
+
+## برد HTML
+
+```bash
+inotion board --theme light -o ./board.html --open
+```
 
 ## Google Calendar
 
@@ -55,12 +70,15 @@ inotion cal event -T "بازبینی معماری" --start "2026-04-21 14:00" --
 
 زمان پیش‌فرض منطقه‌ای: `Asia/Tehran` (قابل تغییر با `INOTION_TZ`).
 
-## پوش به GitHub
+## همگام‌سازی با GitHub
 
-اگر ریپوی خالی `iNotion` را ساختی:
+اگر `git push` به خاطر commit اولیهٔ GitHub رد شد:
 
 ```bash
-git remote add origin https://github.com/ehsanrezaei69/iNotion.git
+git fetch origin
+git merge origin/main --allow-unrelated-histories
+# در صورت conflict در README، حل کن سپس:
+git add README.md && git commit
 git push -u origin main
 ```
 
