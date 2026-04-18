@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 def _client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("INOTION_DB", str(tmp_path / "webtest.db"))
+    monkeypatch.setenv("INOTION_AUTH_ENABLED", "0")
     from inotion.web.app import create_app
 
     return TestClient(create_app())

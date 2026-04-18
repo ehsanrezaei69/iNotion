@@ -1,0 +1,15 @@
+services:
+  inotion:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    env_file:
+      - .env
+    volumes:
+      - inotion-data:/data
+    environment:
+      INOTION_DB: /data/inotion.db
+
+volumes:
+  inotion-data:

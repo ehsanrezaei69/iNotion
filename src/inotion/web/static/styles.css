@@ -26,6 +26,96 @@ body {
   color: var(--text);
 }
 
+.auth-gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(ellipse at 30% 20%, rgba(124, 58, 237, 0.35), transparent 50%),
+    radial-gradient(ellipse at 80% 80%, rgba(14, 165, 233, 0.25), transparent 45%), var(--bg);
+}
+
+.auth-card {
+  width: min(420px, 100%);
+  padding: 32px 28px 28px;
+  border-radius: 20px;
+  background: rgba(24, 28, 38, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: var(--shadow), 0 0 0 1px rgba(167, 139, 250, 0.12) inset;
+  backdrop-filter: blur(16px);
+  text-align: center;
+}
+
+.auth-brand {
+  font-size: 1.75rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  background: linear-gradient(120deg, #e9d5ff, #bae6fd);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.auth-lead {
+  color: var(--muted);
+  font-size: 0.95rem;
+  margin: 14px 0 22px;
+  line-height: 1.55;
+}
+
+.btn-google {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 18px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #fff;
+  color: #1f2937;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.btn-google:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+
+.auth-hint {
+  margin-top: 18px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.user-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.user-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+
+.user-email {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 0.82rem;
+}
+
 code {
   font-size: 0.85em;
   background: var(--card);

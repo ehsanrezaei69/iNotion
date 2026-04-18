@@ -3,49 +3,68 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>iNotion — Web</title>
+  <title>iNotion — Task</title>
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
 </head>
 <body>
-  <header class="top">
-    <div class="brand">
-      <span class="logo">iNotion</span>
-      <span class="tagline">برد محلی · Agent</span>
+  <div id="auth-gate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">iNotion</div>
+      <p class="auth-lead">برد تسک و Agent — ورود با حساب Google (Gmail)</p>
+      <a class="btn-google" id="btn-google-login" href="/api/auth/google">
+        <svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/><path fill="#FF3D00" d="m6.306 14.691 6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/><path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238A11.91 11.91 0 0 1 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/><path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303a12.04 12.04 0 0 1-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/></svg>
+        ادامه با Google
+      </a>
+      <p class="auth-hint">برای Agent به <code>OPENAI_API_KEY</code> روی سرور نیاز است.</p>
     </div>
-    <div class="quick-add">
-      <input type="text" id="new-title" placeholder="تسک جدید…" autocomplete="off" />
-      <button type="button" id="btn-add" class="btn primary">افزودن</button>
-      <button type="button" id="btn-refresh" class="btn ghost">بازخوانی</button>
-    </div>
-  </header>
+  </div>
 
-  <section class="agent-panel">
-    <label for="agent-input">دستور برای Agent (نیاز به <code>OPENAI_API_KEY</code>)</label>
-    <textarea id="agent-input" rows="4" placeholder="مثال:&#10;- این لیست را به تسک تبدیل کن: ...&#10;- جلسه بازبینی فردا ۱۰ صبح ۴۵ دقیقه در تقویم بگذار&#10;- تسک‌های مربوط به پروژه X را done کن"></textarea>
-    <div class="agent-row">
-      <label class="chk"><input type="checkbox" id="agent-with-tasks" checked /> ضمیمه کردن لیست فعلی تسک‌ها به پرامپت</label>
-      <button type="button" id="btn-agent" class="btn accent">اجرای Agent</button>
-    </div>
-    <pre id="agent-out" class="agent-out" hidden></pre>
-  </section>
+  <div id="app-main">
+    <header class="top">
+      <div class="brand">
+        <span class="logo">iNotion</span>
+        <span class="tagline">کانبان · Agent · Calendar</span>
+      </div>
+      <div id="user-bar" class="user-bar" hidden>
+        <img id="user-avatar" class="user-avatar" alt="" hidden />
+        <span id="user-email" class="user-email"></span>
+        <button type="button" class="btn ghost btn-sm" id="btn-logout">خروج</button>
+      </div>
+      <div class="quick-add">
+        <input type="text" id="new-title" placeholder="تسک جدید…" autocomplete="off" />
+        <button type="button" id="btn-add" class="btn primary">افزودن</button>
+        <button type="button" id="btn-refresh" class="btn ghost">بازخوانی</button>
+      </div>
+    </header>
 
-  <main class="board">
-    <section class="column" data-status="todo">
-      <div class="col-head"><h2>در انتظار</h2><span class="count" data-col-count="todo">0</span></div>
-      <div class="col-body" id="col-todo"></div>
+    <section class="agent-panel">
+      <label for="agent-input">دستور Agent (نیاز به <code>OPENAI_API_KEY</code> روی سرور)</label>
+      <textarea id="agent-input" rows="4" placeholder="مثال:&#10;فردا ۱۵:۳۰ جلسه یک ساعته با ازکی در دفتر ازکی در تقویم بگذار و یک ساعت قبل یادآوری بده&#10;این لیست را تسک کن: …"></textarea>
+      <div class="agent-row">
+        <label class="chk"><input type="checkbox" id="agent-with-tasks" checked /> ضمیمهٔ لیست تسک‌ها</label>
+        <button type="button" id="btn-agent" class="btn accent">اجرای Agent</button>
+      </div>
+      <pre id="agent-out" class="agent-out" hidden></pre>
     </section>
-    <section class="column" data-status="doing">
-      <div class="col-head"><h2>در حال انجام</h2><span class="count" data-col-count="doing">0</span></div>
-      <div class="col-body" id="col-doing"></div>
-    </section>
-    <section class="column" data-status="done">
-      <div class="col-head"><h2>انجام‌شده</h2><span class="count" data-col-count="done">0</span></div>
-      <div class="col-body" id="col-done"></div>
-    </section>
-  </main>
+
+    <main class="board">
+      <section class="column" data-status="todo">
+        <div class="col-head"><h2>در انتظار</h2><span class="count" data-col-count="todo">0</span></div>
+        <div class="col-body" id="col-todo"></div>
+      </section>
+      <section class="column" data-status="doing">
+        <div class="col-head"><h2>در حال انجام</h2><span class="count" data-col-count="doing">0</span></div>
+        <div class="col-body" id="col-doing"></div>
+      </section>
+      <section class="column" data-status="done">
+        <div class="col-head"><h2>انجام‌شده</h2><span class="count" data-col-count="done">0</span></div>
+        <div class="col-body" id="col-done"></div>
+      </section>
+    </main>
+  </div>
 
   <div id="modal" class="modal" hidden>
     <div class="modal-card">

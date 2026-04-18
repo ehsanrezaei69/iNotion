@@ -5,14 +5,14 @@ import os
 from datetime import timedelta
 from typing import Any
 
-from inotion.calendar_google import connect_calendar, create_event, get_calendar_service
+from inotion.calendar_google import create_event, get_calendar_service_from_token_json
 from inotion.paths import default_timezone
 from inotion.repository import Repository
 from inotion.util_dt import parse_local_datetime
 
 
 def _system_prompt(tz: str) -> str:
-    return f"""You are iNotion's planner agent. The user manages tasks locally (SQLite) and may use Google Calendar.
+    return f"""You are iNotion's planner agent. The user manages tasks in SQLite and may use Google Calendar.
 Timezone for interpreting dates/times without offset: {tz}.
 
 Return ONLY valid JSON (no markdown) with this shape:
@@ -22,14 +22,16 @@ Return ONLY valid JSON (no markdown) with this shape:
     {{"type": "create_task", "title": "string", "status": "todo|doing|done", "tags": ["optional"], "body": null, "due_local": "YYYY-MM-DD or YYYY-MM-DD HH:MM optional"}},
     {{"type": "update_task", "id": 1, "title": null, "status": null, "body": null, "due_local": null, "clear_due": false}},
     {{"type": "delete_task", "id": 1}},
-    {{"type": "create_calendar_event", "title": "string", "start_local": "YYYY-MM-DD HH:MM", "minutes": 45, "description": ""}}
+    {{"type": "create_calendar_event", "title": "string", "start_local": "YYYY-MM-DD HH:MM", "minutes": 60, "description": "", "reminder_minutes_before": [60]}}
   ]
 }}
 
 Rules:
 - Prefer create_task for new work items from a bullet list.
-- If user asks to schedule a meeting, use create_calendar_event with start_local in {tz}.
-- Use update_task/delete_task only when they refer to existing ids (from context) or you are unsure—prefer create for vague lists.
+- For meetings, use create_calendar_event with start_local in {tz}. Set minutes (duration). 
+- reminder_minutes_before is a list of minutes before start for BOTH popup and email reminders on Google Calendar (e.g. [60] = one hour before; can use [30, 60] for two reminders).
+- If user says "فردا ساعت ۱۵:۳۰" interpret relative to "today" in {tz} when parsing start_local as YYYY-MM-DD HH:MM.
+- Use update_task/delete_task when referring to existing ids from context.
 - If no actionable items, return actions: [] and explain in summary.
 - due_local is wall time in {tz}; omit field if unknown.
 """
@@ -62,7 +64,31 @@ def plan_with_openai(user_text: str, *, context: str | None = None) -> dict[str,
     return json.loads(raw)
 
 
-def execute_plan(repo: Repository, plan: dict[str, Any]) -> list[str]:
+def _parse_reminders(raw: Any) -> list[int]:
+    if raw is None:
+        return [60]
+    if isinstance(raw, int):
+        return [max(0, raw)]
+    if isinstance(raw, list):
+        out: list[int] = []
+        for x in raw:
+            try:
+                out.append(max(0, int(x)))
+            except (TypeError, ValueError):
+                continue
+        return out or [60]
+    try:
+        return [max(0, int(raw))]
+    except (TypeError, ValueError):
+        return [60]
+
+
+def execute_plan(
+    repo: Repository,
+    plan: dict[str, Any],
+    *,
+    calendar_credentials_json: str | None = None,
+) -> list[str]:
     """Apply actions from LLM JSON; returns human-readable log lines."""
     log: list[str] = []
     actions = plan.get("actions")
@@ -134,12 +160,17 @@ def execute_plan(repo: Repository, plan: dict[str, Any]) -> list[str]:
                 if not title or not start_local:
                     log.append("calendar: عنوان یا زمان ناقص")
                     continue
+                if not calendar_credentials_json:
+                    log.append(
+                        "calendar: توکن تقویم ذخیره نشده — با «ادامه با Google» وارد شو تا Calendar به‌همراه لاگین ذخیره شود."
+                    )
+                    continue
                 minutes = int(raw.get("minutes") or 45)
                 desc = str(raw.get("description") or "")
+                reminders = _parse_reminders(raw.get("reminder_minutes_before"))
                 st_dt = parse_local_datetime(start_local, tz)
                 en_dt = st_dt + timedelta(minutes=minutes)
-                creds = connect_calendar()
-                service = get_calendar_service(creds)
+                service, _creds = get_calendar_service_from_token_json(calendar_credentials_json)
                 ev = create_event(
                     service,
                     summary=title,
@@ -147,9 +178,10 @@ def execute_plan(repo: Repository, plan: dict[str, Any]) -> list[str]:
                     end=en_dt,
                     description=desc,
                     timezone=tz,
+                    reminders_minutes_before=reminders,
                 )
                 link = ev.get("htmlLink") or ""
-                log.append(f"رویداد تقویم: {title} → {link}")
+                log.append(f"رویداد تقویم (+یادآوری {reminders} دقیقه قبل): {title} → {link}")
             else:
                 log.append(f"نوع ناشناخته: {typ}")
         except Exception as e:  # noqa: BLE001 — surface to user log

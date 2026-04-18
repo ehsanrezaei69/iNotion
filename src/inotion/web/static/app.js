@@ -19,9 +19,13 @@ let tasksCache = [];
 
 async function api(path, opts = {}) {
   const r = await fetch(path, {
+    credentials: "include",
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
   });
+  if (r.status === 401) {
+    await refreshAuthUi();
+  }
   const text = await r.text();
   let data = null;
   try {
@@ -218,4 +222,46 @@ document.getElementById("btn-save").addEventListener("click", () => saveModal())
 document.getElementById("btn-cancel").addEventListener("click", () => closeModal());
 document.getElementById("btn-delete").addEventListener("click", () => deleteModal());
 
-loadBoard().then(setupSortable);
+async function refreshAuthUi() {
+  const me = await fetch("/api/auth/me", { credentials: "include" }).then((x) => x.json());
+  const gate = document.getElementById("auth-gate");
+  const main = document.getElementById("app-main");
+  const bar = document.getElementById("user-bar");
+  const av = document.getElementById("user-avatar");
+  if (!me.auth) {
+    gate.hidden = true;
+    main.hidden = false;
+    bar.hidden = true;
+    return;
+  }
+  if (!me.logged_in) {
+    gate.hidden = false;
+    main.hidden = true;
+    bar.hidden = true;
+    return;
+  }
+  gate.hidden = true;
+  main.hidden = false;
+  bar.hidden = false;
+  document.getElementById("user-email").textContent = me.email || "";
+  if (me.picture) {
+    av.src = me.picture;
+    av.hidden = false;
+  } else {
+    av.hidden = true;
+  }
+}
+
+document.getElementById("btn-logout")?.addEventListener("click", async () => {
+  await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+  await refreshAuthUi();
+});
+
+async function boot() {
+  await refreshAuthUi();
+  if (document.getElementById("app-main").hidden) return;
+  await loadBoard();
+  setupSortable();
+}
+
+boot();

@@ -411,6 +411,12 @@ def cal_event(
     tz: str = typer.Option(None, "--tz", help="timezone IANA (پیش‌فرض از INOTION_TZ)"),
     description: Optional[str] = typer.Option(None, "--desc"),
     task_id: Optional[int] = typer.Option(None, "--link-task", help="ذخیرهٔ event id روی تسک"),
+    remind_before: str = typer.Option(
+        "60",
+        "--remind-before",
+        "-r",
+        help="یادآوری (دقیقه قبل از شروع)، چند مقدار با ویرگول مثال 60 یا 30,60",
+    ),
 ) -> None:
     """ساخت رویداد در تقویم اصلی (primary)."""
     zone = tz or default_timezone()
@@ -422,9 +428,29 @@ def cal_event(
     else:
         en = st + timedelta(minutes=45)
 
+    rmins: list[int] = []
+    for part in remind_before.replace("،", ",").split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            rmins.append(max(0, int(p)))
+        except ValueError:
+            continue
+    if not rmins:
+        rmins = [60]
+
     creds = connect_calendar()
     service = get_calendar_service(creds)
-    ev = create_event(service, summary=title, start=st, end=en, description=description, timezone=zone)
+    ev = create_event(
+        service,
+        summary=title,
+        start=st,
+        end=en,
+        description=description,
+        timezone=zone,
+        reminders_minutes_before=rmins,
+    )
     c = console()
     c.print(success(f"رویداد ساخته شد: [link={ev.get('htmlLink')}]{ev.get('htmlLink')}[/link]"))
     eid = ev.get("id")

@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 def connect(db_file: Path) -> sqlite3.Connection:
@@ -24,6 +24,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
             value TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            google_sub TEXT UNIQUE NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            name TEXT,
+            picture TEXT,
+            calendar_credentials_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
@@ -33,6 +44,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             due_at TEXT,
             calendar_event_id TEXT,
             position INTEGER NOT NULL DEFAULT 0,
+            owner_email TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -51,6 +63,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
         CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
         CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
+        CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email);
         """
     )
     migrate_schema(conn)
@@ -64,11 +77,29 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 
 def migrate_schema(conn: sqlite3.Connection) -> None:
-    """Upgrade older SQLite files (e.g. add tasks.position)."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     if cols and "position" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position)")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if cols and "owner_email" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            google_sub TEXT UNIQUE NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            name TEXT,
+            picture TEXT,
+            calendar_credentials_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email)")
+
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if row is not None:
         try:

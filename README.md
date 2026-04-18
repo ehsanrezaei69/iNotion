@@ -89,6 +89,14 @@ inotion cal event -T "بازبینی معماری" --start "2026-04-21 14:00" --
 
 زمان پیش‌فرض منطقه‌ای: `Asia/Tehran` (قابل تغییر با `INOTION_TZ`).
 
+## استقرار روی دامنه (مثال `task.a1pardis.ir`)
+
+راهنمای گام‌به‌گام DNS، Google OAuth وب، Nginx و Docker در فایل  
+[deploy/TASK-A1PARDIS.md](deploy/TASK-A1PARDIS.md)  
+و نمونهٔ متغیرها: [deploy/env.task.a1pardis.ir.example](deploy/env.task.a1pardis.ir.example)
+
+ورود با **Gmail/Google** وقتی `INOTION_AUTH_ENABLED=1` باشد فعال است؛ تسک‌ها **به ازای هر ایمیل** جدا می‌شوند. Agent برای ساخت جلسه در تقویم از توکنی استفاده می‌کند که همان هنگام ورود ذخیره شده است.
+
 ## همگام‌سازی با GitHub
 
 اگر `git push` به خاطر commit اولیهٔ GitHub رد شد:
