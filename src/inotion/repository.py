@@ -585,9 +585,11 @@ class Repository:
             if old and old.get("priority") != priority:
                 changes.append(f"اولویت به {priority} تغییر کرد")
         if assignee_email is not None:
+            normalized_assignee = assignee_email.strip().lower() if assignee_email else None
             fields.append("assignee_email = ?")
-            params.append(assignee_email.strip().lower() if assignee_email else None)
-            changes.append(f"مسئول به {assignee_email} تغییر کرد")
+            params.append(normalized_assignee)
+            if old and old.get("assignee_email") != normalized_assignee:
+                changes.append(f"مسئول به {assignee_email} تغییر کرد")
         if recurrence is not None:
             fields.append("recurrence = ?")
             params.append(recurrence or None)

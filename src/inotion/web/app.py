@@ -255,6 +255,10 @@ def create_app() -> FastAPI:
             actor_email=owner,
         )
         if payload.tags is not None:
+            # Only apply tags if the task was found (update_task returned True) or
+            # exists independently — avoid false 200 when the task doesn't exist.
+            if not ok and not r.get_task(task_id):
+                raise HTTPException(status_code=404, detail="task not found")
             r.set_task_tags(task_id, [t.strip() for t in payload.tags if t.strip()])
             ok = True
         if not ok:
