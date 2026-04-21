@@ -239,7 +239,9 @@ class Repository:
             """,
             (
                 title, body, status, due_at, pos, owner, bid,
-                priority, parent_id, assignee_email, recurrence,
+                priority, parent_id,
+                assignee_email.strip().lower() if assignee_email else None,
+                recurrence,
                 now, now,
             ),
         )

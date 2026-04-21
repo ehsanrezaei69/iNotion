@@ -249,6 +249,12 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         (stamp, stamp),
     )
 
+    # normalize assignee_email to lowercase for any rows stored with mixed case
+    conn.execute(
+        "UPDATE tasks SET assignee_email = LOWER(assignee_email) "
+        "WHERE assignee_email IS NOT NULL AND assignee_email != LOWER(assignee_email)"
+    )
+
     # step 3: now all columns exist — create indices safely
     conn.executescript(
         """
