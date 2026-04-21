@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _now_iso() -> str:
@@ -78,9 +78,6 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
         CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
         CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
-        CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email);
-        CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id);
-        CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email);
 
         CREATE TABLE IF NOT EXISTS otp_challenges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -136,9 +133,41 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email)")
+
+    # دیتابیس‌های قدیمی: جدول boards بدون owner_email/position/… — کوئری‌های وب 500 می‌دادند
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='boards'"
+    ).fetchone():
+        def _board_cols() -> set[str]:
+            return {r[1] for r in conn.execute("PRAGMA table_info(boards)").fetchall()}
+
+        bc = _board_cols()
+        if bc:
+            stamp = _now_iso()
+            if "owner_email" not in bc:
+                conn.execute(
+                    "ALTER TABLE boards ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''"
+                )
+                bc = _board_cols()
+            if "position" not in bc:
+                conn.execute(
+                    "ALTER TABLE boards ADD COLUMN position INTEGER NOT NULL DEFAULT 0"
+                )
+                bc = _board_cols()
+            if "created_at" not in bc:
+                conn.execute("ALTER TABLE boards ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+                bc = _board_cols()
+            if "updated_at" not in bc:
+                conn.execute("ALTER TABLE boards ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                UPDATE boards
+                SET created_at = ?, updated_at = ?
+                WHERE (created_at IS NULL OR trim(created_at) = '')
+                   OR (updated_at IS NULL OR trim(updated_at) = '')
+                """,
+                (stamp, stamp),
+            )
 
     conn.execute(
         """
@@ -156,6 +185,16 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     if cols and "board_id" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN board_id INTEGER")
+
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
+    ).fetchone():
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id)")
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='boards'"
+    ).fetchone():
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email)")
 
     now = _now_iso()
     if conn.execute("SELECT COUNT(*) AS c FROM boards").fetchone()["c"] == 0:
