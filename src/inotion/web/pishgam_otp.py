@@ -6,6 +6,9 @@
 - ``INOTION_PISHGAM_OTP_URL``: آدرس کامل متد OTP از Swagger (مثلاً ``https://smsapi.pishgamrayan.com/...``)
 - ``INOTION_PISHGAM_TOKEN``: توکن (پیش‌فرض: هدر ``Authorization: Bearer <token>``)
 - ``INOTION_PISHGAM_BODY_TEMPLATE_JSON``: اختیاری — رشتهٔ JSON با جایگزین‌های ``__MOBILE__`` و ``__CODE__``
+- ``INOTION_PISHGAM_TOKEN_QUERY_PARAM``: اختیاری — نام پارامتر query؛ مقدار = ``INOTION_PISHGAM_TOKEN`` (برای APIهای بدون Bearer)
+- ``INOTION_PISHGAM_SKIP_AUTH_HEADER``: اختیاری — ``1`` برای ارسال بدون هدر توکن (معمولاً همراه query)
+- ``INOTION_PISHGAM_AUTH_HEADER`` / ``INOTION_PISHGAM_AUTH_SCHEME``: هدر غیر استاندارد (مثلاً ``X-API-Key`` و scheme خالی)
 
 اگر ``INOTION_PISHGAM_BODY_TEMPLATE_JSON`` خالی باشد و ``INOTION_PISHGAM_TEMPLATE_ID`` عدد معتبر باشد،
 یک بدنهٔ نمونهٔ «الگو + پارامتر کد» ساخته می‌شود (در صورت تفاوت با API واقعی، حتماً قالب JSON را در env ست کنید).
@@ -16,24 +19,46 @@ from __future__ import annotations
 import json
 import os
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 
 def _auth_headers() -> dict[str, str]:
+    if os.environ.get("INOTION_PISHGAM_SKIP_AUTH_HEADER", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return {}
     token = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
     header_name = os.environ.get("INOTION_PISHGAM_AUTH_HEADER", "Authorization").strip() or "Authorization"
-    scheme = os.environ.get("INOTION_PISHGAM_AUTH_SCHEME", "Bearer").strip() or "Bearer"
-    if header_name.lower() == "authorization" and scheme.lower() == "bearer":
+    scheme = os.environ.get("INOTION_PISHGAM_AUTH_SCHEME", "Bearer").strip()
+    if header_name.lower() == "authorization" and (not scheme or scheme.lower() == "bearer"):
         return {"Authorization": f"Bearer {token}"}
+    # scheme خالی → فقط مقدار توکن در هدر (مثلاً Api-Key: <token>)
     return {header_name: f"{scheme} {token}".strip() if scheme else token}
+
+
+def _url_with_query_token(url: str, token: str) -> str:
+    """اگر INOTION_PISHGAM_TOKEN_QUERY_PARAM ست باشد، توکن به query اضافه می‌شود (برای APIهایی که Bearer ندارند)."""
+    param = os.environ.get("INOTION_PISHGAM_TOKEN_QUERY_PARAM", "").strip()
+    if not param or not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{quote(param, safe='')}={quote(token, safe='')}"
 
 
 def _build_json_body(mobile: str, code: str) -> Any:
     raw = os.environ.get("INOTION_PISHGAM_BODY_TEMPLATE_JSON", "").strip()
     if raw:
         replaced = raw.replace("__MOBILE__", mobile).replace("__CODE__", code)
-        return json.loads(replaced)
+        try:
+            return json.loads(replaced)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"INOTION_PISHGAM_BODY_TEMPLATE_JSON is not valid JSON after substitution: {e}"
+            ) from e
     tid = os.environ.get("INOTION_PISHGAM_TEMPLATE_ID", "").strip()
     if tid.isdigit():
         return {
@@ -63,14 +88,22 @@ def send_otp_sms(*, mobile: str, code: str, timeout: float = 25.0) -> tuple[bool
     token = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
     if not token:
         return False, "INOTION_PISHGAM_TOKEN is not set."
+    url = _url_with_query_token(url, token)
 
     extra_headers_raw = os.environ.get("INOTION_PISHGAM_EXTRA_HEADERS_JSON", "").strip()
     headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
     headers.update(_auth_headers())
     if extra_headers_raw:
-        headers.update({str(k): str(v) for k, v in json.loads(extra_headers_raw).items()})
+        try:
+            headers.update({str(k): str(v) for k, v in json.loads(extra_headers_raw).items()})
+        except json.JSONDecodeError as e:
+            return False, f"INOTION_PISHGAM_EXTRA_HEADERS_JSON invalid JSON: {e}"
 
-    body = _build_json_body(mobile, code)
+    try:
+        body = _build_json_body(mobile, code)
+    except ValueError as e:
+        return False, str(e)
+
     method = os.environ.get("INOTION_PISHGAM_HTTP_METHOD", "POST").strip().upper() or "POST"
 
     with httpx.Client(timeout=timeout) as client:
