@@ -28,19 +28,22 @@ let cpActiveIndex = -1;
 let cpItems = [];
 let selectedTemplate = "blank";
 let fabOpen = false;
+let isLoggedIn = false;  // set to true after successful auth
 const currentFilters = { q: "", status: "", priority: "", tag: "", due_after: "", due_before: "" };
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 (async function init() {
   loadTheme();
-  // Register PWA service worker
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/static/sw.js").catch(() => {});
   }
   await detectAuth();
-  setInterval(pollReminders, 60000);
-  setInterval(pollInbox, 120000);
-  pollReminders();
+  // Only start polling after successful authentication
+  if (isLoggedIn) {
+    setInterval(pollReminders, 60000);
+    setInterval(pollInbox, 120000);
+    pollReminders();
+  }
 })();
 
 async function detectAuth() {
@@ -51,10 +54,12 @@ async function detectAuth() {
     if (boards_res.status === 401) {
       showAuthGate();
     } else {
+      isLoggedIn = true;
       showApp();
       await loadBoards();
     }
   } catch {
+    isLoggedIn = true;
     showApp();
     await loadBoards();
   }
