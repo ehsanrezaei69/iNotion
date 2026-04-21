@@ -11,6 +11,9 @@ let currentBoardId = null;
 let currentTasks = [];
 let currentView = "board";
 let editingTaskId = null;
+// Tracks the board the currently-open modal task belongs to.
+// May differ from currentBoardId in cross-board views (mine, inbox, today, upcoming).
+let editingBoardId = null;
 let sortableInstances = [];
 let calYear = new Date().getFullYear();
 let calMonth = new Date().getMonth();
@@ -301,7 +304,7 @@ function renderKanbanCard(t) {
   ).join("");
   const recIcon = t.recurrence ? ` <span title="${t.recurrence}">🔄</span>` : "";
   return `
-    <div class="kanban-card prio-${t.priority}" data-id="${t.id}" onclick="openTask(${t.id})">
+    <div class="kanban-card prio-${t.priority}" data-id="${t.id}" onclick="openTask(${t.id}, ${t.board_id || 'null'})">
       <div class="card-title">${escHtml(t.title)}${recIcon}</div>
       <div class="card-meta">
         <span class="badge badge-${t.priority}">${t.priority}</span>
@@ -350,7 +353,7 @@ function renderTaskList(tasks) {
         ${tasks.map(t => {
           const due = t.due_at ? t.due_at.slice(0, 10) : "—";
           const dueCls = t.due_at ? getDueCls(t.due_at.slice(0, 10)) : "";
-          return `<tr class="task-row" onclick="openTask(${t.id})">
+          return `<tr class="task-row" onclick="openTask(${t.id}, ${t.board_id || 'null'})">
             <td>${escHtml(t.title)}${t.recurrence ? ' 🔄' : ''}</td>
             <td><span class="status-badge status-${t.status}">${t.status}</span></td>
             <td><span class="badge badge-${t.priority}">${t.priority}</span></td>
@@ -385,7 +388,7 @@ function renderCalendar(tasks) {
     const dayTasks = byDay[dateStr] || [];
     html += `<div class="cal-cell${isToday ? " cal-today" : ""}">
       <div class="cal-day-num">${d}</div>
-      ${dayTasks.map(t => `<div class="cal-task prio-${t.priority}" onclick="openTask(${t.id})">${escHtml(t.title)}</div>`).join("")}
+      ${dayTasks.map(t => `<div class="cal-task prio-${t.priority}" onclick="openTask(${t.id}, ${t.board_id || 'null'})">${escHtml(t.title)}</div>`).join("")}
     </div>`;
   }
   el("calendar-grid").innerHTML = html;
@@ -416,11 +419,27 @@ function showNewTaskModal() {
   el("task-title-input").focus();
 }
 
-async function openTask(taskId) {
-  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}`);
+/**
+ * Open the task detail modal for any task, even from cross-board views.
+ * boardId is resolved in priority order:
+ *   1. Explicitly passed by the caller (from task card data)
+ *   2. Found in currentTasks (populated by the active view)
+ *   3. Falls back to currentBoardId as last resort
+ */
+async function openTask(taskId, boardId = null) {
+  // Resolve the correct board for this task
+  const cached = currentTasks.find(t => t.id === taskId);
+  const resolvedBoardId = boardId || cached?.board_id || currentBoardId;
+  if (!resolvedBoardId) return;
+
+  const res = await fetch(`/api/task-boards/${resolvedBoardId}/tasks/${taskId}`);
   if (!res.ok) return;
   const t = await res.json();
+
+  // Store both so all modal sub-operations use the right board
   editingTaskId = taskId;
+  editingBoardId = t.board_id || resolvedBoardId;
+
   el("modal-title-label").textContent = "ویرایش تسک";
   el("task-title-input").value = t.title || "";
   el("task-status-input").value = t.status || "todo";
@@ -440,7 +459,11 @@ async function openTask(taskId) {
   loadActivity(taskId);
 }
 
-function closeTaskModal() { el("task-modal").classList.add("hidden"); editingTaskId = null; }
+function closeTaskModal() {
+  el("task-modal").classList.add("hidden");
+  editingTaskId = null;
+  editingBoardId = null;
+}
 function modalBgClick(e) { if (e.target === el("task-modal")) closeTaskModal(); }
 
 async function saveTask() {
@@ -457,7 +480,7 @@ async function saveTask() {
     recurrence: el("task-recurrence-input").value || null,
   };
   if (editingTaskId) {
-    await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}`, "PATCH", payload);
+    await apiFetch(`/api/task-boards/${editingBoardId}/tasks/${editingTaskId}`, "PATCH", payload);
     toast("تسک به‌روزرسانی شد");
   } else {
     await apiFetch(`/api/task-boards/${currentBoardId}/tasks`, "POST", payload);
@@ -469,7 +492,7 @@ async function saveTask() {
 
 async function deleteCurrentTask() {
   if (!editingTaskId || !confirm("آیا مطمئن هستید؟")) return;
-  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}`, "DELETE");
+  await apiFetch(`/api/task-boards/${editingBoardId}/tasks/${editingTaskId}`, "DELETE");
   closeTaskModal();
   toast("تسک حذف شد", "error");
   await switchView(currentView);
@@ -477,7 +500,7 @@ async function deleteCurrentTask() {
 
 // ── Subtasks ──────────────────────────────────────────────────────────────────
 async function loadSubtasks(taskId) {
-  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/subtasks`);
+  const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${taskId}/subtasks`);
   const subtasks = res.ok ? await res.json() : [];
   el("subtask-list").innerHTML = subtasks.map(s => `
     <div class="subtask-item">
@@ -494,7 +517,7 @@ async function addSubtask() {
   if (!editingTaskId) return;
   const title = el("new-subtask-input").value.trim();
   if (!title) return;
-  await apiFetch(`/api/task-boards/${currentBoardId}/tasks`, "POST", {
+  await apiFetch(`/api/task-boards/${editingBoardId}/tasks`, "POST", {
     title, parent_id: editingTaskId, status: "todo", priority: "medium",
   });
   el("new-subtask-input").value = "";
@@ -502,17 +525,17 @@ async function addSubtask() {
 }
 
 async function toggleSubtask(id, done) {
-  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${id}`, "PATCH", { status: done ? "done" : "todo" });
+  await apiFetch(`/api/task-boards/${editingBoardId}/tasks/${id}`, "PATCH", { status: done ? "done" : "todo" });
 }
 
 async function deleteSubtask(id) {
-  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${id}`, "DELETE");
+  await apiFetch(`/api/task-boards/${editingBoardId}/tasks/${id}`, "DELETE");
   loadSubtasks(editingTaskId);
 }
 
 // ── Attachments ───────────────────────────────────────────────────────────────
 async function loadAttachments(taskId) {
-  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/attachments`);
+  const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${taskId}/attachments`);
   const atts = res.ok ? await res.json() : [];
   el("attachment-list").innerHTML = atts.map(a => `
     <div class="attachment-item">
@@ -527,7 +550,7 @@ async function uploadAttachment() {
   if (!file) return;
   const fd = new FormData();
   fd.append("file", file);
-  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}/attachments`, { method: "POST", body: fd });
+  const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${editingTaskId}/attachments`, { method: "POST", body: fd });
   if (res.ok) { toast("فایل آپلود شد"); loadAttachments(editingTaskId); }
   else toast("خطا در آپلود", "error");
   el("attachment-file").value = "";
@@ -540,7 +563,7 @@ async function deleteAtt(attId) {
 
 // ── Comments ──────────────────────────────────────────────────────────────────
 async function loadComments(taskId) {
-  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/comments`);
+  const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${taskId}/comments`);
   const comments = res.ok ? await res.json() : [];
   el("comment-list").innerHTML = comments.map(c => `
     <div class="comment-item">
@@ -557,7 +580,7 @@ async function addComment() {
   if (!editingTaskId) return;
   const body = el("new-comment-input").value.trim();
   if (!body) return;
-  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}/comments`, "POST", { body });
+  await apiFetch(`/api/task-boards/${editingBoardId}/tasks/${editingTaskId}/comments`, "POST", { body });
   el("new-comment-input").value = "";
   loadComments(editingTaskId);
 }
@@ -569,7 +592,7 @@ async function deleteCommentItem(id) {
 
 // ── Activity ──────────────────────────────────────────────────────────────────
 async function loadActivity(taskId) {
-  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/activity`);
+  const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${taskId}/activity`);
   const acts = res.ok ? await res.json() : [];
   el("activity-list").innerHTML = acts.map(a => `
     <div class="activity-item">
@@ -584,7 +607,7 @@ async function saveReminder() {
   if (!editingTaskId) return;
   const val = el("task-reminder-input").value;
   if (!val) return;
-  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}/reminders`, "POST", { remind_at: val });
+  await apiFetch(`/api/task-boards/${editingBoardId}/tasks/${editingTaskId}/reminders`, "POST", { remind_at: val });
   toast("یادآور ثبت شد");
 }
 
