@@ -674,6 +674,10 @@ class Repository:
                 new_due = None
         else:
             new_due = None
+        # preserve tags from the completed instance
+        raw_tags = task.get("tags") or ""
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+
         self.add_task(
             task["title"],
             body=task.get("body"),
@@ -683,6 +687,7 @@ class Repository:
             priority=task.get("priority", "medium"),
             assignee_email=task.get("assignee_email"),
             recurrence=rec,
+            tags=tags,
             actor_email="system",
         )
 
