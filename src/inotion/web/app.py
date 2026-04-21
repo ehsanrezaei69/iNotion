@@ -465,21 +465,26 @@ def create_app() -> FastAPI:
     # ── Legacy /api/agent (kept for backward compat) ──────────────────────────
 
     @app.post("/api/agent")
-    def run_agent_legacy(payload: dict[str, Any], r: RepoDash) -> dict[str, Any]:
-        """Non-streaming agent endpoint kept for CLI backward compatibility."""
-        from inotion.web import agent_runner as ar  # noqa: PLC0415
+    def run_agent_legacy(payload: dict[str, Any], r: RepoDash, request: Request) -> dict[str, Any]:
+        """Non-streaming agent endpoint kept for CLI backward compatibility.
+        Buffers stream_agent() output and returns a single JSON response.
+        """
         instruction = str(payload.get("instruction") or "").strip()
         if not instruction:
             raise HTTPException(status_code=400, detail="instruction required")
+        owner = _session_owner(request) or r.owner_email or ""
+        board_id = payload.get("board_id")
         try:
-            ctx = ar.scrub_context(ar.snapshot_all_boards(r))
-            plan = ar.plan_with_openai(instruction, context=ctx)
-            summary = str(plan.get("summary") or "").strip()
-            cal_json = None
-            if settings_web.auth_enabled() and r.owner_email:
-                cal_json = r.get_calendar_credentials_json(r.owner_email)
-            log = ar.execute_plan(r, plan, calendar_credentials_json=cal_json)
-            return {"summary": summary, "log": log}
+            chunks: list[str] = []
+            for line in stream_agent(instruction, r, board_id, owner):
+                # strip SSE framing ("data: ...\n\n") to collect plain text
+                if line.startswith("data: "):
+                    text = line[6:].rstrip("\n")
+                    if text and text not in ("[DONE]",) and not text.startswith("[ERROR]"):
+                        chunks.append(text.replace("\\n", "\n"))
+                    elif text.startswith("[ERROR]"):
+                        raise RuntimeError(text[7:].strip())
+            return {"summary": "".join(chunks).strip(), "log": []}
         except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
         except Exception as e:  # noqa: BLE001
