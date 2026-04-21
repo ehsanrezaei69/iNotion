@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inotion"
-version = "0.8.0"
+version = "0.9.0"
 description = "Task-first workspace with AI Agent, voice input, filters, calendar, and Kanban"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,7 +36,7 @@ inotion = "inotion.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-inotion = ["web/static/*.html", "web/static/*.css", "web/static/*.js"]
+inotion = ["web/static/*.html", "web/static/*.css", "web/static/*.js", "web/static/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
