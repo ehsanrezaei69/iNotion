@@ -1,61 +1,73 @@
 <!DOCTYPE html>
-<html lang="fa" dir="rtl">
+<html lang="fa" dir="rtl" data-theme="light" data-density="comfortable">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>iNotion — مدیریت وظایف</title>
+  <link rel="manifest" href="/static/manifest.json" />
+  <meta name="theme-color" content="#5b51e8" />
   <link rel="stylesheet" href="/static/styles.css" />
-  <!-- EasyMDE rich text editor -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/easymde@2.18.0/dist/easymde.min.css" />
-  <script src="https://cdn.jsdelivr.net/npm/easymde@2.18.0/dist/easymde.min.js"></script>
-  <!-- SortableJS for Kanban drag & drop -->
-  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js" defer></script>
 </head>
 <body>
 
-<!-- ═══════════════════ AUTH GATE ═══════════════════ -->
+<!-- ═══════════════ AUTH GATE ═══════════════ -->
 <div id="auth-gate" class="hidden">
   <div class="auth-box">
     <h1>iNotion</h1>
-    <p>برای ورود، یکی از روش‌های زیر را انتخاب کنید:</p>
+    <p>برای ورود یکی از روش‌های زیر را انتخاب کنید</p>
     <div id="google-btn-wrap">
-      <a href="/api/auth/login/google" class="btn btn-google">ورود با Google</a>
+      <a href="/api/auth/google" class="btn btn-google">
+        <span>🔑</span> ورود با Google
+      </a>
     </div>
     <div id="sms-form-wrap" class="hidden">
       <div id="sms-step1">
         <input id="sms-phone" type="tel" placeholder="شماره موبایل (مثلاً ۰۹۱۲۱۲۳۴۵۶۷)" />
-        <button class="btn btn-primary" onclick="sendOtp()">ارسال کد</button>
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="sendOtp()">ارسال کد</button>
       </div>
       <div id="sms-step2" class="hidden">
         <input id="sms-otp" type="text" placeholder="کد OTP" maxlength="8" />
-        <button class="btn btn-primary" onclick="verifyOtp()">تایید</button>
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="verifyOtp()">تایید</button>
       </div>
     </div>
-    <p id="auth-error" class="error hidden"></p>
+    <p id="auth-error" class="error hidden" style="margin-top:12px"></p>
   </div>
 </div>
 
-<!-- ═══════════════════ MAIN APP ═══════════════════ -->
+<!-- ═══════════════ MAIN APP ═══════════════ -->
 <div id="app" class="hidden">
 
-  <!-- Top Navigation -->
+  <!-- Header -->
   <header id="app-header">
     <div class="header-brand">
       <span class="logo">iNotion</span>
       <select id="board-select" class="board-select" onchange="onBoardChange(this.value)"></select>
-      <button class="btn btn-sm btn-outline" onclick="showNewBoardModal()">+ برد جدید</button>
+      <button class="btn btn-sm btn-outline" onclick="showNewBoardModal()">+ برد</button>
     </div>
     <nav class="main-nav">
-      <button class="nav-btn active" data-view="board" onclick="switchView('board')">📋 برد</button>
-      <button class="nav-btn" data-view="inbox" onclick="switchView('inbox')">📥 ورودی</button>
-      <button class="nav-btn" data-view="today" onclick="switchView('today')">☀️ امروز</button>
-      <button class="nav-btn" data-view="upcoming" onclick="switchView('upcoming')">📅 آینده</button>
-      <button class="nav-btn" data-view="list" onclick="switchView('list')">📄 لیست</button>
-      <button class="nav-btn" data-view="calendar" onclick="switchView('calendar')">🗓️ تقویم</button>
-      <button class="nav-btn" data-view="mine" onclick="switchView('mine')">👤 وظایف من</button>
+      <button class="nav-btn active" data-view="board"    onclick="switchView('board')">📋 برد</button>
+      <button class="nav-btn"        data-view="inbox"    onclick="switchView('inbox')">📥 ورودی</button>
+      <button class="nav-btn"        data-view="today"    onclick="switchView('today')">☀️ امروز</button>
+      <button class="nav-btn"        data-view="upcoming" onclick="switchView('upcoming')">📅 آینده</button>
+      <button class="nav-btn"        data-view="list"     onclick="switchView('list')">📄 لیست</button>
+      <button class="nav-btn"        data-view="calendar" onclick="switchView('calendar')">🗓️ تقویم</button>
+      <button class="nav-btn"        data-view="mine"     onclick="switchView('mine')">👤 من</button>
     </nav>
     <div class="header-actions">
-      <button class="btn btn-sm btn-primary" onclick="showNewTaskModal()">+ تسک جدید</button>
+      <!-- Inbox bell -->
+      <div style="position:relative">
+        <button class="inbox-bell" id="inbox-bell-btn" onclick="toggleInboxDropdown()" title="اعلان‌ها">🔔</button>
+        <span id="inbox-badge" class="inbox-badge hidden">0</span>
+        <div id="inbox-dropdown" class="inbox-dropdown hidden"></div>
+      </div>
+      <!-- Dark mode toggle -->
+      <button class="dark-toggle" onclick="toggleDarkMode()" title="تغییر حالت">🌙</button>
+      <!-- Density toggle -->
+      <button class="dark-toggle" onclick="toggleDensity()" title="فشردگی نمایش" style="font-size:13px">⠿</button>
+      <!-- Command Palette hint -->
+      <button class="btn btn-sm btn-outline" onclick="openCommandPalette()" title="Cmd+K">⌘K</button>
+      <button class="btn btn-sm btn-primary" onclick="showNewTaskModal()">+ تسک</button>
       <button class="btn btn-sm btn-outline" id="agent-toggle-btn" onclick="toggleAgent()">🤖 Agent</button>
       <span id="user-badge" class="user-badge hidden"></span>
       <a href="/api/auth/logout" id="logout-link" class="btn btn-sm btn-ghost hidden">خروج</a>
@@ -81,39 +93,58 @@
       <select id="filter-tag" onchange="applyFilters()">
         <option value="">همه برچسب‌ها</option>
       </select>
-      <input id="filter-due-after" type="date" title="از تاریخ" onchange="applyFilters()" />
+      <input id="filter-due-after"  type="date" title="از تاریخ" onchange="applyFilters()" />
       <input id="filter-due-before" type="date" title="تا تاریخ" onchange="applyFilters()" />
-      <button class="btn btn-sm btn-ghost" onclick="clearFilters()">✕ پاک کردن</button>
+      <button class="btn btn-sm btn-ghost" onclick="clearFilters()">✕ پاک</button>
     </div>
     <div id="active-filter-chips" class="filter-chips"></div>
   </div>
 
-  <!-- Main Content -->
+  <!-- Main Layout -->
   <div id="main-layout">
-
-    <!-- Content Area -->
     <div id="content-area">
+
+      <!-- Stats widget -->
+      <div id="stats-widget" class="hidden">
+        <div class="stats-item">
+          <span class="stats-label">امروز</span>
+          <span class="stats-value" id="stats-today">0/0</span>
+        </div>
+        <div class="stats-progress">
+          <div style="display:flex;justify-content:space-between;margin-bottom:5px">
+            <span style="font-size:12px;color:var(--text-muted)">پیشرفت کل</span>
+            <span style="font-size:12px;font-weight:600" id="stats-pct">0%</span>
+          </div>
+          <div class="progress-bar-wrap">
+            <div class="progress-bar-fill" id="stats-bar" style="width:0%"></div>
+          </div>
+        </div>
+        <div class="stats-item">
+          <span class="stats-label">کل انجام‌شده</span>
+          <span class="stats-value" id="stats-total">0/0</span>
+        </div>
+      </div>
 
       <!-- Board View -->
       <div id="view-board" class="view-section">
         <div id="kanban-board" class="kanban-board">
           <div class="kanban-col" data-status="todo">
             <div class="kanban-col-header">
-              <span class="col-title">📋 باید انجام شود</span>
+              <span>📋 باید انجام شود</span>
               <span class="col-count" id="count-todo">0</span>
             </div>
             <div class="kanban-cards" id="col-todo"></div>
           </div>
           <div class="kanban-col" data-status="doing">
             <div class="kanban-col-header">
-              <span class="col-title">⏳ در حال انجام</span>
+              <span>⏳ در حال انجام</span>
               <span class="col-count" id="count-doing">0</span>
             </div>
             <div class="kanban-cards" id="col-doing"></div>
           </div>
           <div class="kanban-col" data-status="done">
             <div class="kanban-col-header">
-              <span class="col-title">✅ انجام شده</span>
+              <span>✅ انجام شده</span>
               <span class="col-count" id="count-done">0</span>
             </div>
             <div class="kanban-cards" id="col-done"></div>
@@ -121,15 +152,15 @@
         </div>
       </div>
 
-      <!-- List / Inbox / Today / Upcoming / Mine Views -->
+      <!-- List View -->
       <div id="view-list" class="view-section hidden">
-        <h2 id="list-view-title">لیست تسک‌ها</h2>
+        <h2 id="list-view-title" style="margin-bottom:16px;font-size:18px;font-weight:700"></h2>
         <div id="task-list-container"></div>
       </div>
 
       <!-- Calendar View -->
       <div id="view-calendar" class="view-section hidden">
-        <div id="calendar-nav" class="calendar-nav">
+        <div class="calendar-nav">
           <button class="btn btn-sm btn-outline" onclick="calPrevMonth()">→</button>
           <span id="calendar-month-label"></span>
           <button class="btn btn-sm btn-outline" onclick="calNextMonth()">←</button>
@@ -147,37 +178,26 @@
       <div class="agent-header">
         <span class="agent-title">🤖 Agent</span>
         <span class="agent-subtitle">GPT-4o · ابزار + حافظه</span>
-        <button class="btn btn-sm btn-ghost" onclick="toggleAgent()" title="بستن">✕</button>
+        <button class="btn btn-sm btn-ghost" onclick="toggleAgent()">✕</button>
       </div>
       <div id="agent-messages" class="agent-messages">
         <div class="agent-empty-hint">
-          <p>بپرسید یا دستور بدید:</p>
+          <p style="font-weight:600;margin-bottom:6px">نمونه دستورات:</p>
           <ul>
             <li>«۵ تسک برای کمپین بازاریابی بساز»</li>
             <li>«امروز چی باید انجام بدم؟»</li>
-            <li>«تسک‌های high priority هفته جاری رو نشون بده»</li>
+            <li>«تسک‌های high priority نشون بده»</li>
             <li>«تسک #۳ رو به done تغییر بده»</li>
           </ul>
         </div>
       </div>
       <div class="agent-input-area">
         <div class="agent-input-row">
-          <textarea
-            id="agent-input"
-            class="agent-input"
-            placeholder="پیام یا دستور..."
-            rows="2"
-            onkeydown="agentKeydown(event)"
-          ></textarea>
-          <button
-            id="mic-btn"
-            class="mic-btn"
-            title="ضبط صدا (نگه دارید)"
-            onmousedown="startRecording()"
-            onmouseup="stopRecording()"
-            ontouchstart="startRecording()"
-            ontouchend="stopRecording()"
-          >🎤</button>
+          <textarea id="agent-input" class="agent-input" placeholder="پیام یا دستور..." rows="2"
+            onkeydown="agentKeydown(event)"></textarea>
+          <button id="mic-btn" class="mic-btn" title="ضبط صدا (نگه دارید)"
+            onmousedown="startRecording()" onmouseup="stopRecording()"
+            ontouchstart="startRecording()" ontouchend="stopRecording()">🎤</button>
         </div>
         <button class="btn btn-primary btn-full" onclick="sendAgentMessage()">ارسال</button>
       </div>
@@ -185,7 +205,7 @@
   </div>
 </div>
 
-<!-- ═══════════════════ TASK MODAL ═══════════════════ -->
+<!-- ═══════════════ TASK MODAL ═══════════════ -->
 <div id="task-modal" class="modal hidden" onclick="modalBgClick(event)">
   <div class="modal-box">
     <div class="modal-header">
@@ -193,7 +213,6 @@
       <button class="btn btn-ghost" onclick="closeTaskModal()">✕</button>
     </div>
     <div class="modal-body">
-      <!-- Basic fields -->
       <input id="task-title-input" type="text" placeholder="عنوان تسک *" class="input-full" required />
       <div class="form-row">
         <label>وضعیت
@@ -218,56 +237,57 @@
         <label>تکرار
           <select id="task-recurrence-input">
             <option value="">یک‌بار</option>
-            <option value="daily">روزانه</option>
-            <option value="weekly">هفتگی</option>
-            <option value="monthly">ماهانه</option>
+            <option value="daily">روزانه 🔄</option>
+            <option value="weekly">هفتگی 🔄</option>
+            <option value="monthly">ماهانه 🔄</option>
           </select>
         </label>
         <label>مسئول
-          <input id="task-assignee-input" type="text" placeholder="ایمیل مسئول" />
+          <input id="task-assignee-input" type="text" placeholder="ایمیل یا شماره" />
         </label>
       </div>
-      <label>برچسب‌ها (با کاما جدا کنید)
-        <input id="task-tags-input" type="text" placeholder="مثلاً: بازاریابی, فنی" class="input-full" />
+      <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">برچسب‌ها (با کاما)
+        <input id="task-tags-input" type="text" placeholder="مثلاً: کار, فنی, مهم" class="input-full" style="margin-top:4px" />
       </label>
-      <!-- Rich text description -->
-      <label>توضیحات</label>
-      <textarea id="task-body-input" class="input-full" rows="6" placeholder="توضیحات تسک..."></textarea>
-      <!-- Reminder -->
+      <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">توضیحات
+        <textarea id="task-body-input" class="input-full" rows="5" placeholder="توضیحات تسک..." style="margin-top:4px"></textarea>
+      </label>
       <div class="form-row">
         <label>یادآور
           <input id="task-reminder-input" type="datetime-local" />
         </label>
-        <button class="btn btn-sm btn-outline" onclick="saveReminder()">+ ذخیره یادآور</button>
+        <div style="display:flex;align-items:flex-end">
+          <button class="btn btn-sm btn-outline" onclick="saveReminder()">+ ذخیره یادآور</button>
+        </div>
       </div>
       <!-- Attachments -->
       <div id="attachment-section">
-        <label>پیوست‌ها
-          <input type="file" id="attachment-file" onchange="uploadAttachment()" />
+        <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">پیوست‌ها
+          <input type="file" id="attachment-file" onchange="uploadAttachment()" style="margin-top:4px" />
         </label>
         <div id="attachment-list" class="attachment-list"></div>
       </div>
       <!-- Subtasks -->
       <div id="subtask-section">
-        <label>زیرتسک‌ها</label>
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">زیرتسک‌ها</p>
         <div id="subtask-list" class="subtask-list"></div>
-        <div class="subtask-add-row">
+        <div class="subtask-add-row" style="margin-top:6px">
           <input id="new-subtask-input" type="text" placeholder="زیرتسک جدید..." class="input-full" onkeydown="subtaskKeydown(event)" />
-          <button class="btn btn-sm btn-outline" onclick="addSubtask()">+ افزودن</button>
+          <button class="btn btn-sm btn-outline" onclick="addSubtask()">+</button>
         </div>
       </div>
       <!-- Comments -->
       <div id="comment-section" class="hidden">
-        <label>نظرات</label>
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">نظرات</p>
         <div id="comment-list" class="comment-list"></div>
-        <div class="subtask-add-row">
-          <input id="new-comment-input" type="text" placeholder="نظر جدید..." class="input-full" onkeydown="commentKeydown(event)" />
+        <div class="subtask-add-row" style="margin-top:6px">
+          <input id="new-comment-input" type="text" placeholder="نظر..." class="input-full" onkeydown="commentKeydown(event)" />
           <button class="btn btn-sm btn-outline" onclick="addComment()">ارسال</button>
         </div>
       </div>
-      <!-- Activity log -->
+      <!-- Activity -->
       <div id="activity-section" class="hidden">
-        <label>تاریخچه فعالیت</label>
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">تاریخچه</p>
         <div id="activity-list" class="activity-list"></div>
       </div>
     </div>
@@ -287,7 +307,32 @@
       <button class="btn btn-ghost" onclick="closeNewBoardModal()">✕</button>
     </div>
     <div class="modal-body">
-      <input id="new-board-title" type="text" placeholder="نام برد" class="input-full" onkeydown="if(event.key==='Enter')createBoard()" />
+      <input id="new-board-title" type="text" placeholder="نام برد" class="input-full"
+        onkeydown="if(event.key==='Enter')createBoard()" />
+      <!-- Board Templates -->
+      <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-top:8px">یا از یک قالب شروع کن:</p>
+      <div class="template-grid" style="margin-top:8px">
+        <div class="template-card" data-tpl="blank" onclick="selectTemplate('blank')">
+          <div class="template-icon">⬜</div>
+          <div class="template-name">خالی</div>
+          <div class="template-desc">شروع از صفر</div>
+        </div>
+        <div class="template-card" data-tpl="personal" onclick="selectTemplate('personal')">
+          <div class="template-icon">👤</div>
+          <div class="template-name">شخصی</div>
+          <div class="template-desc">کارهای هفتگی</div>
+        </div>
+        <div class="template-card" data-tpl="sprint" onclick="selectTemplate('sprint')">
+          <div class="template-icon">🚀</div>
+          <div class="template-name">اسپرینت</div>
+          <div class="template-desc">backlog + sprint</div>
+        </div>
+        <div class="template-card" data-tpl="review" onclick="selectTemplate('review')">
+          <div class="template-icon">🔄</div>
+          <div class="template-name">مرور هفتگی</div>
+          <div class="template-desc">plan / do / review</div>
+        </div>
+      </div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-primary" onclick="createBoard()">ایجاد</button>
@@ -295,7 +340,27 @@
   </div>
 </div>
 
-<!-- Toast notifications -->
+<!-- Command Palette -->
+<div id="command-palette" class="hidden" onclick="if(event.target===this)closeCommandPalette()">
+  <div class="cp-box">
+    <input id="cp-input" type="text" class="cp-input" placeholder="دستور یا تسک جستجو کنید..."
+      oninput="filterCommands(this.value)" onkeydown="cpKeydown(event)" autocomplete="off" />
+    <div id="cp-results" class="cp-results"></div>
+  </div>
+</div>
+
+<!-- Quick Add FAB -->
+<div id="quick-add-fab">
+  <button class="fab-btn" onclick="toggleFab()" title="تسک سریع (+)">+</button>
+  <div id="fab-input-wrap" class="fab-input-wrap hidden">
+    <input id="fab-input" type="text" class="fab-input" placeholder="عنوان تسک... (فردا، هفته دیگر، مهم)"
+      oninput="previewNlp(this.value)" onkeydown="fabKeydown(event)" />
+    <button class="btn btn-sm btn-primary" onclick="quickAddTask()">+</button>
+  </div>
+  <div id="nlp-preview" class="nlp-preview hidden"></div>
+</div>
+
+<!-- Toasts -->
 <div id="toast-container"></div>
 
 <script src="/static/app.js"></script>

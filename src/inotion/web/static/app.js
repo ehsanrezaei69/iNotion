@@ -1,7 +1,9 @@
 /**
- * iNotion Frontend — v0.8
+ * iNotion Frontend — v0.9
  * Views: Board (Kanban), Inbox, Today, Upcoming, List, Calendar, Mine
- * Features: Filters, Agent (SSE streaming), Voice (Whisper), Reminders, Comments, Subtasks
+ * Features: Filters, Agent (SSE), Voice (Whisper), Reminders, Comments, Subtasks,
+ *           Dark Mode, Command Palette, Keyboard Shortcuts, Quick-Add FAB + NLP,
+ *           Inbox Bell, Stats Widget, Board Templates, PWA
  */
 "use strict";
 
@@ -22,12 +24,22 @@ let audioChunks = [];
 let isRecording = false;
 let agentVisible = true;
 let filterDebounceTimer = null;
+let cpActiveIndex = -1;
+let cpItems = [];
+let selectedTemplate = "blank";
+let fabOpen = false;
 const currentFilters = { q: "", status: "", priority: "", tag: "", due_after: "", due_before: "" };
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 (async function init() {
+  loadTheme();
+  // Register PWA service worker
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/static/sw.js").catch(() => {});
+  }
   await detectAuth();
   setInterval(pollReminders, 60000);
+  setInterval(pollInbox, 120000);
   pollReminders();
 })();
 
@@ -70,16 +82,338 @@ function showApp() {
       el("logout-link").classList.remove("hidden");
     }
   }).catch(() => {});
-  // Request notification permission early
-  if (Notification.permission === "default") {
-    Notification.requestPermission();
+  if (Notification.permission === "default") Notification.requestPermission();
+  // Register keyboard shortcuts globally
+  document.addEventListener("keydown", handleGlobalKey);
+  pollInbox();
+}
+
+// ── Dark Mode ─────────────────────────────────────────────────────────────────
+function loadTheme() {
+  const saved = localStorage.getItem("inotion-theme") || "light";
+  document.documentElement.setAttribute("data-theme", saved);
+  const btn = el("dark-toggle") || null;
+  if (btn) btn.textContent = saved === "dark" ? "☀️" : "🌙";
+}
+function toggleDarkMode() {
+  const cur = document.documentElement.getAttribute("data-theme");
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  localStorage.setItem("inotion-theme", next);
+  const btn = document.querySelector(".dark-toggle");
+  if (btn) btn.textContent = next === "dark" ? "☀️" : "🌙";
+}
+function toggleDensity() {
+  const cur = document.documentElement.getAttribute("data-density");
+  document.documentElement.setAttribute("data-density", cur === "compact" ? "comfortable" : "compact");
+}
+
+// ── Keyboard shortcuts ────────────────────────────────────────────────────────
+function handleGlobalKey(e) {
+  const tag = (document.activeElement?.tagName || "").toLowerCase();
+  const inInput = tag === "input" || tag === "textarea" || tag === "select";
+  // Cmd/Ctrl+K → command palette (always)
+  if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+    e.preventDefault();
+    openCommandPalette();
+    return;
+  }
+  if (inInput) return;
+  switch (e.key) {
+    case "c": case "C": showNewTaskModal(); break;
+    case "f": case "F": el("filter-q")?.focus(); break;
+    case "1": switchView("board"); break;
+    case "2": switchView("list"); break;
+    case "3": switchView("calendar"); break;
+    case "4": switchView("today"); break;
+    case "5": switchView("mine"); break;
+    case "Escape":
+      closeTaskModal();
+      closeCommandPalette();
+      closeFab();
+      break;
+  }
+}
+
+// ── Inbox Bell ────────────────────────────────────────────────────────────────
+async function pollInbox() {
+  try {
+    const res = await fetch("/api/inbox");
+    if (!res.ok) return;
+    const data = await res.json();
+    const total = data.total || 0;
+    const badge = el("inbox-badge");
+    if (total > 0) {
+      badge.textContent = total > 9 ? "9+" : total;
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  } catch { /* silent */ }
+}
+
+function toggleInboxDropdown() {
+  const dd = el("inbox-dropdown");
+  if (!dd.classList.contains("hidden")) {
+    dd.classList.add("hidden");
+    return;
+  }
+  loadInboxDropdown();
+}
+
+async function loadInboxDropdown() {
+  const dd = el("inbox-dropdown");
+  dd.innerHTML = '<div class="inbox-empty">در حال بارگذاری...</div>';
+  dd.classList.remove("hidden");
+  try {
+    const res = await fetch("/api/inbox");
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    let html = "";
+    if (data.overdue?.length) {
+      html += '<div class="inbox-section-title">⚠️ عقب‌افتاده</div>';
+      html += data.overdue.slice(0, 5).map(t => `
+        <div class="inbox-item" onclick="openTask(${t.id}, ${t.board_id || 'null'});toggleInboxDropdown()">
+          <div class="inbox-item-dot overdue"></div>
+          <div class="inbox-item-text">
+            <div class="inbox-item-title">${escHtml(t.title)}</div>
+            <div class="inbox-item-meta">${t.due_at?.slice(0,10) || ""}</div>
+          </div>
+        </div>`).join("");
+    }
+    if (data.due_today?.length) {
+      html += '<div class="inbox-section-title">☀️ امروز</div>';
+      html += data.due_today.slice(0, 5).map(t => `
+        <div class="inbox-item" onclick="openTask(${t.id}, ${t.board_id || 'null'});toggleInboxDropdown()">
+          <div class="inbox-item-dot today"></div>
+          <div class="inbox-item-text">
+            <div class="inbox-item-title">${escHtml(t.title)}</div>
+            <div class="inbox-item-meta">${t.priority}</div>
+          </div>
+        </div>`).join("");
+    }
+    if (!html) html = '<div class="inbox-empty">🎉 همه چیز در نظم است!</div>';
+    dd.innerHTML = html;
+  } catch {
+    dd.innerHTML = '<div class="inbox-empty">خطا در بارگذاری</div>';
+  }
+  // close on outside click
+  setTimeout(() => document.addEventListener("click", function handler(e) {
+    if (!el("inbox-dropdown").contains(e.target) && e.target !== el("inbox-bell-btn")) {
+      el("inbox-dropdown").classList.add("hidden");
+      document.removeEventListener("click", handler);
+    }
+  }), 0);
+}
+
+// ── Stats Widget ──────────────────────────────────────────────────────────────
+async function loadStatsWidget() {
+  try {
+    const res = await fetch("/api/stats/daily");
+    if (!res.ok) return;
+    const d = await res.json();
+    const w = el("stats-widget");
+    w.classList.remove("hidden");
+    el("stats-today").textContent = `${d.today_done}/${d.today_total}`;
+    el("stats-total").textContent = `${d.total_done}/${d.total}`;
+    el("stats-pct").textContent = `${d.pct}%`;
+    el("stats-bar").style.width = `${d.pct}%`;
+  } catch { /* silent */ }
+}
+
+// ── Command Palette ───────────────────────────────────────────────────────────
+const CP_COMMANDS = [
+  { icon: "➕", label: "تسک جدید",            shortcut: "C",    action: () => showNewTaskModal() },
+  { icon: "🔍", label: "جستجو",               shortcut: "F",    action: () => el("filter-q")?.focus() },
+  { icon: "📋", label: "نمای Board",           shortcut: "1",    action: () => switchView("board") },
+  { icon: "📄", label: "نمای لیست",            shortcut: "2",    action: () => switchView("list") },
+  { icon: "🗓️", label: "نمای تقویم",           shortcut: "3",    action: () => switchView("calendar") },
+  { icon: "☀️", label: "امروز",               shortcut: "4",    action: () => switchView("today") },
+  { icon: "📅", label: "آینده",               shortcut: "",     action: () => switchView("upcoming") },
+  { icon: "👤", label: "وظایف من",             shortcut: "5",    action: () => switchView("mine") },
+  { icon: "📥", label: "ورودی",               shortcut: "",     action: () => switchView("inbox") },
+  { icon: "🌙", label: "تغییر حالت روشن/تاریک", shortcut: "",     action: () => toggleDarkMode() },
+  { icon: "🤖", label: "Agent را باز/بسته کن", shortcut: "",     action: () => toggleAgent() },
+  { icon: "🔴", label: "فیلتر: اولویت بالا",   shortcut: "",     action: () => { el("filter-priority").value="high"; applyFilters(); } },
+  { icon: "🔔", label: "Daily Digest SMS",     shortcut: "",     action: () => triggerDailyDigest() },
+];
+
+function openCommandPalette() {
+  el("command-palette").classList.remove("hidden");
+  el("cp-input").value = "";
+  filterCommands("");
+  setTimeout(() => el("cp-input").focus(), 50);
+}
+function closeCommandPalette() { el("command-palette").classList.add("hidden"); cpActiveIndex = -1; }
+
+function filterCommands(q) {
+  const lq = q.toLowerCase();
+  cpItems = CP_COMMANDS.filter(c => !lq || c.label.includes(lq) || c.shortcut.toLowerCase().includes(lq));
+  renderCpResults();
+}
+
+function renderCpResults() {
+  const container = el("cp-results");
+  if (!cpItems.length) {
+    container.innerHTML = '<div class="cp-empty">دستوری یافت نشد</div>';
+    return;
+  }
+  container.innerHTML = cpItems.map((c, i) => `
+    <div class="cp-item${i === cpActiveIndex ? " active" : ""}" onclick="executeCpItem(${i})">
+      <span class="cp-item-icon">${c.icon}</span>
+      <span class="cp-item-label">${escHtml(c.label)}</span>
+      ${c.shortcut ? `<span class="cp-item-shortcut">${c.shortcut}</span>` : ""}
+    </div>`).join("");
+}
+
+function executeCpItem(i) {
+  closeCommandPalette();
+  cpItems[i]?.action();
+}
+
+function cpKeydown(e) {
+  if (e.key === "Escape") { closeCommandPalette(); return; }
+  if (e.key === "ArrowDown") { cpActiveIndex = Math.min(cpActiveIndex + 1, cpItems.length - 1); renderCpResults(); return; }
+  if (e.key === "ArrowUp")   { cpActiveIndex = Math.max(cpActiveIndex - 1, 0); renderCpResults(); return; }
+  if (e.key === "Enter" && cpActiveIndex >= 0) { executeCpItem(cpActiveIndex); }
+}
+
+async function triggerDailyDigest() {
+  toast("در حال ارسال Daily Digest...", "info");
+  try {
+    const res = await apiFetch("/api/agent/daily-digest", "POST", {});
+    if (!res.ok) throw new Error();
+    const d = await res.json();
+    toast(d.digest?.slice(0, 80) || "Digest آماده شد", "success", 6000);
+  } catch { toast("خطا در ارسال Digest", "error"); }
+}
+
+// ── Quick Add FAB + NLP ───────────────────────────────────────────────────────
+function toggleFab() {
+  fabOpen = !fabOpen;
+  const wrap = el("fab-input-wrap");
+  if (fabOpen) {
+    wrap.classList.remove("hidden");
+    el("fab-input").focus();
+  } else {
+    closeFab();
+  }
+}
+function closeFab() {
+  fabOpen = false;
+  el("fab-input-wrap")?.classList.add("hidden");
+  el("nlp-preview")?.classList.add("hidden");
+  if (el("fab-input")) el("fab-input").value = "";
+}
+
+function previewNlp(text) {
+  const parsed = parseNlp(text);
+  const preview = el("nlp-preview");
+  const tags = [];
+  if (parsed.priority === "high") tags.push(`<span class="nlp-tag">🔴 مهم</span>`);
+  if (parsed.due_at) tags.push(`<span class="nlp-tag">📅 ${parsed.due_at}</span>`);
+  if (tags.length) {
+    preview.innerHTML = tags.join("");
+    preview.classList.remove("hidden");
+  } else {
+    preview.classList.add("hidden");
+  }
+}
+
+function parseNlp(text) {
+  const today = new Date();
+  const result = { title: text, due_at: null, priority: "medium" };
+  const lower = text.toLowerCase();
+  // Due date keywords (Persian)
+  if (lower.includes("فردا") || lower.includes("فردا")) {
+    const d = new Date(today); d.setDate(d.getDate() + 1);
+    result.due_at = d.toISOString().slice(0, 10);
+  } else if (lower.includes("پس‌فردا") || lower.includes("پسفردا")) {
+    const d = new Date(today); d.setDate(d.getDate() + 2);
+    result.due_at = d.toISOString().slice(0, 10);
+  } else if (lower.includes("هفته دیگر") || lower.includes("هفته‌ی دیگر")) {
+    const d = new Date(today); d.setDate(d.getDate() + 7);
+    result.due_at = d.toISOString().slice(0, 10);
+  } else if (lower.includes("ماه دیگر")) {
+    const d = new Date(today); d.setMonth(d.getMonth() + 1);
+    result.due_at = d.toISOString().slice(0, 10);
+  } else if (lower.includes("امروز")) {
+    result.due_at = today.toISOString().slice(0, 10);
+  }
+  // Priority keywords
+  if (lower.includes("مهم") || lower.includes("فوری") || lower.includes("ضروری")) {
+    result.priority = "high";
+  } else if (lower.includes("کم‌اهمیت") || lower.includes("کم اهمیت")) {
+    result.priority = "low";
+  }
+  return result;
+}
+
+function fabKeydown(e) {
+  if (e.key === "Enter") { e.preventDefault(); quickAddTask(); }
+  if (e.key === "Escape") { closeFab(); }
+}
+
+async function quickAddTask() {
+  const raw = el("fab-input").value.trim();
+  if (!raw || !currentBoardId) return;
+  const parsed = parseNlp(raw);
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks`, "POST", {
+    title: parsed.title,
+    priority: parsed.priority,
+    due_at: parsed.due_at,
+    status: "todo",
+  });
+  toast(`تسک اضافه شد: ${raw.slice(0, 40)}`);
+  closeFab();
+  await switchView(currentView);
+}
+
+// ── Board Templates ───────────────────────────────────────────────────────────
+const TEMPLATES = {
+  blank: { tasks: [] },
+  personal: {
+    tasks: [
+      { title: "برنامه‌ریزی هفتگی", status: "todo", priority: "high" },
+      { title: "پاسخ به ایمیل‌ها", status: "todo", priority: "medium" },
+      { title: "مرور اهداف ماهانه", status: "doing", priority: "medium" },
+    ],
+  },
+  sprint: {
+    tasks: [
+      { title: "تعریف اهداف Sprint", status: "todo", priority: "high" },
+      { title: "تقسیم وظایف تیم", status: "todo", priority: "high" },
+      { title: "نوشتن تست‌ها", status: "doing", priority: "medium" },
+      { title: "Retrospective جلسه", status: "todo", priority: "low" },
+    ],
+  },
+  review: {
+    tasks: [
+      { title: "مرور هفته گذشته", status: "todo", priority: "high" },
+      { title: "تعیین اولویت‌های هفته جاری", status: "todo", priority: "high" },
+      { title: "بررسی پیشرفت اهداف", status: "doing", priority: "medium" },
+    ],
+  },
+};
+
+function selectTemplate(tpl) {
+  selectedTemplate = tpl;
+  document.querySelectorAll(".template-card").forEach(c => {
+    c.classList.toggle("selected", c.dataset.tpl === tpl);
+  });
+}
+
+async function applyBoardTemplate(boardId) {
+  const tpl = TEMPLATES[selectedTemplate] || TEMPLATES.blank;
+  for (const t of tpl.tasks) {
+    await apiFetch(`/api/task-boards/${boardId}/tasks`, "POST", t);
   }
 }
 
 // ── Auth (SMS OTP) ────────────────────────────────────────────────────────────
 async function sendOtp() {
   const phone = el("sms-phone").value.trim();
-  const res = await apiFetch("/api/auth/sms/send", "POST", { phone });
+  const res = await apiFetch("/api/auth/sms/request", "POST", { phone });
   if (res.ok) {
     el("sms-step1").classList.add("hidden");
     el("sms-step2").classList.remove("hidden");
@@ -111,6 +445,8 @@ async function loadBoards() {
     el("board-select").value = currentBoardId;
     await loadTagsForFilter();
     await switchView(currentView);
+    loadStatsWidget();
+    pollInbox();
   }
 }
 
@@ -139,18 +475,25 @@ function showNewBoardModal() { el("new-board-modal").classList.remove("hidden");
 function closeNewBoardModal() { el("new-board-modal").classList.add("hidden"); }
 
 async function createBoard() {
-  const title = el("new-board-title").value.trim();
-  if (!title) return;
+  const titleInput = el("new-board-title").value.trim();
+  const title = titleInput || (selectedTemplate !== "blank" ? templateLabel(selectedTemplate) : "برد جدید");
   const res = await apiFetch("/api/task-boards", "POST", { title });
   if (res.ok) {
+    const b = await res.json();
+    await applyBoardTemplate(b.id);
     closeNewBoardModal();
     el("new-board-title").value = "";
+    selectedTemplate = "blank";
+    document.querySelectorAll(".template-card").forEach(c => c.classList.remove("selected"));
     await loadBoards();
-    const b = await res.json();
     currentBoardId = b.id;
     el("board-select").value = currentBoardId;
     await switchView(currentView);
   } else { toast("خطا در ایجاد برد", "error"); }
+}
+
+function templateLabel(tpl) {
+  return { personal: "کارهای شخصی", sprint: "اسپرینت", review: "مرور هفتگی" }[tpl] || "برد جدید";
 }
 
 // ── Views ─────────────────────────────────────────────────────────────────────

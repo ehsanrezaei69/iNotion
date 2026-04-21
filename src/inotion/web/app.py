@@ -370,6 +370,54 @@ def create_app() -> FastAPI:
             r.mark_reminder_sent(rem["id"])
         return due
 
+    # ── Notification inbox (bell icon in header) ──────────────────────────────
+
+    @app.get("/api/inbox")
+    def inbox_notifications(r: RepoDash) -> dict[str, Any]:
+        """Combines overdue tasks + due today + pending reminders for the bell icon."""
+        from datetime import date as _date  # noqa: PLC0415
+        today = _date.today().isoformat()
+        all_tasks = r.list_tasks()
+        overdue = [
+            t for t in all_tasks
+            if t.get("due_at") and t["due_at"][:10] < today and t["status"] != "done"
+        ]
+        due_today = [
+            t for t in all_tasks
+            if t.get("due_at") and t["due_at"][:10] == today and t["status"] != "done"
+        ]
+        reminders = r.list_due_reminders()
+        return {
+            "overdue": overdue,
+            "due_today": due_today,
+            "reminders": reminders,
+            "total": len(overdue) + len(due_today) + len(reminders),
+        }
+
+    # ── Daily stats widget ────────────────────────────────────────────────────
+
+    @app.get("/api/stats/daily")
+    def daily_stats(r: RepoDash) -> dict[str, Any]:
+        """Progress widget data: done/total for today + streak."""
+        from datetime import date as _date  # noqa: PLC0415
+        today = _date.today().isoformat()
+        all_tasks = r.list_tasks()
+        root_tasks = [t for t in all_tasks if not t.get("parent_id")]
+        today_tasks = [
+            t for t in root_tasks
+            if t.get("due_at") and t["due_at"][:10] == today
+        ]
+        done_today = [t for t in today_tasks if t["status"] == "done"]
+        total_tasks = len(root_tasks)
+        done_total = len([t for t in root_tasks if t["status"] == "done"])
+        return {
+            "today_done": len(done_today),
+            "today_total": len(today_tasks),
+            "total_done": done_total,
+            "total": total_tasks,
+            "pct": round(done_total / total_tasks * 100) if total_tasks else 0,
+        }
+
     # ── Filtered views ────────────────────────────────────────────────────────
 
     @app.get("/api/tasks/inbox")
@@ -443,6 +491,31 @@ def create_app() -> FastAPI:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/api/agent/daily-digest")
+    def agent_daily_digest(r: RepoDash, request: Request) -> dict[str, str]:
+        """Generate a ≤160-char Persian SMS digest and optionally send via Pishgam."""
+        from inotion.web.agent_runner import generate_daily_digest  # noqa: PLC0415
+        owner = _session_owner(request) or r.owner_email or ""
+        try:
+            text = generate_daily_digest(r, owner)
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+
+        # Send via Pishgam if SMS auth is enabled and owner is a phone number
+        sms_sent = False
+        if settings_web.auth_enabled() and settings_web.auth_method() == "sms" and owner:
+            try:
+                from inotion.web import pishgam_otp  # noqa: PLC0415
+                import asyncio  # noqa: PLC0415
+                result = asyncio.get_event_loop().run_until_complete(
+                    pishgam_otp.send_sms(owner, text)
+                )
+                sms_sent = result
+            except Exception:  # noqa: BLE001
+                pass  # digest still returned even if SMS fails
+
+        return {"digest": text, "sms_sent": sms_sent}
 
     @app.get("/api/agent/history")
     def agent_history(r: RepoDash, board_id: int | None = None) -> list[dict[str, Any]]:

@@ -1,0 +1,29 @@
+{
+  "name": "iNotion — مدیریت وظایف",
+  "short_name": "iNotion",
+  "description": "مدیریت وظایف هوشمند با Agent هوش مصنوعی",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f4f8",
+  "theme_color": "#5b51e8",
+  "lang": "fa",
+  "dir": "rtl",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%235b51e8'/><text y='.9em' font-size='80' x='10'>✓</text></svg>",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["productivity", "utilities"],
+  "screenshots": [],
+  "shortcuts": [
+    {
+      "name": "تسک جدید",
+      "url": "/?action=new-task",
+      "description": "ایجاد تسک جدید"
+    }
+  ]
+}

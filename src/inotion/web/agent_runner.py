@@ -420,3 +420,43 @@ def stream_agent(
         repo.save_agent_message(board_id, owner_email, "assistant", full_response)
 
     yield "data: [DONE]\n\n"
+
+
+def generate_daily_digest(repo: Repository, owner_email: str) -> str:
+    """
+    Generate a short Persian SMS digest (≤160 chars) of today's tasks using GPT-4o.
+    Returns the digest text, or raises RuntimeError on failure.
+    """
+    import os  # noqa: PLC0415
+    try:
+        from openai import OpenAI  # noqa: PLC0415
+    except ImportError as exc:
+        raise RuntimeError("openai not installed") from exc
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY not set")
+
+    snapshot = repo.task_snapshot()
+    client = OpenAI(api_key=api_key)
+    resp = client.chat.completions.create(
+        model="gpt-4o",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "تو یک دستیار مدیریت وظایف فارسی هستی. "
+                    "یک پیام کوتاه پیامکی (حداکثر ۱۶۰ کاراکتر) از وظایف امروز و فردا بساز. "
+                    "فقط مهم‌ترین موارد را بیاور. با 'iNotion:' شروع کن."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"وظایف workspace:\n{snapshot}\n\nخلاصه کوتاه پیامکی بساز:",
+            },
+        ],
+        max_tokens=100,
+        temperature=0.4,
+    )
+    text = (resp.choices[0].message.content or "").strip()
+    return text[:160]

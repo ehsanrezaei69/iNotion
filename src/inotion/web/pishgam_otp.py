@@ -122,3 +122,41 @@ def send_otp_sms(*, mobile: str, code: str, timeout: float = 25.0) -> tuple[bool
                 return False, f"provider body may indicate failure: {text}"
 
     return True, f"HTTP {resp.status_code} {text[:200]}".strip()
+
+
+async def send_sms(phone: str, message: str, timeout: float = 10.0) -> bool:
+    """
+    Send an arbitrary SMS (not OTP) via Pishgam API.
+    Uses the same URL/token/headers as OTP but with a plain text body.
+    Returns True on success, False on failure.
+    Requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN to be set.
+    """
+    url = os.environ.get("INOTION_PISHGAM_OTP_URL", "").strip()
+    token = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
+    if not url or not token:
+        return False
+
+    headers = {**_auth_headers(), "Content-Type": "application/json"}
+    extra_raw = os.environ.get("INOTION_PISHGAM_EXTRA_HEADERS_JSON", "").strip()
+    if extra_raw:
+        try:
+            headers.update(json.loads(extra_raw))
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    # Generic body — providers typically accept a "text" field for plain SMS
+    body: dict[str, Any] = {
+        "mobileNumber": phone,
+        "text": message,
+    }
+    template_id_raw = os.environ.get("INOTION_PISHGAM_TEMPLATE_ID", "").strip()
+    if template_id_raw.isdigit():
+        body["templateId"] = int(template_id_raw)
+
+    method = os.environ.get("INOTION_PISHGAM_HTTP_METHOD", "POST").strip().upper() or "POST"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.request(method, url, headers=headers, json=body)
+        return resp.status_code < 400
+    except Exception:  # noqa: BLE001
+        return False
