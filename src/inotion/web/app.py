@@ -1,25 +1,32 @@
 from __future__ import annotations
 
+import os
 import traceback
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from inotion.paths import default_timezone
+from inotion.paths import data_dir, default_timezone
 from inotion.repository import Repository
 from inotion.util_dt import parse_local_datetime
-from inotion.web import agent_runner, auth_routes, settings_web
+from inotion.web import auth_routes, settings_web
+from inotion.web.agent_runner import stream_agent
+from inotion.web.voice_transcribe import transcribe_audio
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+ATTACHMENTS_DIR = data_dir() / "attachments"
+ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
+
+# ── Pydantic models ───────────────────────────────────────────────────────────
 
 class TaskCreate(BaseModel):
     title: str = Field(..., min_length=1)
@@ -27,6 +34,10 @@ class TaskCreate(BaseModel):
     status: Literal["todo", "doing", "done"] = "todo"
     tags: list[str] = Field(default_factory=list)
     due_at: str | None = None
+    priority: Literal["high", "medium", "low"] = "medium"
+    parent_id: int | None = None
+    assignee_email: str | None = None
+    recurrence: Literal["daily", "weekly", "monthly"] | None = None
 
 
 class TaskPatch(BaseModel):
@@ -37,6 +48,9 @@ class TaskPatch(BaseModel):
     clear_due: bool = False
     tags: list[str] | None = None
     position: int | None = None
+    priority: Literal["high", "medium", "low"] | None = None
+    assignee_email: str | None = None
+    recurrence: Literal["daily", "weekly", "monthly", "none"] | None = None
 
 
 class BoardPayload(BaseModel):
@@ -49,16 +63,30 @@ class KanbanBoardCreate(BaseModel):
     title: str = Field(..., min_length=1)
 
 
-class AgentPayload(BaseModel):
-    instruction: str = Field(..., min_length=1)
-    include_tasks: bool = True
-    scope: Literal["dashboard", "board"] = "board"
+class AgentStreamPayload(BaseModel):
+    message: str = Field(..., min_length=1)
     board_id: int | None = None
+
+
+class CommentPayload(BaseModel):
+    body: str = Field(..., min_length=1)
+
+
+class ReminderPayload(BaseModel):
+    remind_at: str = Field(..., description="ISO datetime e.g. 2026-04-25T09:00:00")
+
+
+# ── Dependency helpers ────────────────────────────────────────────────────────
+
+def _session_owner(request: Request) -> str | None:
+    if settings_web.auth_enabled():
+        return auth_routes.session_owner_id(request)
+    return None
 
 
 def get_repo_dashboard(request: Request) -> Iterator[Repository]:
     if settings_web.auth_enabled():
-        owner = auth_routes.session_owner_id(request)
+        owner = _session_owner(request)
         if not owner:
             raise HTTPException(status_code=401, detail="login required")
         r = Repository(owner_email=owner)
@@ -72,7 +100,7 @@ def get_repo_dashboard(request: Request) -> Iterator[Repository]:
 
 def get_repo_board(board_id: int, request: Request) -> Iterator[Repository]:
     if settings_web.auth_enabled():
-        owner = auth_routes.session_owner_id(request)
+        owner = _session_owner(request)
         if not owner:
             raise HTTPException(status_code=401, detail="login required")
         r = Repository(owner_email=owner, board_id=board_id)
@@ -94,26 +122,28 @@ RepoDash = Annotated[Repository, Depends(get_repo_dashboard)]
 RepoBoard = Annotated[Repository, Depends(get_repo_board)]
 
 
+# ── Lifespan ──────────────────────────────────────────────────────────────────
+
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings_web.auth_enabled():
         if settings_web.auth_method() == "google":
             if not settings_web.google_redirect_uri():
                 raise RuntimeError(
-                    "INOTION_GOOGLE_REDIRECT_URI is required when INOTION_AUTH_METHOD=google "
-                    "(e.g. https://task.a1pardis.ir/api/auth/callback)"
+                    "INOTION_GOOGLE_REDIRECT_URI is required when INOTION_AUTH_METHOD=google"
                 )
         elif settings_web.auth_method() == "sms":
             if not settings_web.pishgam_otp_url() or not settings_web.pishgam_token():
                 raise RuntimeError(
-                    "SMS auth requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN "
-                    "(see Swagger: ارسال پیامک OTP — https://smsapi.pishgamrayan.com/swagger/)"
+                    "SMS auth requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN"
                 )
     yield
 
 
+# ── App factory ───────────────────────────────────────────────────────────────
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="iNotion Web", version="0.6", lifespan=lifespan)
+    app = FastAPI(title="iNotion Web", version="0.8", lifespan=lifespan)
 
     app.add_middleware(
         SessionMiddleware,
@@ -133,9 +163,13 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_routes.router)
 
+    # ── Health ────────────────────────────────────────────────────────────────
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    # ── Boards ────────────────────────────────────────────────────────────────
 
     @app.get("/api/task-boards")
     def list_task_boards(r: RepoDash) -> list[dict[str, Any]]:
@@ -146,8 +180,7 @@ def create_app() -> FastAPI:
     @app.post("/api/task-boards")
     def create_task_board(payload: KanbanBoardCreate, r: RepoDash) -> dict[str, Any]:
         bid = r.create_kanban_board(payload.title.strip())
-        boards = r.list_kanban_boards()
-        for b in boards:
+        for b in r.list_kanban_boards():
             if int(b["id"]) == bid:
                 return dict(b)
         raise HTTPException(status_code=500, detail="created board not found")
@@ -161,30 +194,38 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"ok": True}
 
+    # ── Board tasks ───────────────────────────────────────────────────────────
+
     @app.get("/api/task-boards/{board_id}/tasks")
     def list_board_tasks(r: RepoBoard) -> list[dict[str, Any]]:
         return r.list_tasks()
 
     @app.post("/api/task-boards/{board_id}/tasks")
     def create_board_task(board_id: int, payload: TaskCreate, r: RepoBoard) -> dict[str, Any]:
-        due_norm = None
-        if payload.due_at and str(payload.due_at).strip():
-            try:
-                due_norm = parse_local_datetime(
-                    str(payload.due_at).strip(), default_timezone()
-                ).isoformat()
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
+        due_norm = _parse_due(payload.due_at)
+        owner = r.owner_email or ""
         tid = r.add_task(
             payload.title.strip(),
             body=payload.body,
             status=payload.status,
             tags=[t.strip() for t in payload.tags if t.strip()],
             due_at=due_norm,
+            priority=payload.priority,
+            parent_id=payload.parent_id,
+            assignee_email=payload.assignee_email,
+            recurrence=payload.recurrence,
+            actor_email=owner,
         )
         row = r.get_task(tid)
         if not row:
             raise HTTPException(status_code=500, detail="created but not found")
+        return row
+
+    @app.get("/api/task-boards/{board_id}/tasks/{task_id}")
+    def get_board_task(board_id: int, task_id: int, r: RepoBoard) -> dict[str, Any]:
+        row = r.get_task(task_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="task not found")
         return row
 
     @app.patch("/api/task-boards/{board_id}/tasks/{task_id}")
@@ -198,10 +239,8 @@ def create_app() -> FastAPI:
             if raw == "":
                 clear_due = True
             else:
-                try:
-                    due_norm = parse_local_datetime(raw, default_timezone()).isoformat()
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
+                due_norm = _parse_due(raw)
+        owner = r.owner_email or ""
         ok = r.update_task(
             task_id,
             title=payload.title,
@@ -210,11 +249,15 @@ def create_app() -> FastAPI:
             due_at=due_norm,
             clear_due=clear_due,
             position=payload.position,
+            priority=payload.priority,
+            assignee_email=payload.assignee_email,
+            recurrence=payload.recurrence,
+            actor_email=owner,
         )
-        tags_updated = payload.tags is not None
-        if tags_updated:
+        if payload.tags is not None:
             r.set_task_tags(task_id, [t.strip() for t in payload.tags if t.strip()])
-        if not ok and not tags_updated:
+            ok = True
+        if not ok:
             raise HTTPException(status_code=404, detail="task not found or no changes")
         row = r.get_task(task_id)
         if not row:
@@ -229,88 +272,251 @@ def create_app() -> FastAPI:
 
     @app.put("/api/task-boards/{board_id}/layout")
     def put_board_layout(board_id: int, payload: BoardPayload, r: RepoBoard) -> dict[str, str]:
-        board = {
-            "todo": payload.todo,
-            "doing": payload.doing,
-            "done": payload.done,
-        }
         try:
-            r.apply_board(board)
+            r.apply_board({"todo": payload.todo, "doing": payload.doing, "done": payload.done})
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"status": "saved"}
 
-    @app.post("/api/agent")
-    def run_agent(payload: AgentPayload, r: RepoDash) -> dict[str, Any]:
+    # ── Subtasks ──────────────────────────────────────────────────────────────
+
+    @app.get("/api/task-boards/{board_id}/tasks/{task_id}/subtasks")
+    def list_subtasks(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        return r.list_subtasks(task_id)
+
+    # ── Attachments ───────────────────────────────────────────────────────────
+
+    @app.get("/api/task-boards/{board_id}/tasks/{task_id}/attachments")
+    def list_attachments(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        return r.list_attachments(task_id)
+
+    @app.post("/api/task-boards/{board_id}/tasks/{task_id}/attachments")
+    async def upload_attachment(
+        board_id: int, task_id: int, r: RepoBoard, file: UploadFile = File(...)
+    ) -> dict[str, Any]:
+        if not r.get_task(task_id):
+            raise HTTPException(status_code=404, detail="task not found")
+        content = await file.read()
+        size = len(content)
+        fname = file.filename or "upload"
+        task_att_dir = ATTACHMENTS_DIR / str(task_id)
+        task_att_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = fname.replace("/", "_").replace("..", "_")
+        dest = task_att_dir / safe_name
+        # avoid overwrite
+        counter = 1
+        while dest.exists():
+            stem, ext = os.path.splitext(safe_name)
+            dest = task_att_dir / f"{stem}_{counter}{ext}"
+            counter += 1
+        dest.write_bytes(content)
+        att_id = r.add_attachment(task_id, fname, str(dest), size)
+        return {"id": att_id, "filename": fname, "size_bytes": size}
+
+    @app.delete("/api/attachments/{att_id}")
+    def delete_attachment(att_id: int, r: RepoDash) -> dict[str, bool]:
+        info = r.delete_attachment(att_id)
+        if not info:
+            raise HTTPException(status_code=404, detail="attachment not found")
         try:
-            ctx = None
-            if payload.include_tasks:
-                if payload.scope == "dashboard":
-                    ctx = agent_runner.scrub_context(agent_runner.snapshot_all_boards(r))
-                else:
-                    bid = payload.board_id
-                    if bid is None:
-                        raise HTTPException(
-                            status_code=400, detail="board_id required when scope is board"
-                        )
-                    br = Repository(r.db_file, owner_email=r.owner_email, board_id=bid)
-                    try:
-                        if settings_web.auth_enabled() and r.owner_email and not br.board_owned(bid):
-                            raise HTTPException(status_code=404, detail="board not found")
-                        if not settings_web.auth_enabled() and not br.board_exists(bid):
-                            raise HTTPException(status_code=404, detail="board not found")
-                        ctx = agent_runner.scrub_context(agent_runner.snapshot_tasks(br))
-                    finally:
-                        br.close()
-            plan = agent_runner.plan_with_openai(payload.instruction.strip(), context=ctx)
+            Path(info["stored_path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+        return {"ok": True}
+
+    # ── Comments ──────────────────────────────────────────────────────────────
+
+    @app.get("/api/task-boards/{board_id}/tasks/{task_id}/comments")
+    def list_comments(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        return r.list_comments(task_id)
+
+    @app.post("/api/task-boards/{board_id}/tasks/{task_id}/comments")
+    def add_comment(
+        board_id: int, task_id: int, payload: CommentPayload, r: RepoBoard, request: Request
+    ) -> dict[str, Any]:
+        owner = _session_owner(request) or r.owner_email or "anonymous"
+        cid = r.add_comment(task_id, owner, payload.body.strip())
+        return {"id": cid, "task_id": task_id, "body": payload.body, "author_email": owner}
+
+    @app.delete("/api/comments/{comment_id}")
+    def delete_comment(comment_id: int, r: RepoDash) -> dict[str, bool]:
+        ok = r.delete_comment(comment_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="comment not found")
+        return {"ok": True}
+
+    # ── Activity log ──────────────────────────────────────────────────────────
+
+    @app.get("/api/task-boards/{board_id}/tasks/{task_id}/activity")
+    def list_activity(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        return r.list_activity(task_id)
+
+    # ── Reminders ─────────────────────────────────────────────────────────────
+
+    @app.post("/api/task-boards/{board_id}/tasks/{task_id}/reminders")
+    def add_reminder(
+        board_id: int, task_id: int, payload: ReminderPayload, r: RepoBoard
+    ) -> dict[str, Any]:
+        if not r.get_task(task_id):
+            raise HTTPException(status_code=404, detail="task not found")
+        rid = r.add_reminder(task_id, payload.remind_at)
+        return {"id": rid, "task_id": task_id, "remind_at": payload.remind_at}
+
+    @app.get("/api/reminders/due")
+    def due_reminders(r: RepoDash) -> list[dict[str, Any]]:
+        """Polled by frontend every 60s for browser notifications."""
+        due = r.list_due_reminders()
+        for rem in due:
+            r.mark_reminder_sent(rem["id"])
+        return due
+
+    # ── Filtered views ────────────────────────────────────────────────────────
+
+    @app.get("/api/tasks/inbox")
+    def inbox(r: RepoDash) -> list[dict[str, Any]]:
+        return r.list_inbox()
+
+    @app.get("/api/tasks/today")
+    def today_view(r: RepoDash) -> list[dict[str, Any]]:
+        return r.list_today()
+
+    @app.get("/api/tasks/upcoming")
+    def upcoming_view(r: RepoDash, days: int = 14) -> list[dict[str, Any]]:
+        return r.list_upcoming(days)
+
+    @app.get("/api/tasks/mine")
+    def my_tasks(r: RepoDash) -> list[dict[str, Any]]:
+        return r.list_mine()
+
+    @app.get("/api/tasks/filter")
+    def filter_tasks(
+        r: RepoDash,
+        status: str | None = None,
+        priority: str | None = None,
+        tag: str | None = None,
+        assignee_email: str | None = None,
+        due_before: str | None = None,
+        due_after: str | None = None,
+        q: str | None = None,
+        board_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return r.filter_tasks(
+            status=status,
+            priority=priority,
+            tag=tag,
+            assignee_email=assignee_email,
+            due_before=due_before,
+            due_after=due_after,
+            q=q,
+            board_id=board_id,
+        )
+
+    @app.get("/api/tasks/search")
+    def search_tasks(q: str, r: RepoDash) -> list[dict[str, Any]]:
+        return r.list_tasks(q=q)
+
+    # ── Tags ──────────────────────────────────────────────────────────────────
+
+    @app.get("/api/task-boards/{board_id}/tags")
+    def list_tags(r: RepoBoard) -> list[dict[str, Any]]:
+        return r.list_tags()
+
+    # ── Agent — streaming SSE ─────────────────────────────────────────────────
+
+    @app.post("/api/agent/stream")
+    def agent_stream(payload: AgentStreamPayload, r: RepoDash, request: Request) -> StreamingResponse:
+        owner = _session_owner(request) or r.owner_email or ""
+        bid = payload.board_id
+
+        def generate():
+            try:
+                yield from stream_agent(payload.message.strip(), r, bid, owner)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc).replace("\n", " ")
+                yield f"data: [ERROR] {err}\n\n"
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/agent/history")
+    def agent_history(r: RepoDash, board_id: int | None = None) -> list[dict[str, Any]]:
+        owner = r.owner_email or ""
+        return r.load_agent_messages(board_id, owner, limit=60)
+
+    # ── Voice — Whisper ───────────────────────────────────────────────────────
+
+    @app.post("/api/voice/transcribe")
+    async def voice_transcribe(audio: UploadFile = File(...)) -> dict[str, str]:
+        content = await audio.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="empty audio file")
+        try:
+            text = await transcribe_audio(content, audio.filename or "voice.webm")
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        return {"text": text}
+
+    # ── Legacy /api/agent (kept for backward compat) ──────────────────────────
+
+    @app.post("/api/agent")
+    def run_agent_legacy(payload: dict[str, Any], r: RepoDash) -> dict[str, Any]:
+        """Non-streaming agent endpoint kept for CLI backward compatibility."""
+        from inotion.web import agent_runner as ar  # noqa: PLC0415
+        instruction = str(payload.get("instruction") or "").strip()
+        if not instruction:
+            raise HTTPException(status_code=400, detail="instruction required")
+        try:
+            ctx = ar.scrub_context(ar.snapshot_all_boards(r))
+            plan = ar.plan_with_openai(instruction, context=ctx)
             summary = str(plan.get("summary") or "").strip()
             cal_json = None
             if settings_web.auth_enabled() and r.owner_email:
                 cal_json = r.get_calendar_credentials_json(r.owner_email)
-            if payload.scope == "dashboard":
-                log = agent_runner.execute_plan(r, plan, calendar_credentials_json=cal_json)
-            else:
-                bid = payload.board_id
-                if bid is None:
-                    raise HTTPException(
-                        status_code=400, detail="board_id required when scope is board"
-                    )
-                br = Repository(r.db_file, owner_email=r.owner_email, board_id=bid)
-                try:
-                    if settings_web.auth_enabled() and r.owner_email and not br.board_owned(bid):
-                        raise HTTPException(status_code=404, detail="board not found")
-                    if not settings_web.auth_enabled() and not br.board_exists(bid):
-                        raise HTTPException(status_code=404, detail="board not found")
-                    log = agent_runner.execute_plan(br, plan, calendar_credentials_json=cal_json)
-                finally:
-                    br.close()
-            return {"summary": summary, "log": log, "raw_actions": plan.get("actions")}
-        except HTTPException:
-            raise
+            log = ar.execute_plan(r, plan, calendar_credentials_json=cal_json)
+            return {"summary": summary, "log": log}
         except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(
-                status_code=500,
-                detail=f"{e}\n{traceback.format_exc()}",
-            ) from e
+            raise HTTPException(status_code=500, detail=f"{e}\n{traceback.format_exc()}") from e
+
+    # ── SPA catch-all ─────────────────────────────────────────────────────────
 
     @app.get("/")
     def index() -> FileResponse:
-        index_path = STATIC_DIR / "index.html"
-        if not index_path.is_file():
-            raise HTTPException(status_code=500, detail="static UI missing")
-        return FileResponse(index_path)
+        return _spa_file()
 
     @app.get("/b/{board_id}")
     def board_spa(board_id: int) -> FileResponse:
-        index_path = STATIC_DIR / "index.html"
-        if not index_path.is_file():
-            raise HTTPException(status_code=500, detail="static UI missing")
-        return FileResponse(index_path)
+        return _spa_file()
+
+    @app.get("/view/{view_name}")
+    def view_spa(view_name: str) -> FileResponse:
+        return _spa_file()
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
+
+
+def _spa_file() -> FileResponse:
+    p = STATIC_DIR / "index.html"
+    if not p.is_file():
+        raise HTTPException(status_code=500, detail="static UI missing")
+    return FileResponse(p)
+
+
+def _parse_due(raw: str | None) -> str | None:
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        return parse_local_datetime(str(raw).strip(), default_timezone()).isoformat()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 def get_static_dir() -> Path:

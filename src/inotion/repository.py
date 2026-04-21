@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -14,6 +14,10 @@ from inotion.paths import db_path
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _today_str() -> str:
+    return date.today().isoformat()
 
 
 class Repository:
@@ -77,6 +81,8 @@ class Repository:
             return "", []
         return " AND " + " AND ".join(parts), params
 
+    # ── Board helpers ─────────────────────────────────────────────────────────
+
     def board_exists(self, board_id: int) -> bool:
         row = self._conn.execute("SELECT 1 FROM boards WHERE id = ?", (int(board_id),)).fetchone()
         return row is not None
@@ -94,12 +100,7 @@ class Repository:
     def _default_board_id(self) -> int:
         owner = self._owner_insert_value()
         row = self._conn.execute(
-            """
-            SELECT id FROM boards
-            WHERE owner_email = ?
-            ORDER BY position ASC, id ASC
-            LIMIT 1
-            """,
+            "SELECT id FROM boards WHERE owner_email = ? ORDER BY position ASC, id ASC LIMIT 1",
             (owner,),
         ).fetchone()
         if row:
@@ -127,23 +128,26 @@ class Repository:
 
     def _next_position(self, status: str, board_id: int) -> int:
         row = self._conn.execute(
-            """
-            SELECT COALESCE(MAX(position), -1) AS m
-            FROM tasks
-            WHERE status = ? AND board_id = ?
-            """,
+            "SELECT COALESCE(MAX(position), -1) AS m FROM tasks WHERE status = ? AND board_id = ?",
             (status, board_id),
         ).fetchone()
         return int(row["m"]) + 1 if row else 0
 
-    def _ensure_tag(self, cur: sqlite3.Cursor, name: str) -> int:
+    def _ensure_tag(self, cur: sqlite3.Cursor, name: str, color: str = "#6366f1") -> int:
         name = name.strip()
         if not name:
             raise ValueError("Tag name cannot be empty")
-        cur.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", (name,))
-        row = cur.execute("SELECT id FROM tags WHERE name = ? COLLATE NOCASE", (name,)).fetchone()
+        cur.execute(
+            "INSERT OR IGNORE INTO tags(name, color) VALUES (?, ?)",
+            (name, color),
+        )
+        row = cur.execute(
+            "SELECT id FROM tags WHERE name = ? COLLATE NOCASE", (name,)
+        ).fetchone()
         assert row is not None
         return int(row["id"])
+
+    # ── Kanban board CRUD ─────────────────────────────────────────────────────
 
     def list_kanban_boards(self) -> list[dict[str, Any]]:
         owner = self._owner_insert_value()
@@ -179,10 +183,7 @@ class Repository:
         pos = int(row["m"]) + 1 if row else 0
         cur = self._conn.cursor()
         cur.execute(
-            """
-            INSERT INTO boards(owner_email, title, position, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
             (owner, title.strip(), pos, now, now),
         )
         self._conn.commit()
@@ -192,9 +193,7 @@ class Repository:
         bid = int(board_id)
         if not self.board_owned(bid):
             return False
-        row = self._conn.execute(
-            "SELECT owner_email FROM boards WHERE id = ?", (bid,)
-        ).fetchone()
+        row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (bid,)).fetchone()
         if not row:
             return False
         owner_key = str(row["owner_email"] or "")
@@ -208,6 +207,8 @@ class Repository:
         self._conn.commit()
         return True
 
+    # ── Task CRUD ─────────────────────────────────────────────────────────────
+
     def add_task(
         self,
         title: str,
@@ -217,6 +218,11 @@ class Repository:
         tags: Iterable[str] | None = None,
         status: str = "todo",
         board_id: int | None = None,
+        priority: str = "medium",
+        parent_id: int | None = None,
+        assignee_email: str | None = None,
+        recurrence: str | None = None,
+        actor_email: str | None = None,
     ) -> int:
         now = _utc_now_iso()
         bid = self._resolve_board_for_insert(board_id)
@@ -225,19 +231,26 @@ class Repository:
         cur = self._conn.cursor()
         cur.execute(
             """
-            INSERT INTO tasks(title, body, status, due_at, position, owner_email, board_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tasks(
+                title, body, status, due_at, position, owner_email, board_id,
+                priority, parent_id, assignee_email, recurrence,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (title, body, status, due_at, pos, owner, bid, now, now),
+            (
+                title, body, status, due_at, pos, owner, bid,
+                priority, parent_id, assignee_email, recurrence,
+                now, now,
+            ),
         )
         tid = int(cur.lastrowid)
         for t in tags or []:
             gid = self._ensure_tag(cur, t)
             cur.execute(
-                "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)",
-                (tid, gid),
+                "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (tid, gid)
             )
         self._conn.commit()
+        self.add_activity(tid, actor_email or owner, "created", f"تسک «{title}» ایجاد شد")
         return tid
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
@@ -245,7 +258,9 @@ class Repository:
         bw, bp = self._board_where_t()
         row = self._conn.execute(
             f"""
-            SELECT t.*, GROUP_CONCAT(g.name, ', ') AS tags
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
             LEFT JOIN task_tags tt ON tt.task_id = t.id
             LEFT JOIN tags g ON g.id = tt.tag_id
@@ -262,8 +277,12 @@ class Repository:
         status: str | None = None,
         tag_names: list[str] | None = None,
         q: str | None = None,
+        priority: str | None = None,
+        assignee_email: str | None = None,
+        parent_id: int | None = None,
+        include_subtasks: bool = False,
     ) -> list[dict[str, Any]]:
-        where: list[str] = ["1 = 1"]
+        where: list[str] = ["1=1"]
         params: list[Any] = []
         ow, op = self._owner_where_t()
         if ow:
@@ -273,44 +292,230 @@ class Repository:
         if bw:
             where.append("t.board_id = ?")
             params.append(bp[0])
-
+        if not include_subtasks:
+            where.append("t.parent_id IS NULL")
         if status:
             where.append("t.status = ?")
             params.append(status)
-
+        if priority:
+            where.append("t.priority = ?")
+            params.append(priority)
+        if assignee_email:
+            where.append("t.assignee_email = ?")
+            params.append(assignee_email.strip().lower())
+        if parent_id is not None:
+            where.append("t.parent_id = ?")
+            params.append(parent_id)
         if q:
             where.append("(t.title LIKE ? OR IFNULL(t.body,'') LIKE ?)")
             like = f"%{q}%"
             params.extend([like, like])
-
         for name in tag_names or []:
             where.append(
-                """
-                EXISTS (
-                  SELECT 1 FROM task_tags tt2
-                  JOIN tags g2 ON g2.id = tt2.tag_id
-                  WHERE tt2.task_id = t.id AND g2.name = ? COLLATE NOCASE
-                )
-                """
+                "EXISTS (SELECT 1 FROM task_tags tt2 JOIN tags g2 ON g2.id=tt2.tag_id "
+                "WHERE tt2.task_id=t.id AND g2.name=? COLLATE NOCASE)"
             )
             params.append(name.strip())
 
         sql = f"""
-            SELECT t.*, GROUP_CONCAT(g.name, ', ') AS tags
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
             LEFT JOIN task_tags tt ON tt.task_id = t.id
             LEFT JOIN tags g ON g.id = tt.tag_id
             WHERE {' AND '.join(where)}
             GROUP BY t.id
-            ORDER BY CASE t.status WHEN 'todo' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END,
-                     t.position ASC,
-                     t.id ASC
+            ORDER BY
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+              CASE t.status WHEN 'todo' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END,
+              t.position ASC, t.id ASC
         """
-
         rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def filter_tasks(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        tag: str | None = None,
+        assignee_email: str | None = None,
+        due_before: str | None = None,
+        due_after: str | None = None,
+        q: str | None = None,
+        board_id: int | None = None,
+        include_subtasks: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Comprehensive filter — all params are optional, all combined with AND."""
+        where: list[str] = ["1=1"]
+        params: list[Any] = []
+        if self._owner:
+            where.append("t.owner_email = ?")
+            params.append(self._owner)
+        eff_board = board_id if board_id is not None else self._board_id
+        if eff_board is not None:
+            where.append("t.board_id = ?")
+            params.append(eff_board)
+        if not include_subtasks:
+            where.append("t.parent_id IS NULL")
+        if status and status != "all":
+            where.append("t.status = ?")
+            params.append(status)
+        if priority and priority != "all":
+            where.append("t.priority = ?")
+            params.append(priority)
+        if assignee_email:
+            where.append("t.assignee_email = ?")
+            params.append(assignee_email.strip().lower())
+        if due_before:
+            where.append("t.due_at IS NOT NULL AND t.due_at <= ?")
+            params.append(due_before)
+        if due_after:
+            where.append("t.due_at IS NOT NULL AND t.due_at >= ?")
+            params.append(due_after)
+        if q:
+            where.append("(t.title LIKE ? OR IFNULL(t.body,'') LIKE ?)")
+            like = f"%{q}%"
+            params.extend([like, like])
+        if tag:
+            where.append(
+                "EXISTS (SELECT 1 FROM task_tags tt2 JOIN tags g2 ON g2.id=tt2.tag_id "
+                "WHERE tt2.task_id=t.id AND g2.name=? COLLATE NOCASE)"
+            )
+            params.append(tag.strip())
+
+        sql = f"""
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
+            FROM tasks t
+            LEFT JOIN task_tags tt ON tt.task_id = t.id
+            LEFT JOIN tags g ON g.id = tt.tag_id
+            WHERE {' AND '.join(where)}
+            GROUP BY t.id
+            ORDER BY
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+              t.due_at ASC NULLS LAST,
+              t.position ASC
+        """
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def list_inbox(self) -> list[dict[str, Any]]:
+        """Root tasks without a due date."""
+        where = ["t.due_at IS NULL", "t.parent_id IS NULL"]
+        params: list[Any] = []
+        if self._owner:
+            where.append("t.owner_email = ?")
+            params.append(self._owner)
+        if self._board_id is not None:
+            where.append("t.board_id = ?")
+            params.append(self._board_id)
+        sql = f"""
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
+            FROM tasks t
+            LEFT JOIN task_tags tt ON tt.task_id=t.id
+            LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE {' AND '.join(where)}
+            GROUP BY t.id
+            ORDER BY
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+              t.position ASC
+        """
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def list_today(self) -> list[dict[str, Any]]:
+        """Root tasks due today or currently in progress."""
+        today = _today_str()
+        where = ["(t.due_at = ? OR t.status = 'doing')", "t.parent_id IS NULL"]
+        params: list[Any] = [today]
+        if self._owner:
+            where.append("t.owner_email = ?")
+            params.append(self._owner)
+        if self._board_id is not None:
+            where.append("t.board_id = ?")
+            params.append(self._board_id)
+        sql = f"""
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
+            FROM tasks t
+            LEFT JOIN task_tags tt ON tt.task_id=t.id
+            LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE {' AND '.join(where)}
+            GROUP BY t.id
+            ORDER BY
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+              t.position ASC
+        """
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def list_upcoming(self, days: int = 14) -> list[dict[str, Any]]:
+        """Root tasks due in the next N days."""
+        today = _today_str()
+        end = (date.today() + timedelta(days=days)).isoformat()
+        where = ["t.due_at IS NOT NULL", "t.due_at >= ?", "t.due_at <= ?", "t.parent_id IS NULL"]
+        params: list[Any] = [today, end]
+        if self._owner:
+            where.append("t.owner_email = ?")
+            params.append(self._owner)
+        if self._board_id is not None:
+            where.append("t.board_id = ?")
+            params.append(self._board_id)
+        sql = f"""
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
+            FROM tasks t
+            LEFT JOIN task_tags tt ON tt.task_id=t.id
+            LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE {' AND '.join(where)}
+            GROUP BY t.id
+            ORDER BY t.due_at ASC,
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END
+        """
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def list_mine(self) -> list[dict[str, Any]]:
+        """All tasks assigned to the current user — cross-board."""
+        if not self._owner:
+            return []
+        sql = """
+            SELECT t.*,
+              b.title AS board_title,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
+            FROM tasks t
+            LEFT JOIN boards b ON b.id = t.board_id
+            LEFT JOIN task_tags tt ON tt.task_id=t.id
+            LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE t.assignee_email = ? AND t.parent_id IS NULL
+            GROUP BY t.id
+            ORDER BY
+              CASE t.status WHEN 'done' THEN 1 ELSE 0 END,
+              t.due_at ASC NULLS LAST,
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END
+        """
+        return [dict(r) for r in self._conn.execute(sql, (self._owner,)).fetchall()]
+
+    def list_subtasks(self, parent_id: int) -> list[dict[str, Any]]:
+        sql = """
+            SELECT t.*,
+              GROUP_CONCAT(g.name, ', ') AS tags,
+              GROUP_CONCAT(g.color, ', ') AS tag_colors
+            FROM tasks t
+            LEFT JOIN task_tags tt ON tt.task_id=t.id
+            LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE t.parent_id = ?
+            GROUP BY t.id
+            ORDER BY t.position ASC, t.id ASC
+        """
+        return [dict(r) for r in self._conn.execute(sql, (parent_id,)).fetchall()]
+
     def apply_board(self, board: dict[str, list[int]]) -> None:
+        """Update status + position for root-level tasks in a Kanban layout."""
         allowed = {"todo", "doing", "done"}
         flat: list[tuple[str, int, int]] = []
         for st, ids in board.items():
@@ -319,46 +524,31 @@ class Repository:
             for pos, tid in enumerate(ids):
                 flat.append((st, int(tid), pos))
         seen: set[int] = set()
-        for st, tid, _pos in flat:
+        for _st, tid, _pos in flat:
             if tid in seen:
                 raise ValueError("duplicate task id in board payload")
             seen.add(tid)
         bid = self._effective_board_for_apply()
         all_ids = {
             int(r["id"])
-            for r in self._conn.execute("SELECT id FROM tasks WHERE board_id = ?", (bid,)).fetchall()
+            for r in self._conn.execute(
+                "SELECT id FROM tasks WHERE board_id = ? AND parent_id IS NULL", (bid,)
+            ).fetchall()
         }
         if seen != all_ids:
-            raise ValueError("board must list every task id exactly once")
+            raise ValueError("board must list every root task id exactly once")
         now = _utc_now_iso()
         cur = self._conn.cursor()
         for st, tid, pos in flat:
             cur.execute(
-                """
-                UPDATE tasks SET status = ?, position = ?, updated_at = ?
-                WHERE id = ? AND board_id = ?
-                """,
+                "UPDATE tasks SET status=?, position=?, updated_at=? WHERE id=? AND board_id=?",
                 (st, pos, now, tid, bid),
             )
             if cur.rowcount != 1:
                 raise ValueError(f"task {tid} missing")
         self._conn.commit()
 
-    def set_task_tags(self, task_id: int, tag_names: list[str]) -> None:
-        if not self.get_task(task_id):
-            return
-        cur = self._conn.cursor()
-        cur.execute("DELETE FROM task_tags WHERE task_id = ?", (task_id,))
-        for raw in tag_names:
-            gid = self._ensure_tag(cur, raw.strip())
-            if raw.strip():
-                cur.execute(
-                    "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)",
-                    (task_id, gid),
-                )
-        self._conn.commit()
-
-    def update_task(
+    def update_task(  # noqa: C901
         self,
         task_id: int,
         *,
@@ -370,24 +560,45 @@ class Repository:
         position: int | None = None,
         calendar_event_id: str | None = None,
         clear_calendar_event: bool = False,
+        priority: str | None = None,
+        assignee_email: str | None = None,
+        recurrence: str | None = None,
+        actor_email: str | None = None,
     ) -> bool:
+        old = self.get_task(task_id)
         fields: list[str] = []
         params: list[Any] = []
+        changes: list[str] = []
         if title is not None:
             fields.append("title = ?")
             params.append(title)
+            if old and old.get("title") != title:
+                changes.append(f"عنوان به «{title}» تغییر کرد")
         if body is not None:
             fields.append("body = ?")
             params.append(body)
+        if priority is not None:
+            fields.append("priority = ?")
+            params.append(priority)
+            if old and old.get("priority") != priority:
+                changes.append(f"اولویت به {priority} تغییر کرد")
+        if assignee_email is not None:
+            fields.append("assignee_email = ?")
+            params.append(assignee_email.strip().lower() if assignee_email else None)
+            changes.append(f"مسئول به {assignee_email} تغییر کرد")
+        if recurrence is not None:
+            fields.append("recurrence = ?")
+            params.append(recurrence or None)
         status_changed = False
         if status is not None:
             tw, tp = self._task_where_sql("tasks")
             row_st = self._conn.execute(
-                f"SELECT status, board_id FROM tasks WHERE id = ?{tw}",
-                (task_id, *tp),
+                f"SELECT status, board_id FROM tasks WHERE id = ?{tw}", (task_id, *tp)
             ).fetchone()
             cur_st = row_st["status"] if row_st else None
             status_changed = cur_st is not None and cur_st != status
+            if status_changed:
+                changes.append(f"وضعیت از {cur_st} به {status} تغییر کرد")
             fields.append("status = ?")
             params.append(status)
         if clear_due:
@@ -395,22 +606,19 @@ class Repository:
         elif due_at is not None:
             fields.append("due_at = ?")
             params.append(due_at)
+            if old and old.get("due_at") != due_at:
+                changes.append(f"موعد به {due_at} تغییر کرد")
         if position is not None:
             fields.append("position = ?")
             params.append(position)
         elif status is not None and status_changed:
-            bid_for_pos = self._board_id
-            if bid_for_pos is None and status is not None:
-                tw, tp = self._task_where_sql("tasks")
-                rbd = self._conn.execute(
-                    f"SELECT board_id FROM tasks WHERE id = ?{tw}",
-                    (task_id, *tp),
-                ).fetchone()
-                bid_for_pos = int(rbd["board_id"]) if rbd and rbd["board_id"] is not None else self._default_board_id()
-            else:
-                bid_for_pos = bid_for_pos or self._default_board_id()
+            tw2, tp2 = self._task_where_sql("tasks")
+            rbd = self._conn.execute(
+                f"SELECT board_id FROM tasks WHERE id = ?{tw2}", (task_id, *tp2)
+            ).fetchone()
+            bid_for_pos = int(rbd["board_id"]) if rbd and rbd["board_id"] else self._default_board_id()
             fields.append("position = ?")
-            params.append(self._next_position(str(status), int(bid_for_pos)))
+            params.append(self._next_position(str(status), bid_for_pos))
         if clear_calendar_event:
             fields.append("calendar_event_id = NULL")
         elif calendar_event_id is not None:
@@ -423,17 +631,81 @@ class Repository:
         params.append(task_id)
         tw, tp = self._task_where_sql("tasks")
         cur = self._conn.execute(
-            f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?{tw}",
-            (*params, *tp),
+            f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?{tw}", (*params, *tp)
         )
         self._conn.commit()
-        return cur.rowcount > 0
+        ok = cur.rowcount > 0
+
+        # auto-create recurring copy when completing
+        if ok and status == "done":
+            updated = self.get_task(task_id)
+            if updated and updated.get("recurrence"):
+                self._spawn_recurrence(updated)
+
+        # log activity
+        if ok and changes:
+            actor = actor_email or self._owner or ""
+            self.add_activity(task_id, actor, "updated", " | ".join(changes))
+        return ok
+
+    def _spawn_recurrence(self, task: dict[str, Any]) -> None:
+        """Create next recurring task instance when current one is completed."""
+        rec = task.get("recurrence")
+        if not rec:
+            return
+        due = task.get("due_at")
+        if due:
+            try:
+                d = date.fromisoformat(due[:10])
+                if rec == "daily":
+                    d += timedelta(days=1)
+                elif rec == "weekly":
+                    d += timedelta(weeks=1)
+                elif rec == "monthly":
+                    import calendar
+                    month = d.month % 12 + 1
+                    year = d.year + (d.month // 12)
+                    day = min(d.day, calendar.monthrange(year, month)[1])
+                    d = d.replace(year=year, month=month, day=day)
+                new_due = d.isoformat()
+            except (ValueError, AttributeError):
+                new_due = None
+        else:
+            new_due = None
+        self.add_task(
+            task["title"],
+            body=task.get("body"),
+            due_at=new_due,
+            status="todo",
+            board_id=task.get("board_id"),
+            priority=task.get("priority", "medium"),
+            assignee_email=task.get("assignee_email"),
+            recurrence=rec,
+            actor_email="system",
+        )
 
     def delete_task(self, task_id: int) -> bool:
         tw, tp = self._task_where_sql("tasks")
+        # delete subtasks first
+        self._conn.execute(f"DELETE FROM tasks WHERE parent_id = ?{tw}", (task_id, *tp))
         cur = self._conn.execute(f"DELETE FROM tasks WHERE id = ?{tw}", (task_id, *tp))
         self._conn.commit()
         return cur.rowcount > 0
+
+    # ── Tags ──────────────────────────────────────────────────────────────────
+
+    def set_task_tags(self, task_id: int, tag_names: list[str]) -> None:
+        if not self.get_task(task_id):
+            return
+        cur = self._conn.cursor()
+        cur.execute("DELETE FROM task_tags WHERE task_id = ?", (task_id,))
+        for raw in tag_names:
+            gid = self._ensure_tag(cur, raw.strip())
+            if raw.strip():
+                cur.execute(
+                    "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (task_id, gid)
+                )
+        self._conn.commit()
 
     def add_tags(self, task_id: int, names: Iterable[str]) -> None:
         if not self.get_task(task_id):
@@ -442,8 +714,7 @@ class Repository:
         for raw in names:
             gid = self._ensure_tag(cur, raw)
             cur.execute(
-                "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)",
-                (task_id, gid),
+                "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (task_id, gid)
             )
         self._conn.commit()
 
@@ -455,10 +726,8 @@ class Repository:
         ).fetchone()
         if not row:
             return False
-        gid = int(row["id"])
         cur = self._conn.execute(
-            "DELETE FROM task_tags WHERE task_id = ? AND tag_id = ?",
-            (task_id, gid),
+            "DELETE FROM task_tags WHERE task_id = ? AND tag_id = ?", (task_id, int(row["id"]))
         )
         self._conn.commit()
         return cur.rowcount > 0
@@ -467,60 +736,215 @@ class Repository:
         if self._owner and self._board_id is not None:
             rows = self._conn.execute(
                 """
-                SELECT g.name AS name,
-                  (SELECT COUNT(*) FROM task_tags tt2
-                   JOIN tasks t2 ON t2.id = tt2.task_id
-                   WHERE tt2.tag_id = g.id AND t2.owner_email = ? AND t2.board_id = ?) AS task_count
-                FROM tags g
-                ORDER BY g.name COLLATE NOCASE
+                SELECT g.id, g.name, g.color,
+                  (SELECT COUNT(*) FROM task_tags tt2 JOIN tasks t2 ON t2.id=tt2.task_id
+                   WHERE tt2.tag_id=g.id AND t2.owner_email=? AND t2.board_id=?) AS task_count
+                FROM tags g ORDER BY g.name COLLATE NOCASE
                 """,
                 (self._owner, self._board_id),
             ).fetchall()
         elif self._owner:
             rows = self._conn.execute(
                 """
-                SELECT g.name AS name,
-                  (SELECT COUNT(*) FROM task_tags tt2
-                   JOIN tasks t2 ON t2.id = tt2.task_id
-                   WHERE tt2.tag_id = g.id AND t2.owner_email = ?) AS task_count
-                FROM tags g
-                ORDER BY g.name COLLATE NOCASE
+                SELECT g.id, g.name, g.color,
+                  (SELECT COUNT(*) FROM task_tags tt2 JOIN tasks t2 ON t2.id=tt2.task_id
+                   WHERE tt2.tag_id=g.id AND t2.owner_email=?) AS task_count
+                FROM tags g ORDER BY g.name COLLATE NOCASE
                 """,
                 (self._owner,),
             ).fetchall()
         else:
-            bw = ""
-            bp: list[Any] = []
+            bw, bp = "", []
             if self._board_id is not None:
-                bw = " AND t2.board_id = ?"
+                bw = " AND t2.board_id=?"
                 bp = [self._board_id]
             rows = self._conn.execute(
                 f"""
-                SELECT g.name AS name,
-                  (SELECT COUNT(*) FROM task_tags tt2
-                   JOIN tasks t2 ON t2.id = tt2.task_id
-                   WHERE tt2.tag_id = g.id{bw}) AS task_count
-                FROM tags g
-                ORDER BY g.name COLLATE NOCASE
+                SELECT g.id, g.name, g.color,
+                  (SELECT COUNT(*) FROM task_tags tt2 JOIN tasks t2 ON t2.id=tt2.task_id
+                   WHERE tt2.tag_id=g.id{bw}) AS task_count
+                FROM tags g ORDER BY g.name COLLATE NOCASE
                 """,
                 tuple(bp),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def export_json(self, rows: list[dict[str, Any]]) -> str:
-        return json.dumps(rows, ensure_ascii=False, indent=2)
+    # ── Attachments ───────────────────────────────────────────────────────────
 
-    def export_csv(self, rows: list[dict[str, Any]]) -> str:
+    def add_attachment(self, task_id: int, filename: str, stored_path: str, size_bytes: int | None = None) -> int:
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            "INSERT INTO attachments(task_id, filename, stored_path, size_bytes, created_at) VALUES (?,?,?,?,?)",
+            (task_id, filename, stored_path, size_bytes, now),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def list_attachments(self, task_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM attachments WHERE task_id = ? ORDER BY id ASC", (task_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_attachment(self, att_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
+        if not row:
+            return None
+        info = dict(row)
+        self._conn.execute("DELETE FROM attachments WHERE id = ?", (att_id,))
+        self._conn.commit()
+        return info
+
+    # ── Comments ──────────────────────────────────────────────────────────────
+
+    def add_comment(self, task_id: int, author_email: str, body: str) -> int:
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            "INSERT INTO task_comments(task_id, author_email, body, created_at) VALUES (?,?,?,?)",
+            (task_id, author_email, body, now),
+        )
+        self._conn.commit()
+        self.add_activity(task_id, author_email, "commented", body[:120])
+        return int(cur.lastrowid)
+
+    def list_comments(self, task_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM task_comments WHERE task_id = ? ORDER BY id ASC", (task_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_comment(self, comment_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM task_comments WHERE id = ?", (comment_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    # ── Activity log ──────────────────────────────────────────────────────────
+
+    def add_activity(self, task_id: int, actor_email: str, action: str, detail: str | None = None) -> None:
+        now = _utc_now_iso()
+        self._conn.execute(
+            "INSERT INTO task_activity(task_id, actor_email, action, detail, created_at) VALUES (?,?,?,?,?)",
+            (task_id, actor_email, action, detail, now),
+        )
+        self._conn.commit()
+
+    def list_activity(self, task_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM task_activity WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+            (task_id, limit),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    # ── Reminders ─────────────────────────────────────────────────────────────
+
+    def add_reminder(self, task_id: int, remind_at: str) -> int:
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            "INSERT INTO reminders(task_id, remind_at, sent, created_at) VALUES (?,?,0,?)",
+            (task_id, remind_at, now),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def list_due_reminders(self) -> list[dict[str, Any]]:
+        """Reminders whose remind_at has passed and haven't been sent yet."""
+        now = _utc_now_iso()
+        rows = self._conn.execute(
+            """
+            SELECT r.*, t.title AS task_title, t.owner_email
+            FROM reminders r
+            JOIN tasks t ON t.id = r.task_id
+            WHERE r.sent = 0 AND r.remind_at <= ?
+            ORDER BY r.remind_at ASC
+            """,
+            (now,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_reminder_sent(self, reminder_id: int) -> None:
+        self._conn.execute("UPDATE reminders SET sent=1 WHERE id=?", (reminder_id,))
+        self._conn.commit()
+
+    def list_reminders_for_task(self, task_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM reminders WHERE task_id = ? ORDER BY remind_at ASC", (task_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Agent message history ──────────────────────────────────────────────────
+
+    def save_agent_message(self, board_id: int | None, owner_email: str, role: str, content: str) -> None:
+        now = _utc_now_iso()
+        self._conn.execute(
+            "INSERT INTO agent_messages(board_id, owner_email, role, content, created_at) VALUES (?,?,?,?,?)",
+            (board_id, owner_email, role, content, now),
+        )
+        self._conn.commit()
+
+    def load_agent_messages(self, board_id: int | None, owner_email: str, limit: int = 40) -> list[dict[str, Any]]:
+        if board_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT role, content FROM agent_messages
+                WHERE board_id = ? AND owner_email = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (board_id, owner_email, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT role, content FROM agent_messages
+                WHERE owner_email = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (owner_email, limit),
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def task_snapshot(self, board_id: int | None = None) -> str:
+        """Compact text snapshot of all root tasks for the Agent system prompt."""
+        where = ["t.parent_id IS NULL"]
+        params: list[Any] = []
+        if self._owner:
+            where.append("t.owner_email = ?")
+            params.append(self._owner)
+        eff = board_id if board_id is not None else self._board_id
+        if eff is not None:
+            where.append("t.board_id = ?")
+            params.append(eff)
+        rows = self._conn.execute(
+            f"""
+            SELECT t.id, t.title, t.status, t.priority, t.due_at,
+              t.assignee_email, t.recurrence,
+              GROUP_CONCAT(g.name, ',') AS tags
+            FROM tasks t
+            LEFT JOIN task_tags tt ON tt.task_id=t.id
+            LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE {' AND '.join(where)}
+            GROUP BY t.id
+            ORDER BY
+              CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+              t.due_at ASC NULLS LAST
+            """,
+            params,
+        ).fetchall()
         if not rows:
-            return ""
-        buf = io.StringIO()
-        fieldnames = list(rows[0].keys())
-        w = csv.DictWriter(buf, fieldnames=fieldnames)
-        w.writeheader()
-        w.writerows(rows)
-        return buf.getvalue()
+            return "(هیچ تسکی وجود ندارد)"
+        lines = []
+        today = _today_str()
+        for r in rows:
+            overdue = ""
+            if r["due_at"] and r["due_at"][:10] < today and r["status"] != "done":
+                overdue = " [OVERDUE]"
+            lines.append(
+                f"- #{r['id']} {r['title']} [{r['status']}] "
+                f"prio={r['priority']} due={r['due_at'] or '—'}{overdue} "
+                f"tags={r['tags'] or ''} assignee={r['assignee_email'] or ''}"
+            )
+        return "\n".join(lines)
 
-    # --- Users (Google login + per-user Calendar token) ---
+    # ── Users / auth ──────────────────────────────────────────────────────────
 
     def upsert_user_google(
         self,
@@ -533,25 +957,21 @@ class Repository:
     ) -> None:
         now = _utc_now_iso()
         email_l = email.strip().lower()
-        row = self._conn.execute("SELECT id, calendar_credentials_json FROM users WHERE email = ?", (email_l,)).fetchone()
+        row = self._conn.execute(
+            "SELECT id, calendar_credentials_json FROM users WHERE email = ?", (email_l,)
+        ).fetchone()
         if row is None:
-            cal = calendar_credentials_json
             self._conn.execute(
                 """
                 INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (google_sub, email_l, name, picture, cal, now, now),
+                (google_sub, email_l, name, picture, calendar_credentials_json, now, now),
             )
         else:
-            cal = calendar_credentials_json
-            if cal is None:
-                cal = row["calendar_credentials_json"]
+            cal = calendar_credentials_json or row["calendar_credentials_json"]
             self._conn.execute(
-                """
-                UPDATE users SET google_sub = ?, name = ?, picture = ?, calendar_credentials_json = ?, updated_at = ?
-                WHERE email = ?
-                """,
+                "UPDATE users SET google_sub=?, name=?, picture=?, calendar_credentials_json=?, updated_at=? WHERE email=?",
                 (google_sub, name, picture, cal, now, email_l),
             )
         self._conn.commit()
@@ -564,53 +984,55 @@ class Repository:
 
     def get_calendar_credentials_json(self, email: str) -> str | None:
         row = self._conn.execute(
-            "SELECT calendar_credentials_json FROM users WHERE email = ?",
-            (email.strip().lower(),),
+            "SELECT calendar_credentials_json FROM users WHERE email = ?", (email.strip().lower(),)
         ).fetchone()
         if not row or not row["calendar_credentials_json"]:
             return None
         return str(row["calendar_credentials_json"])
 
     def upsert_user_phone(self, phone: str) -> None:
-        """SMS login: store normalized phone in ``users.email``; ``google_sub`` = ``sms:<phone>``."""
         now = _utc_now_iso()
         p = phone.strip()
         sub = f"sms:{p}"
         row = self._conn.execute("SELECT id FROM users WHERE email = ?", (p,)).fetchone()
         if row is None:
             self._conn.execute(
-                """
-                INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at)
-                VALUES (?, ?, NULL, NULL, NULL, ?, ?)
-                """,
+                "INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at) VALUES (?,?,NULL,NULL,NULL,?,?)",
                 (sub, p, now, now),
             )
         else:
-            self._conn.execute(
-                "UPDATE users SET google_sub = ?, updated_at = ? WHERE email = ?",
-                (sub, now, p),
-            )
+            self._conn.execute("UPDATE users SET google_sub=?, updated_at=? WHERE email=?", (sub, now, p))
         self._conn.commit()
 
     def replace_otp_challenge(self, phone: str, code_hash: str, expires_at: str) -> None:
         now = _utc_now_iso()
         self._conn.execute("DELETE FROM otp_challenges WHERE phone = ?", (phone,))
         self._conn.execute(
-            """
-            INSERT INTO otp_challenges(phone, code_hash, expires_at, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
+            "INSERT INTO otp_challenges(phone, code_hash, expires_at, created_at) VALUES (?,?,?,?)",
             (phone, code_hash, expires_at, now),
         )
         self._conn.commit()
 
     def get_otp_challenge(self, phone: str) -> dict[str, Any] | None:
         row = self._conn.execute(
-            "SELECT * FROM otp_challenges WHERE phone = ? ORDER BY id DESC LIMIT 1",
-            (phone,),
+            "SELECT * FROM otp_challenges WHERE phone = ? ORDER BY id DESC LIMIT 1", (phone,)
         ).fetchone()
         return dict(row) if row else None
 
     def delete_otp_challenge(self, phone: str) -> None:
         self._conn.execute("DELETE FROM otp_challenges WHERE phone = ?", (phone,))
         self._conn.commit()
+
+    # ── Export helpers ────────────────────────────────────────────────────────
+
+    def export_json(self, rows: list[dict[str, Any]]) -> str:
+        return json.dumps(rows, ensure_ascii=False, indent=2)
+
+    def export_csv(self, rows: list[dict[str, Any]]) -> str:
+        if not rows:
+            return ""
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+        return buf.getvalue()

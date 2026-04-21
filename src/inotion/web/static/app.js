@@ -1,580 +1,744 @@
-/* global Sortable */
+/**
+ * iNotion Frontend — v0.8
+ * Views: Board (Kanban), Inbox, Today, Upcoming, List, Calendar, Mine
+ * Features: Filters, Agent (SSE streaming), Voice (Whisper), Reminders, Comments, Subtasks
+ */
+"use strict";
 
-function esc(s) {
-  const d = document.createElement("div");
-  d.textContent = s == null ? "" : String(s);
-  return d.innerHTML;
-}
-
-function shortDue(due) {
-  if (!due) return "—";
-  const t = String(due);
-  if (t.includes("T")) return t.split("T")[0];
-  return t.slice(0, 10);
-}
-
-const STATUS_LABEL = {
-  todo: "در انتظار",
-  doing: "در حال انجام",
-  done: "انجام‌شده",
-};
-
-let boardTimer = null;
-let currentEditId = null;
-let tasksCache = [];
-/** @type {number | null} */
+// ── Global state ──────────────────────────────────────────────────────────────
+let boards = [];
 let currentBoardId = null;
-/** @type {any[]} */
+let currentTasks = [];
+let currentView = "board";
+let editingTaskId = null;
 let sortableInstances = [];
-/** @type {any[]} */
-let dashboardBoards = [];
-let boardFilterActiveOnly = false;
-let boardTaskFilter = "";
+let calYear = new Date().getFullYear();
+let calMonth = new Date().getMonth();
+let mediaRecorder = null;
+let audioChunks = [];
+let isRecording = false;
+let agentVisible = true;
+let filterDebounceTimer = null;
+const currentFilters = { q: "", status: "", priority: "", tag: "", due_after: "", due_before: "" };
 
-async function api(path, opts = {}) {
-  const r = await fetch(path, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
-  if (r.status === 401) {
-    await refreshAuthUi();
-  }
-  const text = await r.text();
-  let data = null;
+// ── Init ──────────────────────────────────────────────────────────────────────
+(async function init() {
+  await detectAuth();
+  setInterval(pollReminders, 60000);
+  pollReminders();
+})();
+
+async function detectAuth() {
   try {
-    data = text ? JSON.parse(text) : null;
+    const res = await fetch("/api/health");
+    if (!res.ok) throw new Error("server error");
+    const boards_res = await fetch("/api/task-boards");
+    if (boards_res.status === 401) {
+      showAuthGate();
+    } else {
+      showApp();
+      await loadBoards();
+    }
   } catch {
-    data = { detail: text };
-  }
-  if (!r.ok) {
-    const msg = (data && data.detail) || text || r.statusText;
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
-  }
-  return data;
-}
-
-function parseBoardIdFromPath() {
-  const m = window.location.pathname.match(/^\/b\/(\d+)\/?$/);
-  return m ? +m[1] : null;
-}
-
-function boardTasksPath() {
-  if (currentBoardId == null) throw new Error("no board");
-  return `/api/task-boards/${currentBoardId}/tasks`;
-}
-
-function boardLayoutPath() {
-  if (currentBoardId == null) throw new Error("no board");
-  return `/api/task-boards/${currentBoardId}/layout`;
-}
-
-function cardHtml(t) {
-  const tags = t.tags || "";
-  const due = shortDue(t.due_at);
-  const st = (t.status || "todo").toLowerCase();
-  const key = ["todo", "doing", "done"].includes(st) ? st : "todo";
-  const badge = STATUS_LABEL[key];
-  return `
-    <article class="card" data-id="${t.id}">
-      <div class="card-head">
-        <p class="card-title">${esc(t.title)}</p>
-        <span class="card-badge card-badge--${key}">${esc(badge)}</span>
-      </div>
-      <div class="card-meta">
-        <div class="card-meta-row">📅 <span>${esc(due)}</span></div>
-        <div class="card-meta-row card-tags">${esc(tags || "—")}</div>
-      </div>
-      <div class="card-actions">
-        <button type="button" class="btn-edit" data-id="${t.id}">ویرایش</button>
-      </div>
-    </article>`;
-}
-
-function renderBoard(rows) {
-  tasksCache = rows;
-  const q = boardTaskFilter.trim().toLowerCase();
-  const list = q
-    ? rows.filter(
-        (t) =>
-          String(t.title || "")
-            .toLowerCase()
-            .includes(q) ||
-          String(t.tags || "")
-            .toLowerCase()
-            .includes(q)
-      )
-    : rows;
-  const cols = { todo: [], doing: [], done: [] };
-  for (const t of list) {
-    const st = (t.status || "todo").toLowerCase();
-    const key = ["todo", "doing", "done"].includes(st) ? st : "todo";
-    cols[key].push(t);
-  }
-  const fullCols = { todo: [], doing: [], done: [] };
-  for (const t of rows) {
-    const st = (t.status || "todo").toLowerCase();
-    const key = ["todo", "doing", "done"].includes(st) ? st : "todo";
-    fullCols[key].push(t);
-  }
-  for (const k of Object.keys(cols)) {
-    const el = document.getElementById(`col-${k}`);
-    el.innerHTML = cols[k].map(cardHtml).join("");
-    const n = fullCols[k].length;
-    document.querySelector(`[data-col-count="${k}"]`).textContent = String(n);
-  }
-  document.querySelectorAll(".btn-edit").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openModal(+btn.dataset.id);
-    });
-  });
-}
-
-function collectBoard() {
-  return {
-    todo: [...document.querySelectorAll("#col-todo .card")].map((c) => +c.dataset.id),
-    doing: [...document.querySelectorAll("#col-doing .card")].map((c) => +c.dataset.id),
-    done: [...document.querySelectorAll("#col-done .card")].map((c) => +c.dataset.id),
-  };
-}
-
-function scheduleSyncBoard() {
-  if (currentBoardId == null) return;
-  if (boardTimer) clearTimeout(boardTimer);
-  boardTimer = setTimeout(syncBoard, 220);
-}
-
-async function syncBoard() {
-  boardTimer = null;
-  const body = collectBoard();
-  try {
-    await api(boardLayoutPath(), { method: "PUT", body: JSON.stringify(body) });
-  } catch (e) {
-    console.error(e);
-    alert("ذخیرهٔ برد ناموفق: " + e.message);
-    await loadBoard();
+    showApp();
+    await loadBoards();
   }
 }
 
-async function loadBoard() {
-  if (currentBoardId == null) return;
-  const rows = await api(boardTasksPath());
-  renderBoard(rows);
+function showAuthGate() {
+  el("auth-gate").classList.remove("hidden");
+  el("app").classList.add("hidden");
+  fetch("/api/auth/methods").then(r => r.json()).then(d => {
+    if (d.method === "sms") {
+      el("sms-form-wrap").classList.remove("hidden");
+      el("google-btn-wrap").classList.add("hidden");
+    }
+  }).catch(() => {});
 }
 
-function setupSortable() {
-  sortableInstances.forEach((s) => s.destroy());
-  sortableInstances = [];
-  const filtered = Boolean(boardTaskFilter.trim());
-  const opts = {
-    group: "inotion-board",
-    animation: 160,
-    draggable: ".card",
-    ghostClass: "sortable-ghost",
-    disabled: filtered,
-    onEnd: () => scheduleSyncBoard(),
-  };
-  ["todo", "doing", "done"].forEach((k) => {
-    const el = document.getElementById(`col-${k}`);
-    sortableInstances.push(Sortable.create(el, opts));
-  });
+function showApp() {
+  el("auth-gate").classList.add("hidden");
+  el("app").classList.remove("hidden");
+  fetch("/api/auth/me").then(r => r.json()).then(d => {
+    if (d.logged_in) {
+      const badge = el("user-badge");
+      badge.textContent = d.name || d.phone || d.email || "";
+      badge.classList.remove("hidden");
+      el("logout-link").classList.remove("hidden");
+    }
+  }).catch(() => {});
+  // Request notification permission early
+  if (Notification.permission === "default") {
+    Notification.requestPermission();
+  }
 }
 
-function openModal(id) {
-  const t = tasksCache.find((x) => x.id === id);
-  if (!t) return;
-  currentEditId = id;
-  document.getElementById("edit-id").textContent = "#" + id;
-  document.getElementById("edit-title").value = t.title || "";
-  document.getElementById("edit-body").value = t.body || "";
-  document.getElementById("edit-tags").value = t.tags || "";
-  document.getElementById("edit-due").value = t.due_at
-    ? String(t.due_at).replace("Z", "").replace("T", " ").slice(0, 16)
-    : "";
-  document.getElementById("edit-status").value = t.status || "todo";
-  document.getElementById("modal")?.classList.add("is-open");
+// ── Auth (SMS OTP) ────────────────────────────────────────────────────────────
+async function sendOtp() {
+  const phone = el("sms-phone").value.trim();
+  const res = await apiFetch("/api/auth/sms/send", "POST", { phone });
+  if (res.ok) {
+    el("sms-step1").classList.add("hidden");
+    el("sms-step2").classList.remove("hidden");
+  } else {
+    const d = await res.json().catch(() => ({}));
+    showError("auth-error", d.detail || "خطا در ارسال OTP");
+  }
 }
 
-function closeModal() {
-  currentEditId = null;
-  document.getElementById("modal")?.classList.remove("is-open");
+async function verifyOtp() {
+  const phone = el("sms-phone").value.trim();
+  const code = el("sms-otp").value.trim();
+  const res = await apiFetch("/api/auth/sms/verify", "POST", { phone, code });
+  if (res.ok) { window.location.reload(); }
+  else {
+    const d = await res.json().catch(() => ({}));
+    showError("auth-error", d.detail || "کد نادرست است");
+  }
 }
 
-async function saveModal() {
-  if (!currentEditId || currentBoardId == null) return;
-  const title = document.getElementById("edit-title").value.trim();
-  if (!title) {
-    alert("عنوان نباید خالی باشد.");
+// ── Boards ────────────────────────────────────────────────────────────────────
+async function loadBoards() {
+  const res = await fetch("/api/task-boards");
+  if (!res.ok) return;
+  boards = await res.json();
+  renderBoardSelect();
+  if (boards.length) {
+    currentBoardId = currentBoardId || boards[0].id;
+    el("board-select").value = currentBoardId;
+    await loadTagsForFilter();
+    await switchView(currentView);
+  }
+}
+
+function renderBoardSelect() {
+  const sel = el("board-select");
+  sel.innerHTML = boards.map(b => `<option value="${b.id}">${b.title}</option>`).join("");
+}
+
+async function onBoardChange(val) {
+  currentBoardId = parseInt(val);
+  await loadTagsForFilter();
+  await switchView(currentView);
+}
+
+async function loadTagsForFilter() {
+  if (!currentBoardId) return;
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tags`);
+  if (!res.ok) return;
+  const tags = await res.json();
+  const sel = el("filter-tag");
+  sel.innerHTML = '<option value="">همه برچسب‌ها</option>' +
+    tags.map(t => `<option value="${t.name}" style="color:${t.color}">${t.name}</option>`).join("");
+}
+
+function showNewBoardModal() { el("new-board-modal").classList.remove("hidden"); el("new-board-title").focus(); }
+function closeNewBoardModal() { el("new-board-modal").classList.add("hidden"); }
+
+async function createBoard() {
+  const title = el("new-board-title").value.trim();
+  if (!title) return;
+  const res = await apiFetch("/api/task-boards", "POST", { title });
+  if (res.ok) {
+    closeNewBoardModal();
+    el("new-board-title").value = "";
+    await loadBoards();
+    const b = await res.json();
+    currentBoardId = b.id;
+    el("board-select").value = currentBoardId;
+    await switchView(currentView);
+  } else { toast("خطا در ایجاد برد", "error"); }
+}
+
+// ── Views ─────────────────────────────────────────────────────────────────────
+async function switchView(view) {
+  currentView = view;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  document.querySelectorAll(".view-section").forEach(s => s.classList.add("hidden"));
+
+  let tasks = [];
+  if (view === "board") {
+    el("view-board").classList.remove("hidden");
+    tasks = await fetchBoardTasks();
+    currentTasks = tasks;
+    renderKanban(tasks);
     return;
   }
-  const tagsStr = document.getElementById("edit-tags").value.trim();
-  const tags = tagsStr
-    ? tagsStr
-        .split(/[,،]/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [];
-  const dueVal = document.getElementById("edit-due").value.trim();
+  if (view === "calendar") {
+    el("view-calendar").classList.remove("hidden");
+    tasks = await fetchFilteredTasks();
+    currentTasks = tasks;
+    renderCalendar(tasks);
+    return;
+  }
+
+  // list-based views
+  el("view-list").classList.remove("hidden");
+  const titles = { inbox: "📥 ورودی", today: "☀️ امروز", upcoming: "📅 آینده", list: "📄 لیست", mine: "👤 وظایف من" };
+  el("list-view-title").textContent = titles[view] || "تسک‌ها";
+
+  if (view === "inbox") tasks = await apiGet("/api/tasks/inbox");
+  else if (view === "today") tasks = await apiGet("/api/tasks/today");
+  else if (view === "upcoming") tasks = await apiGet("/api/tasks/upcoming?days=21");
+  else if (view === "mine") tasks = await apiGet("/api/tasks/mine");
+  else tasks = await fetchFilteredTasks();
+
+  currentTasks = tasks;
+  renderTaskList(tasks);
+}
+
+async function fetchBoardTasks() {
+  if (!currentBoardId) return [];
+  const params = buildFilterParams();
+  const url = params.toString()
+    ? `/api/tasks/filter?board_id=${currentBoardId}&${params}`
+    : `/api/task-boards/${currentBoardId}/tasks`;
+  const res = await fetch(url);
+  return res.ok ? await res.json() : [];
+}
+
+function hasActiveFilters() {
+  return Object.values(currentFilters).some(v => v !== "");
+}
+
+async function fetchFilteredTasks() {
+  const params = buildFilterParams();
+  if (currentBoardId) params.set("board_id", currentBoardId);
+  const res = await fetch(`/api/tasks/filter?${params}`);
+  return res.ok ? await res.json() : [];
+}
+
+function buildFilterParams() {
+  const p = new URLSearchParams();
+  if (currentFilters.q) p.set("q", currentFilters.q);
+  if (currentFilters.status) p.set("status", currentFilters.status);
+  if (currentFilters.priority) p.set("priority", currentFilters.priority);
+  if (currentFilters.tag) p.set("tag", currentFilters.tag);
+  if (currentFilters.due_after) p.set("due_after", currentFilters.due_after);
+  if (currentFilters.due_before) p.set("due_before", currentFilters.due_before);
+  return p;
+}
+
+async function apiGet(url) {
+  const res = await fetch(url);
+  return res.ok ? await res.json() : [];
+}
+
+// ── Filters ───────────────────────────────────────────────────────────────────
+function debounceFilters() {
+  clearTimeout(filterDebounceTimer);
+  filterDebounceTimer = setTimeout(applyFilters, 400);
+}
+
+async function applyFilters() {
+  currentFilters.q = el("filter-q").value.trim();
+  currentFilters.status = el("filter-status").value;
+  currentFilters.priority = el("filter-priority").value;
+  currentFilters.tag = el("filter-tag").value;
+  currentFilters.due_after = el("filter-due-after").value;
+  currentFilters.due_before = el("filter-due-before").value;
+  renderFilterChips();
+  await switchView(currentView);
+}
+
+function clearFilters() {
+  el("filter-q").value = "";
+  el("filter-status").value = "";
+  el("filter-priority").value = "";
+  el("filter-tag").value = "";
+  el("filter-due-after").value = "";
+  el("filter-due-before").value = "";
+  Object.keys(currentFilters).forEach(k => currentFilters[k] = "");
+  renderFilterChips();
+  switchView(currentView);
+}
+
+function renderFilterChips() {
+  const chips = [];
+  if (currentFilters.q) chips.push(`<span class="chip" onclick="clearFilter('q')">🔍 ${currentFilters.q} ✕</span>`);
+  if (currentFilters.status) chips.push(`<span class="chip" onclick="clearFilter('status')">وضعیت: ${currentFilters.status} ✕</span>`);
+  if (currentFilters.priority) chips.push(`<span class="chip chip-${currentFilters.priority}" onclick="clearFilter('priority')">اولویت: ${currentFilters.priority} ✕</span>`);
+  if (currentFilters.tag) chips.push(`<span class="chip" onclick="clearFilter('tag')">برچسب: ${currentFilters.tag} ✕</span>`);
+  if (currentFilters.due_after) chips.push(`<span class="chip" onclick="clearFilter('due_after')">از: ${currentFilters.due_after} ✕</span>`);
+  if (currentFilters.due_before) chips.push(`<span class="chip" onclick="clearFilter('due_before')">تا: ${currentFilters.due_before} ✕</span>`);
+  el("active-filter-chips").innerHTML = chips.join("");
+}
+
+function clearFilter(key) {
+  currentFilters[key] = "";
+  const map = { q: "filter-q", status: "filter-status", priority: "filter-priority", tag: "filter-tag", due_after: "filter-due-after", due_before: "filter-due-before" };
+  if (map[key]) el(map[key]).value = "";
+  renderFilterChips();
+  switchView(currentView);
+}
+
+// ── Kanban render ─────────────────────────────────────────────────────────────
+function renderKanban(tasks) {
+  sortableInstances.forEach(s => s.destroy());
+  sortableInstances = [];
+  const cols = { todo: [], doing: [], done: [] };
+  tasks.forEach(t => { if (!t.parent_id && cols[t.status]) cols[t.status].push(t); });
+  for (const [status, list] of Object.entries(cols)) {
+    const container = el(`col-${status}`);
+    el(`count-${status}`).textContent = list.length;
+    container.innerHTML = list.sort((a, b) => a.position - b.position)
+      .map(t => renderKanbanCard(t)).join("");
+    sortableInstances.push(Sortable.create(container, {
+      group: "kanban",
+      animation: 150,
+      onEnd: onKanbanDragEnd,
+    }));
+  }
+}
+
+function renderKanbanCard(t) {
+  const due = t.due_at ? t.due_at.slice(0, 10) : null;
+  const dueCls = due ? getDueCls(due) : "";
+  const tags = t.tags ? t.tags.split(", ").filter(Boolean) : [];
+  const colors = t.tag_colors ? t.tag_colors.split(", ") : [];
+  const tagHtml = tags.map((n, i) =>
+    `<span class="tag-chip" style="background:${colors[i] || '#6366f1'}20;border-color:${colors[i] || '#6366f1'};color:${colors[i] || '#6366f1'}">${n}</span>`
+  ).join("");
+  const recIcon = t.recurrence ? ` <span title="${t.recurrence}">🔄</span>` : "";
+  return `
+    <div class="kanban-card prio-${t.priority}" data-id="${t.id}" onclick="openTask(${t.id})">
+      <div class="card-title">${escHtml(t.title)}${recIcon}</div>
+      <div class="card-meta">
+        <span class="badge badge-${t.priority}">${t.priority}</span>
+        ${due ? `<span class="due-badge ${dueCls}">${due}</span>` : ""}
+        ${t.assignee_email ? `<span class="assignee-chip" title="${t.assignee_email}">👤</span>` : ""}
+      </div>
+      ${tagHtml ? `<div class="card-tags">${tagHtml}</div>` : ""}
+    </div>`;
+}
+
+function getDueCls(due) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (due < today) return "overdue";
+  const soon = new Date(); soon.setDate(soon.getDate() + 3);
+  if (due <= soon.toISOString().slice(0, 10)) return "due-soon";
+  return "";
+}
+
+async function onKanbanDragEnd(evt) {
+  if (!currentBoardId) return;
+  // Don't save layout when filters are active (board would be incomplete)
+  if (hasActiveFilters()) {
+    toast("برای ذخیره ترتیب، فیلترها را پاک کنید", "info");
+    return;
+  }
+  const board = { todo: [], doing: [], done: [] };
+  for (const status of ["todo", "doing", "done"]) {
+    el(`col-${status}`).querySelectorAll(".kanban-card[data-id]").forEach(c => {
+      board[status].push(parseInt(c.dataset.id));
+    });
+  }
+  const res = await apiFetch(`/api/task-boards/${currentBoardId}/layout`, "PUT", board);
+  if (!res.ok) toast("خطا در ذخیره ترتیب", "error");
+}
+
+// ── Task list render ──────────────────────────────────────────────────────────
+function renderTaskList(tasks) {
+  const container = el("task-list-container");
+  if (!tasks.length) { container.innerHTML = '<p class="empty-state">هیچ تسکی یافت نشد.</p>'; return; }
+  container.innerHTML = `
+    <table class="task-table">
+      <thead><tr>
+        <th>عنوان</th><th>وضعیت</th><th>اولویت</th><th>سررسید</th><th>برچسب</th><th>برد</th>
+      </tr></thead>
+      <tbody>
+        ${tasks.map(t => {
+          const due = t.due_at ? t.due_at.slice(0, 10) : "—";
+          const dueCls = t.due_at ? getDueCls(t.due_at.slice(0, 10)) : "";
+          return `<tr class="task-row" onclick="openTask(${t.id})">
+            <td>${escHtml(t.title)}${t.recurrence ? ' 🔄' : ''}</td>
+            <td><span class="status-badge status-${t.status}">${t.status}</span></td>
+            <td><span class="badge badge-${t.priority}">${t.priority}</span></td>
+            <td class="${dueCls}">${due}</td>
+            <td>${t.tags || "—"}</td>
+            <td>${t.board_title || "—"}</td>
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>`;
+}
+
+// ── Calendar ──────────────────────────────────────────────────────────────────
+function renderCalendar(tasks) {
+  const label = new Date(calYear, calMonth, 1).toLocaleDateString("fa-IR", { year: "numeric", month: "long" });
+  el("calendar-month-label").textContent = label;
+  const byDay = {};
+  tasks.forEach(t => {
+    if (t.due_at) {
+      const d = t.due_at.slice(0, 10);
+      (byDay[d] = byDay[d] || []).push(t);
+    }
+  });
+  const firstDay = new Date(calYear, calMonth, 1).getDay(); // 0=Sun
+  const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+  const today = new Date().toISOString().slice(0, 10);
+  let html = "";
+  for (let i = 0; i < firstDay; i++) html += '<div class="cal-cell empty"></div>';
+  for (let d = 1; d <= daysInMonth; d++) {
+    const dateStr = `${calYear}-${String(calMonth + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    const isToday = dateStr === today;
+    const dayTasks = byDay[dateStr] || [];
+    html += `<div class="cal-cell${isToday ? " cal-today" : ""}">
+      <div class="cal-day-num">${d}</div>
+      ${dayTasks.map(t => `<div class="cal-task prio-${t.priority}" onclick="openTask(${t.id})">${escHtml(t.title)}</div>`).join("")}
+    </div>`;
+  }
+  el("calendar-grid").innerHTML = html;
+}
+
+function calPrevMonth() { calMonth--; if (calMonth < 0) { calMonth = 11; calYear--; } renderCalendar(currentTasks); }
+function calNextMonth() { calMonth++; if (calMonth > 11) { calMonth = 0; calYear++; } renderCalendar(currentTasks); }
+
+// ── Task Modal ────────────────────────────────────────────────────────────────
+function showNewTaskModal() {
+  editingTaskId = null;
+  el("modal-title-label").textContent = "تسک جدید";
+  el("task-title-input").value = "";
+  el("task-status-input").value = "todo";
+  el("task-priority-input").value = "medium";
+  el("task-due-input").value = "";
+  el("task-tags-input").value = "";
+  el("task-body-input").value = "";
+  el("task-assignee-input").value = "";
+  el("task-recurrence-input").value = "";
+  el("task-reminder-input").value = "";
+  el("delete-task-btn").classList.add("hidden");
+  el("subtask-list").innerHTML = "";
+  el("attachment-list").innerHTML = "";
+  el("comment-section").classList.add("hidden");
+  el("activity-section").classList.add("hidden");
+  el("task-modal").classList.remove("hidden");
+  el("task-title-input").focus();
+}
+
+async function openTask(taskId) {
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}`);
+  if (!res.ok) return;
+  const t = await res.json();
+  editingTaskId = taskId;
+  el("modal-title-label").textContent = "ویرایش تسک";
+  el("task-title-input").value = t.title || "";
+  el("task-status-input").value = t.status || "todo";
+  el("task-priority-input").value = t.priority || "medium";
+  el("task-due-input").value = t.due_at ? t.due_at.slice(0, 10) : "";
+  el("task-tags-input").value = t.tags || "";
+  el("task-body-input").value = t.body || "";
+  el("task-assignee-input").value = t.assignee_email || "";
+  el("task-recurrence-input").value = t.recurrence || "";
+  el("delete-task-btn").classList.remove("hidden");
+  el("comment-section").classList.remove("hidden");
+  el("activity-section").classList.remove("hidden");
+  el("task-modal").classList.remove("hidden");
+  loadSubtasks(taskId);
+  loadAttachments(taskId);
+  loadComments(taskId);
+  loadActivity(taskId);
+}
+
+function closeTaskModal() { el("task-modal").classList.add("hidden"); editingTaskId = null; }
+function modalBgClick(e) { if (e.target === el("task-modal")) closeTaskModal(); }
+
+async function saveTask() {
+  const title = el("task-title-input").value.trim();
+  if (!title) { toast("عنوان تسک نمی‌تواند خالی باشد", "error"); return; }
   const payload = {
     title,
-    body: document.getElementById("edit-body").value,
-    status: document.getElementById("edit-status").value,
-    tags,
+    body: el("task-body-input").value,
+    status: el("task-status-input").value,
+    priority: el("task-priority-input").value,
+    due_at: el("task-due-input").value || null,
+    tags: el("task-tags-input").value.split(",").map(t => t.trim()).filter(Boolean),
+    assignee_email: el("task-assignee-input").value.trim() || null,
+    recurrence: el("task-recurrence-input").value || null,
   };
-  if (dueVal === "") {
-    payload.due_at = "";
+  if (editingTaskId) {
+    await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}`, "PATCH", payload);
+    toast("تسک به‌روزرسانی شد");
   } else {
-    payload.due_at = dueVal;
+    await apiFetch(`/api/task-boards/${currentBoardId}/tasks`, "POST", payload);
+    toast("تسک ایجاد شد");
   }
-  await api(`${boardTasksPath()}/${currentEditId}`, {
-    method: "PATCH",
-    body: JSON.stringify(payload),
-  });
-  closeModal();
-  await loadBoard();
+  closeTaskModal();
+  await switchView(currentView);
 }
 
-async function deleteModal() {
-  if (!currentEditId || currentBoardId == null || !confirm("حذف این تسک؟")) return;
-  await api(`${boardTasksPath()}/${currentEditId}`, { method: "DELETE" });
-  closeModal();
-  await loadBoard();
+async function deleteCurrentTask() {
+  if (!editingTaskId || !confirm("آیا مطمئن هستید؟")) return;
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}`, "DELETE");
+  closeTaskModal();
+  toast("تسک حذف شد", "error");
+  await switchView(currentView);
 }
 
-async function addTask() {
-  if (currentBoardId == null) return;
-  const inp = document.getElementById("new-title");
-  const title = inp.value.trim();
+// ── Subtasks ──────────────────────────────────────────────────────────────────
+async function loadSubtasks(taskId) {
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/subtasks`);
+  const subtasks = res.ok ? await res.json() : [];
+  el("subtask-list").innerHTML = subtasks.map(s => `
+    <div class="subtask-item">
+      <input type="checkbox" ${s.status === "done" ? "checked" : ""}
+        onchange="toggleSubtask(${s.id}, this.checked)" />
+      <span>${escHtml(s.title)}</span>
+      <button class="btn-icon" onclick="deleteSubtask(${s.id})">🗑️</button>
+    </div>`).join("");
+}
+
+function subtaskKeydown(e) { if (e.key === "Enter") addSubtask(); }
+
+async function addSubtask() {
+  if (!editingTaskId) return;
+  const title = el("new-subtask-input").value.trim();
   if (!title) return;
-  await api(boardTasksPath(), {
-    method: "POST",
-    body: JSON.stringify({ title, status: "todo", tags: [] }),
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks`, "POST", {
+    title, parent_id: editingTaskId, status: "todo", priority: "medium",
   });
-  inp.value = "";
-  await loadBoard();
+  el("new-subtask-input").value = "";
+  loadSubtasks(editingTaskId);
 }
 
-function agentScopePayload() {
-  if (currentBoardId != null) {
-    return { scope: "board", board_id: currentBoardId };
-  }
-  return { scope: "dashboard", board_id: null };
+async function toggleSubtask(id, done) {
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${id}`, "PATCH", { status: done ? "done" : "todo" });
 }
 
-async function runAgent() {
-  const ta = document.getElementById("agent-input");
-  const out = document.getElementById("agent-out");
-  const text = ta.value.trim();
-  if (!text) return;
-  out.hidden = false;
-  out.textContent = "در حال اجرا…";
+async function deleteSubtask(id) {
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${id}`, "DELETE");
+  loadSubtasks(editingTaskId);
+}
+
+// ── Attachments ───────────────────────────────────────────────────────────────
+async function loadAttachments(taskId) {
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/attachments`);
+  const atts = res.ok ? await res.json() : [];
+  el("attachment-list").innerHTML = atts.map(a => `
+    <div class="attachment-item">
+      <span>📎 ${escHtml(a.filename)}</span>
+      <button class="btn-icon" onclick="deleteAtt(${a.id})">🗑️</button>
+    </div>`).join("");
+}
+
+async function uploadAttachment() {
+  if (!editingTaskId) return;
+  const file = el("attachment-file").files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}/attachments`, { method: "POST", body: fd });
+  if (res.ok) { toast("فایل آپلود شد"); loadAttachments(editingTaskId); }
+  else toast("خطا در آپلود", "error");
+  el("attachment-file").value = "";
+}
+
+async function deleteAtt(attId) {
+  await apiFetch(`/api/attachments/${attId}`, "DELETE");
+  loadAttachments(editingTaskId);
+}
+
+// ── Comments ──────────────────────────────────────────────────────────────────
+async function loadComments(taskId) {
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/comments`);
+  const comments = res.ok ? await res.json() : [];
+  el("comment-list").innerHTML = comments.map(c => `
+    <div class="comment-item">
+      <span class="comment-author">${c.author_email}</span>
+      <span class="comment-body">${escHtml(c.body)}</span>
+      <span class="comment-date">${c.created_at.slice(0, 16)}</span>
+      <button class="btn-icon" onclick="deleteCommentItem(${c.id})">🗑️</button>
+    </div>`).join("");
+}
+
+function commentKeydown(e) { if (e.key === "Enter") addComment(); }
+
+async function addComment() {
+  if (!editingTaskId) return;
+  const body = el("new-comment-input").value.trim();
+  if (!body) return;
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}/comments`, "POST", { body });
+  el("new-comment-input").value = "";
+  loadComments(editingTaskId);
+}
+
+async function deleteCommentItem(id) {
+  await apiFetch(`/api/comments/${id}`, "DELETE");
+  loadComments(editingTaskId);
+}
+
+// ── Activity ──────────────────────────────────────────────────────────────────
+async function loadActivity(taskId) {
+  const res = await fetch(`/api/task-boards/${currentBoardId}/tasks/${taskId}/activity`);
+  const acts = res.ok ? await res.json() : [];
+  el("activity-list").innerHTML = acts.map(a => `
+    <div class="activity-item">
+      <span class="activity-action">${a.action}</span>
+      <span class="activity-detail">${escHtml(a.detail || "")}</span>
+      <span class="activity-date">${a.created_at.slice(0, 16)}</span>
+    </div>`).join("") || '<p class="empty-state">هیچ فعالیتی ثبت نشده.</p>';
+}
+
+// ── Reminders ─────────────────────────────────────────────────────────────────
+async function saveReminder() {
+  if (!editingTaskId) return;
+  const val = el("task-reminder-input").value;
+  if (!val) return;
+  await apiFetch(`/api/task-boards/${currentBoardId}/tasks/${editingTaskId}/reminders`, "POST", { remind_at: val });
+  toast("یادآور ثبت شد");
+}
+
+async function pollReminders() {
   try {
-    const withTasks = document.getElementById("agent-with-tasks").checked;
-    const res = await api("/api/agent", {
-      method: "POST",
-      body: JSON.stringify({
-        instruction: text,
-        include_tasks: withTasks,
-        ...agentScopePayload(),
-      }),
-    });
-    const lines = [res.summary || "", "", ...(res.log || [])];
-    out.textContent = lines.join("\n");
-    if (currentBoardId != null) await loadBoard();
-    else await loadDashboard();
-  } catch (e) {
-    out.textContent = "خطا: " + e.message;
-  }
-}
-
-function setAgentDockVisible(visible) {
-  const dock = document.getElementById("agent-dock");
-  dock.hidden = !visible;
-}
-
-function toggleAgentSheet() {
-  const sheet = document.getElementById("agent-sheet");
-  sheet.hidden = !sheet.hidden;
-}
-
-function renderBoardGrid() {
-  const grid = document.getElementById("board-grid");
-  if (!grid) return;
-  const emptyHint = document.getElementById("dash-empty-hint");
-  if (emptyHint) {
-    emptyHint.hidden = dashboardBoards.length > 0;
-  }
-  const q = (document.getElementById("dash-search")?.value || "").trim().toLowerCase();
-  let boards = dashboardBoards;
-  if (q) {
-    boards = boards.filter((b) => String(b.title || "").toLowerCase().includes(q));
-  }
-  if (boardFilterActiveOnly) {
-    boards = boards.filter((b) => Number(b.task_count || 0) > 0);
-  }
-  const tiles = boards
-    .map((b, i) => {
-      const g = i % 3;
-      return `
-      <article class="board-tile board-tile--g${g}" data-board-id="${b.id}" role="listitem">
-        <button type="button" class="board-tile-menu" data-board-id="${b.id}" aria-label="حذف برد">⋯</button>
-        <a class="board-tile-link" href="/b/${b.id}" data-board-id="${b.id}">
-          <h3 class="board-tile-title">${esc(b.title)}</h3>
-          <div class="board-tile-footer">
-            <span class="board-tile-count">${b.task_count ?? 0} تسک</span>
-            <div class="avatar-stack" aria-hidden="true"><span></span><span></span><span></span></div>
-          </div>
-        </a>
-      </article>`;
-    })
-    .join("");
-  const newTile = `
-    <button type="button" class="board-tile board-tile--new" id="btn-board-create-tile" aria-label="برد جدید">+</button>`;
-  grid.innerHTML = tiles + newTile;
-
-  grid.querySelectorAll(".board-tile-link").forEach((a) => {
-    a.addEventListener("click", (e) => {
-      e.preventDefault();
-      navigateTo(`/b/${a.dataset.boardId}`);
-    });
-  });
-  grid.querySelectorAll(".board-tile-menu").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const id = +btn.dataset.boardId;
-      const meta = dashboardBoards.find((x) => +x.id === id);
-      const t = meta && meta.title ? meta.title : "";
-      if (!confirm(`برد «${t}» و همهٔ تسک‌هایش حذف شود؟`)) return;
-      try {
-        await api(`/api/task-boards/${id}`, { method: "DELETE" });
-        await loadDashboard();
-      } catch (err) {
-        alert(err.message || String(err));
+    const res = await fetch("/api/reminders/due");
+    if (!res.ok) return;
+    const due = await res.json();
+    due.forEach(r => {
+      if (Notification.permission === "granted") {
+        new Notification(`iNotion یادآور: ${r.task_title}`, {
+          body: `موعد: ${r.remind_at}`,
+          icon: "/static/favicon.ico",
+        });
+      } else if (Notification.permission !== "denied") {
+        Notification.requestPermission().then(p => {
+          if (p === "granted") new Notification(`iNotion: ${r.task_title}`);
+        });
       }
+      toast(`🔔 یادآور: ${r.task_title}`, "info", 8000);
     });
-  });
-  const createTile = document.getElementById("btn-board-create-tile");
-  if (createTile) {
-    createTile.addEventListener("click", () => promptCreateBoard());
-  }
+  } catch { /* silent */ }
 }
 
-async function promptCreateBoard() {
-  const title = window.prompt("نام برد جدید را وارد کنید:", "")?.trim();
-  if (!title) return;
-  const created = await api("/api/task-boards", {
-    method: "POST",
-    body: JSON.stringify({ title }),
-  });
-  navigateTo(`/b/${created.id}`);
+// ── Agent (SSE Streaming) ─────────────────────────────────────────────────────
+function toggleAgent() {
+  agentVisible = !agentVisible;
+  el("agent-sidebar").classList.toggle("hidden", !agentVisible);
+  el("agent-toggle-btn").textContent = agentVisible ? "✕ Agent" : "🤖 Agent";
 }
 
-async function loadDashboard() {
-  dashboardBoards = await api("/api/task-boards");
-  renderBoardGrid();
-}
+function agentKeydown(e) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgentMessage(); } }
 
-async function createBoardFromBar() {
-  const inp = document.getElementById("new-board-title");
-  let title = inp?.value?.trim() || "";
-  if (!title) {
-    await promptCreateBoard();
-    return;
-  }
-  const created = await api("/api/task-boards", {
-    method: "POST",
-    body: JSON.stringify({ title }),
-  });
-  inp.value = "";
-  navigateTo(`/b/${created.id}`);
-}
+async function sendAgentMessage() {
+  const input = el("agent-input");
+  const msg = input.value.trim();
+  if (!msg) return;
+  input.value = "";
+  appendAgentBubble("user", msg);
+  el("agent-messages").querySelector(".agent-empty-hint")?.remove();
 
-function navigateTo(path) {
-  history.pushState({}, "", path);
-  route();
-}
+  const thinkingEl = appendAgentBubble("assistant", "...", true);
+  let fullText = "";
 
-function showViews() {
-  const dash = document.getElementById("view-dashboard");
-  const brd = document.getElementById("view-board");
-  const isBoard = currentBoardId != null;
-  dash.hidden = isBoard;
-  brd.hidden = !isBoard;
-  setAgentDockVisible(true);
-}
+  try {
+    const res = await fetch("/api/agent/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: msg, board_id: currentBoardId }),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
 
-async function route() {
-  closeModal();
-  currentBoardId = parseBoardIdFromPath();
-  showViews();
-  if (currentBoardId != null) {
-    const boards = await api("/api/task-boards");
-    const meta = boards.find((b) => +b.id === currentBoardId);
-    document.getElementById("board-title-label").textContent = meta
-      ? meta.title
-      : `برد #${currentBoardId}`;
-    boardTaskFilter = "";
-    const bs = document.getElementById("board-search-input");
-    if (bs) {
-      bs.value = "";
-      bs.hidden = true;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const data = line.slice(6);
+        if (data === "[DONE]") break;
+        if (data.startsWith("[ERROR]")) { thinkingEl.textContent = data; break; }
+        const text = data.replace(/\\n/g, "\n");
+        fullText += text;
+        thinkingEl.textContent = fullText;
+        el("agent-messages").scrollTop = el("agent-messages").scrollHeight;
+      }
     }
-    await loadBoard();
-    setupSortable();
-  } else {
-    sortableInstances.forEach((s) => s.destroy());
-    sortableInstances = [];
-    await loadDashboard();
-  }
-}
-
-document.getElementById("btn-refresh")?.addEventListener("click", () => loadBoard());
-document.getElementById("btn-add")?.addEventListener("click", () => addTask());
-document.getElementById("new-title")?.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") addTask();
-});
-document.getElementById("btn-new-board")?.addEventListener("click", () => createBoardFromBar());
-document.getElementById("btn-agent")?.addEventListener("click", () => runAgent());
-document.getElementById("btn-save")?.addEventListener("click", () => saveModal());
-document.getElementById("btn-cancel")?.addEventListener("click", () => closeModal());
-
-document.getElementById("modal")?.addEventListener("click", (e) => {
-  if (e.target === e.currentTarget) closeModal();
-});
-document.querySelector("#modal .modal-card")?.addEventListener("click", (e) => e.stopPropagation());
-
-document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
-  const modal = document.getElementById("modal");
-  if (modal?.classList.contains("is-open")) closeModal();
-});
-document.getElementById("btn-delete")?.addEventListener("click", () => deleteModal());
-document.getElementById("agent-fab")?.addEventListener("click", () => toggleAgentSheet());
-document.getElementById("agent-close")?.addEventListener("click", () => {
-  document.getElementById("agent-sheet").hidden = true;
-});
-
-document.getElementById("link-dashboard")?.addEventListener("click", (e) => {
-  e.preventDefault();
-  navigateTo("/");
-});
-
-document.getElementById("dash-search")?.addEventListener("input", () => renderBoardGrid());
-
-document.getElementById("btn-toggle-board-search")?.addEventListener("click", () => {
-  const el = document.getElementById("board-search-input");
-  if (!el) return;
-  el.hidden = !el.hidden;
-  if (!el.hidden) el.focus();
-});
-
-document.getElementById("board-search-input")?.addEventListener("input", () => {
-  boardTaskFilter = document.getElementById("board-search-input").value;
-  renderBoard(tasksCache);
-  setupSortable();
-});
-
-document.getElementById("btn-filter-board")?.addEventListener("click", () => {
-  boardFilterActiveOnly = !boardFilterActiveOnly;
-  const btn = document.getElementById("btn-filter-board");
-  btn.classList.toggle("btn-icon-tool--on", boardFilterActiveOnly);
-  renderBoardGrid();
-});
-
-document.getElementById("agent-quick-actions")?.addEventListener("click", (e) => {
-  const btn = e.target.closest(".agent-suggestion");
-  if (!btn || !btn.dataset.prompt) return;
-  document.getElementById("agent-input").value = btn.dataset.prompt;
-});
-
-window.addEventListener("popstate", () => {
-  route();
-});
-
-async function refreshAuthUi() {
-  const me = await fetch("/api/auth/me", { credentials: "include" }).then((x) => x.json());
-  const gate = document.getElementById("auth-gate");
-  const main = document.getElementById("app-main");
-  const bar = document.getElementById("user-bar");
-  const av = document.getElementById("user-avatar");
-  const cardSms = document.getElementById("auth-card-sms");
-  const cardGoogle = document.getElementById("auth-card-google");
-  if (!me.auth) {
-    gate.hidden = true;
-    main.hidden = false;
-    bar.hidden = true;
-    setAgentDockVisible(true);
-    return;
-  }
-  if (!me.logged_in) {
-    gate.hidden = false;
-    main.hidden = true;
-    bar.hidden = true;
-    setAgentDockVisible(false);
-    const useGoogle = me.method === "google";
-    if (cardSms) cardSms.hidden = useGoogle;
-    if (cardGoogle) cardGoogle.hidden = !useGoogle;
-    const sm = document.getElementById("sms-msg");
-    if (sm) sm.textContent = "";
-    return;
-  }
-  gate.hidden = true;
-  main.hidden = false;
-  bar.hidden = false;
-  setAgentDockVisible(true);
-  document.getElementById("user-email").textContent = me.phone || me.email || "";
-  if (me.picture) {
-    av.src = me.picture;
-    av.hidden = false;
-  } else {
-    av.hidden = true;
-  }
-}
-
-document.getElementById("btn-logout")?.addEventListener("click", async () => {
-  await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
-  await refreshAuthUi();
-});
-
-async function smsSendOtp() {
-  const phone = document.getElementById("sms-phone").value.trim();
-  const msg = document.getElementById("sms-msg");
-  msg.textContent = "در حال ارسال…";
-  try {
-    await api("/api/auth/sms/request", { method: "POST", body: JSON.stringify({ phone }) });
-    msg.textContent = "کد به شمارهٔ شما ارسال شد.";
   } catch (e) {
-    msg.textContent = e.message || String(e);
+    thinkingEl.textContent = `خطا: ${e.message}`;
   }
+
+  // refresh view after agent may have mutated tasks
+  await switchView(currentView);
 }
 
-async function smsVerify() {
-  const phone = document.getElementById("sms-phone").value.trim();
-  const code = document.getElementById("sms-code").value.trim();
-  const msg = document.getElementById("sms-msg");
-  msg.textContent = "در حال بررسی…";
+function appendAgentBubble(role, text, isStreaming = false) {
+  const wrap = document.createElement("div");
+  wrap.className = `agent-bubble agent-${role}`;
+  if (isStreaming) wrap.classList.add("streaming");
+  wrap.textContent = text;
+  el("agent-messages").appendChild(wrap);
+  el("agent-messages").scrollTop = el("agent-messages").scrollHeight;
+  return wrap;
+}
+
+// ── Voice (Whisper) ───────────────────────────────────────────────────────────
+async function startRecording() {
+  if (isRecording) return;
   try {
-    await api("/api/auth/sms/verify", { method: "POST", body: JSON.stringify({ phone, code }) });
-    msg.textContent = "";
-    await refreshAuthUi();
-    await route();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioChunks = [];
+    mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+    mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+    mediaRecorder.start();
+    isRecording = true;
+    el("mic-btn").classList.add("recording");
+    el("mic-btn").title = "در حال ضبط... رها کنید تا ارسال شود";
   } catch (e) {
-    msg.textContent = e.message || String(e);
+    toast("دسترسی به میکروفون رد شد", "error");
   }
 }
 
-document.getElementById("btn-sms-send")?.addEventListener("click", () => smsSendOtp());
-document.getElementById("btn-sms-verify")?.addEventListener("click", () => smsVerify());
-document.getElementById("sms-code")?.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") smsVerify();
-});
-
-async function boot() {
-  await refreshAuthUi();
-  if (document.getElementById("app-main").hidden) return;
-  await route();
+function stopRecording() {
+  if (!isRecording || !mediaRecorder) return;
+  isRecording = false;
+  el("mic-btn").classList.remove("recording");
+  el("mic-btn").title = "ضبط صدا";
+  mediaRecorder.onstop = async () => {
+    const blob = new Blob(audioChunks, { type: "audio/webm" });
+    const fd = new FormData();
+    fd.append("audio", blob, "voice.webm");
+    toast("در حال تبدیل صدا به متن...", "info");
+    try {
+      const res = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
+      if (!res.ok) throw new Error("server error");
+      const data = await res.json();
+      if (data.text) {
+        el("agent-input").value = data.text;
+        el("agent-input").focus();
+        toast("صدا به متن تبدیل شد");
+      }
+    } catch (e) {
+      toast("خطا در تبدیل صدا: " + e.message, "error");
+    }
+    mediaRecorder.stream.getTracks().forEach(t => t.stop());
+  };
+  mediaRecorder.stop();
 }
 
-boot();
+// ── Toast ─────────────────────────────────────────────────────────────────────
+function toast(msg, type = "success", duration = 3500) {
+  const t = document.createElement("div");
+  t.className = `toast toast-${type}`;
+  t.textContent = msg;
+  el("toast-container").appendChild(t);
+  setTimeout(() => t.remove(), duration);
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function el(id) { return document.getElementById(id); }
+function escHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+
+async function apiFetch(url, method = "GET", body = null) {
+  const opts = { method, headers: {} };
+  if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  return fetch(url, opts);
+}
+
+function showError(id, msg) {
+  const e = el(id);
+  e.textContent = msg;
+  e.classList.remove("hidden");
+}

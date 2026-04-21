@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _now_iso() -> str:
@@ -60,13 +60,19 @@ def init_schema(conn: sqlite3.Connection) -> None:
             position INTEGER NOT NULL DEFAULT 0,
             owner_email TEXT NOT NULL DEFAULT '',
             board_id INTEGER,
+            priority TEXT NOT NULL DEFAULT 'medium'
+                CHECK (priority IN ('high', 'medium', 'low')),
+            parent_id INTEGER,
+            assignee_email TEXT,
+            recurrence TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS tags (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE COLLATE NOCASE
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            color TEXT NOT NULL DEFAULT '#6366f1'
         );
 
         CREATE TABLE IF NOT EXISTS task_tags (
@@ -75,9 +81,48 @@ def init_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (task_id, tag_id)
         );
 
-        CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-        CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
-        CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
+        CREATE TABLE IF NOT EXISTS attachments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            stored_path TEXT NOT NULL,
+            size_bytes INTEGER,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id INTEGER,
+            owner_email TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            remind_at TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS task_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            author_email TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS task_activity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            actor_email TEXT NOT NULL,
+            action TEXT NOT NULL,
+            detail TEXT,
+            created_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS otp_challenges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,6 +131,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             expires_at TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+        CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
+        CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
         CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone);
         """
     )
@@ -99,15 +148,29 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def migrate_schema(conn: sqlite3.Connection) -> None:
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-    if cols and "position" not in cols:
-        conn.execute("ALTER TABLE tasks ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-    if cols and "owner_email" not in cols:
-        conn.execute("ALTER TABLE tasks ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
+def _add_col(conn: sqlite3.Connection, existing: set[str], table: str, col: str, dfn: str) -> None:
+    """ALTER TABLE … ADD COLUMN only when column is absent."""
+    if col not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {dfn}")
+        existing.add(col)
 
-    conn.execute(
+
+def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
+    """Incremental migrations — safe to run on every startup."""
+    t_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    _add_col(conn, t_cols, "tasks", "position",       "INTEGER NOT NULL DEFAULT 0")
+    _add_col(conn, t_cols, "tasks", "owner_email",    "TEXT NOT NULL DEFAULT ''")
+    _add_col(conn, t_cols, "tasks", "board_id",       "INTEGER")
+    _add_col(conn, t_cols, "tasks", "priority",       "TEXT NOT NULL DEFAULT 'medium'")
+    _add_col(conn, t_cols, "tasks", "parent_id",      "INTEGER")
+    _add_col(conn, t_cols, "tasks", "assignee_email", "TEXT")
+    _add_col(conn, t_cols, "tasks", "recurrence",     "TEXT")
+
+    tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(tags)").fetchall()}
+    _add_col(conn, tag_cols, "tags", "color", "TEXT NOT NULL DEFAULT '#6366f1'")
+
+    # step 1: ensure core tables exist (no indices that reference new columns yet)
+    conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,119 +181,122 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             calendar_credentials_json TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
+        );
         CREATE TABLE IF NOT EXISTS boards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            owner_email TEXT NOT NULL,
             title TEXT NOT NULL,
-            position INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
-    )
-
-    # دیتابیس‌های قدیمی: جدول boards بدون owner_email/position/… — کوئری‌های وب 500 می‌دادند
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='boards'"
-    ).fetchone():
-        def _board_cols() -> set[str]:
-            return {r[1] for r in conn.execute("PRAGMA table_info(boards)").fetchall()}
-
-        bc = _board_cols()
-        if bc:
-            stamp = _now_iso()
-            if "owner_email" not in bc:
-                conn.execute(
-                    "ALTER TABLE boards ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''"
-                )
-                bc = _board_cols()
-            if "position" not in bc:
-                conn.execute(
-                    "ALTER TABLE boards ADD COLUMN position INTEGER NOT NULL DEFAULT 0"
-                )
-                bc = _board_cols()
-            if "created_at" not in bc:
-                conn.execute("ALTER TABLE boards ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
-                bc = _board_cols()
-            if "updated_at" not in bc:
-                conn.execute("ALTER TABLE boards ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
-            conn.execute(
-                """
-                UPDATE boards
-                SET created_at = ?, updated_at = ?
-                WHERE (created_at IS NULL OR trim(created_at) = '')
-                   OR (updated_at IS NULL OR trim(updated_at) = '')
-                """,
-                (stamp, stamp),
-            )
-
-    conn.execute(
-        """
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS otp_challenges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             phone TEXT NOT NULL,
             code_hash TEXT NOT NULL,
             expires_at TEXT NOT NULL,
             created_at TEXT NOT NULL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS attachments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            stored_path TEXT NOT NULL,
+            size_bytes INTEGER,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id INTEGER,
+            owner_email TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            remind_at TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS task_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            author_email TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS task_activity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            actor_email TEXT NOT NULL,
+            action TEXT NOT NULL,
+            detail TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone);
         """
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone)")
 
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-    if cols and "board_id" not in cols:
-        conn.execute("ALTER TABLE tasks ADD COLUMN board_id INTEGER")
+    # step 2: add missing columns to boards BEFORE creating board-related indices
+    bc = {r[1] for r in conn.execute("PRAGMA table_info(boards)").fetchall()}
+    stamp = _now_iso()
+    _add_col(conn, bc, "boards", "owner_email", "TEXT NOT NULL DEFAULT ''")
+    _add_col(conn, bc, "boards", "position",    "INTEGER NOT NULL DEFAULT 0")
+    _add_col(conn, bc, "boards", "created_at",  "TEXT NOT NULL DEFAULT ''")
+    _add_col(conn, bc, "boards", "updated_at",  "TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "UPDATE boards SET created_at=?, updated_at=? WHERE trim(created_at)='' OR trim(updated_at)=''",
+        (stamp, stamp),
+    )
 
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
-    ).fetchone():
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id)")
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='boards'"
-    ).fetchone():
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email)")
+    # step 3: now all columns exist — create indices safely
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email);
+        CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_email);
+        CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email);
+        CREATE INDEX IF NOT EXISTS idx_reminders_remind_at ON reminders(remind_at, sent);
+        CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id);
+        CREATE INDEX IF NOT EXISTS idx_task_activity_task ON task_activity(task_id);
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_board ON agent_messages(board_id, owner_email);
+        CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id);
+        """
+    )
 
     now = _now_iso()
     if conn.execute("SELECT COUNT(*) AS c FROM boards").fetchone()["c"] == 0:
         conn.execute(
-            "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES ('', ?, 0, ?, ?)",
+            "INSERT INTO boards(owner_email,title,position,created_at,updated_at) VALUES ('',?,0,?,?)",
             ("اصلی", now, now),
         )
 
-    for row in conn.execute("SELECT id, owner_email, board_id FROM tasks WHERE board_id IS NULL").fetchall():
+    # backfill board_id for orphan tasks
+    for row in conn.execute("SELECT id, owner_email FROM tasks WHERE board_id IS NULL").fetchall():
         oid = row["owner_email"] or ""
         bid = conn.execute(
-            "SELECT id FROM boards WHERE owner_email = ? ORDER BY id LIMIT 1",
-            (oid,),
+            "SELECT id FROM boards WHERE owner_email=? ORDER BY id LIMIT 1", (oid,)
         ).fetchone()
         if not bid:
             conn.execute(
-                "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES (?, ?, 0, ?, ?)",
+                "INSERT INTO boards(owner_email,title,position,created_at,updated_at) VALUES (?,?,0,?,?)",
                 (oid, "اصلی", now, now),
             )
             bid = conn.execute(
-                "SELECT id FROM boards WHERE owner_email = ? ORDER BY id DESC LIMIT 1",
-                (oid,),
+                "SELECT id FROM boards WHERE owner_email=? ORDER BY id DESC LIMIT 1", (oid,)
             ).fetchone()
-        conn.execute("UPDATE tasks SET board_id = ? WHERE id = ?", (int(bid["id"]), int(row["id"])))
+        conn.execute("UPDATE tasks SET board_id=? WHERE id=?", (int(bid["id"]), int(row["id"])))
 
-    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    # bump version
+    row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     if row is not None:
         try:
             v = int(row["value"])
         except (TypeError, ValueError):
             v = 1
         if v < SCHEMA_VERSION:
-            conn.execute(
-                "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                (str(SCHEMA_VERSION),),
-            )
+            conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
     conn.commit()
 
 

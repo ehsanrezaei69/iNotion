@@ -59,6 +59,15 @@ def _otp_ttl_minutes() -> int:
         return 5
 
 
+@router.get("/methods")
+def auth_methods() -> dict[str, Any]:
+    """Frontend uses this to decide which login UI to show."""
+    return {
+        "auth_enabled": settings_web.auth_enabled(),
+        "method": settings_web.auth_method() if settings_web.auth_enabled() else None,
+    }
+
+
 @router.get("/me")
 def auth_me(request: Request) -> dict[str, Any]:
     if not settings_web.auth_enabled():

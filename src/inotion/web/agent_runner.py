@@ -1,239 +1,422 @@
+"""
+Agent runner — OpenAI gpt-4o with streaming + tool calling.
+Conversation history is persisted in agent_messages table per board/user.
+"""
 from __future__ import annotations
 
 import json
 import os
-from datetime import timedelta
-from typing import Any
+from typing import Any, Generator
 
-from inotion.calendar_google import create_event, get_calendar_service_from_token_json
-from inotion.paths import default_timezone
 from inotion.repository import Repository
-from inotion.util_dt import parse_local_datetime
 
 
-def _system_prompt(tz: str) -> str:
-    return f"""You are iNotion's planner agent. The user manages tasks in SQLite and may use Google Calendar.
-Timezone for interpreting dates/times without offset: {tz}.
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "create_task",
+            "description": "یک تسک جدید ایجاد می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "عنوان تسک"},
+                    "body": {"type": "string", "description": "توضیحات تسک (اختیاری)"},
+                    "status": {"type": "string", "enum": ["todo", "doing", "done"]},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "due_at": {"type": "string", "description": "تاریخ سررسید به فرمت YYYY-MM-DD (اختیاری)"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "برچسب‌ها"},
+                    "assignee_email": {"type": "string", "description": "ایمیل مسئول (اختیاری)"},
+                    "recurrence": {"type": "string", "enum": ["daily", "weekly", "monthly"], "description": "تکرار (اختیاری)"},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bulk_create_tasks",
+            "description": "چند تسک را یک‌باره ایجاد می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                                "due_at": {"type": "string"},
+                                "tags": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["title"],
+                        },
+                        "description": "لیست تسک‌ها",
+                    }
+                },
+                "required": ["items"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_task",
+            "description": "یک تسک موجود را به‌روزرسانی می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "status": {"type": "string", "enum": ["todo", "doing", "done"]},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "due_at": {"type": "string", "description": "YYYY-MM-DD"},
+                    "body": {"type": "string"},
+                    "assignee_email": {"type": "string"},
+                    "recurrence": {"type": "string", "enum": ["daily", "weekly", "monthly", "none"]},
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "complete_task",
+            "description": "وضعیت تسک را به 'done' تغییر می‌دهد.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "integer"}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_task",
+            "description": "یک تسک را حذف می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "integer"}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_subtasks",
+            "description": "چند زیرتسک زیر یک تسک اصلی ایجاد می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "parent_id": {"type": "integer", "description": "شناسه تسک اصلی"},
+                    "titles": {"type": "array", "items": {"type": "string"}, "description": "عنوان زیرتسک‌ها"},
+                },
+                "required": ["parent_id", "titles"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "filter_tasks",
+            "description": "تسک‌ها را با فیلترهای ترکیبی جستجو می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["todo", "doing", "done", "all"]},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low", "all"]},
+                    "tag": {"type": "string", "description": "نام برچسب"},
+                    "assignee_email": {"type": "string"},
+                    "due_before": {"type": "string", "description": "YYYY-MM-DD"},
+                    "due_after": {"type": "string", "description": "YYYY-MM-DD"},
+                    "q": {"type": "string", "description": "جستجوی متن آزاد"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reprioritize_all",
+            "description": "اولویت همه تسک‌ها را بر اساس موعد سررسید مرتب می‌کند.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "summarize_progress",
+            "description": "خلاصه‌ای از وضعیت تمام تسک‌ها برمی‌گرداند.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_reminder",
+            "description": "یادآور برای یک تسک تنظیم می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "remind_at": {"type": "string", "description": "ISO datetime مثلاً 2026-04-25T09:00:00"},
+                },
+                "required": ["task_id", "remind_at"],
+            },
+        },
+    },
+]
 
-Return ONLY valid JSON (no markdown) with this shape:
-{{
-  "summary": "one short line in Persian describing what you did",
-  "actions": [
-    {{"type": "create_task", "title": "string", "status": "todo|doing|done", "tags": ["optional"], "body": null, "board_id": 0, "due_local": "YYYY-MM-DD or YYYY-MM-DD HH:MM optional"}},
-    {{"type": "update_task", "id": 1, "title": null, "status": null, "body": null, "due_local": null, "clear_due": false}},
-    {{"type": "delete_task", "id": 1}},
-    {{"type": "create_calendar_event", "title": "string", "start_local": "YYYY-MM-DD HH:MM", "minutes": 60, "description": "", "reminder_minutes_before": [60]}}
-  ]
-}}
 
-Rules:
-- When the snapshot lists multiple boards (dashboard), each create_task MUST set board_id to the target board id shown in headers (### Board N: ...). Omit board_id only when a single-board context is obvious.
-- Prefer create_task for new work items from a bullet list.
-- For meetings, use create_calendar_event with start_local in {tz}. Set minutes (duration). 
-- reminder_minutes_before is a list of minutes before start for BOTH popup and email reminders on Google Calendar (e.g. [60] = one hour before; can use [30, 60] for two reminders).
-- If user says "فردا ساعت ۱۵:۳۰" interpret relative to "today" in {tz} when parsing start_local as YYYY-MM-DD HH:MM.
-- Use update_task/delete_task when referring to existing ids from context.
-- If no actionable items, return actions: [] and explain in summary.
-- due_local is wall time in {tz}; omit field if unknown.
-"""
+def _execute_tool(name: str, args: dict[str, Any], repo: Repository) -> str:
+    """Execute a tool call and return a JSON-serializable result string."""
+    try:
+        if name == "create_task":
+            tid = repo.add_task(
+                args["title"],
+                body=args.get("body"),
+                status=args.get("status", "todo"),
+                priority=args.get("priority", "medium"),
+                due_at=args.get("due_at"),
+                tags=args.get("tags", []),
+                assignee_email=args.get("assignee_email"),
+                recurrence=args.get("recurrence"),
+                actor_email="agent",
+            )
+            return json.dumps({"ok": True, "id": tid, "title": args["title"]}, ensure_ascii=False)
+
+        elif name == "bulk_create_tasks":
+            ids = []
+            for it in args.get("items", []):
+                tid = repo.add_task(
+                    it["title"],
+                    priority=it.get("priority", "medium"),
+                    due_at=it.get("due_at"),
+                    tags=it.get("tags", []),
+                    actor_email="agent",
+                )
+                ids.append(tid)
+            return json.dumps({"ok": True, "created": len(ids), "ids": ids}, ensure_ascii=False)
+
+        elif name == "update_task":
+            tid = int(args["task_id"])
+            rec = args.get("recurrence")
+            repo.update_task(
+                tid,
+                title=args.get("title"),
+                body=args.get("body"),
+                status=args.get("status"),
+                priority=args.get("priority"),
+                due_at=args.get("due_at"),
+                assignee_email=args.get("assignee_email"),
+                recurrence=None if rec == "none" else rec,
+                actor_email="agent",
+            )
+            return json.dumps({"ok": True, "id": tid}, ensure_ascii=False)
+
+        elif name == "complete_task":
+            tid = int(args["task_id"])
+            repo.update_task(tid, status="done", actor_email="agent")
+            return json.dumps({"ok": True, "id": tid, "status": "done"}, ensure_ascii=False)
+
+        elif name == "delete_task":
+            tid = int(args["task_id"])
+            ok = repo.delete_task(tid)
+            return json.dumps({"ok": ok, "id": tid}, ensure_ascii=False)
+
+        elif name == "create_subtasks":
+            pid = int(args["parent_id"])
+            titles = args.get("titles", [])
+            ids = []
+            for t in titles:
+                sid = repo.add_task(
+                    t, parent_id=pid, actor_email="agent"
+                )
+                ids.append(sid)
+            return json.dumps({"ok": True, "parent_id": pid, "subtask_ids": ids}, ensure_ascii=False)
+
+        elif name == "filter_tasks":
+            results = repo.filter_tasks(
+                status=args.get("status"),
+                priority=args.get("priority"),
+                tag=args.get("tag"),
+                assignee_email=args.get("assignee_email"),
+                due_before=args.get("due_before"),
+                due_after=args.get("due_after"),
+                q=args.get("q"),
+            )
+            summary = [
+                {"id": r["id"], "title": r["title"], "status": r["status"],
+                 "priority": r["priority"], "due_at": r["due_at"]}
+                for r in results
+            ]
+            return json.dumps({"count": len(summary), "tasks": summary}, ensure_ascii=False)
+
+        elif name == "reprioritize_all":
+            tasks = repo.list_tasks()
+            sorted_tasks = sorted(tasks, key=lambda t: (t["due_at"] or "9999", t["id"]))
+            n = len(sorted_tasks)
+            for i, t in enumerate(sorted_tasks):
+                p = "high" if i < n // 3 else ("medium" if i < 2 * n // 3 else "low")
+                if n == 1:
+                    p = "medium"
+                repo.update_task(t["id"], priority=p, actor_email="agent")
+            return json.dumps({"ok": True, "updated": n}, ensure_ascii=False)
+
+        elif name == "summarize_progress":
+            snapshot = repo.task_snapshot()
+            return json.dumps({"snapshot": snapshot}, ensure_ascii=False)
+
+        elif name == "set_reminder":
+            rid = repo.add_reminder(int(args["task_id"]), args["remind_at"])
+            return json.dumps({"ok": True, "reminder_id": rid}, ensure_ascii=False)
+
+        else:
+            return json.dumps({"error": f"unknown tool: {name}"}, ensure_ascii=False)
+
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
-def plan_with_openai(user_text: str, *, context: str | None = None) -> dict[str, Any]:
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is not set")
+def stream_agent(
+    user_message: str,
+    repo: Repository,
+    board_id: int | None,
+    owner_email: str,
+) -> Generator[str, None, None]:
+    """
+    Yield SSE-formatted text chunks.
+    Format: "data: <text>\\n\\n"
+    Sentinel: "data: [DONE]\\n\\n"
+    """
     try:
         from openai import OpenAI
-    except ImportError as e:
-        raise RuntimeError("openai package not installed; pip install 'inotion[web]'") from e
+    except ImportError:
+        yield "data: [ERROR] openai not installed\n\n"
+        return
 
-    model = os.environ.get("INOTION_AGENT_MODEL", "gpt-4.1-mini")
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        yield "data: [ERROR] OPENAI_API_KEY not set\n\n"
+        return
+
     client = OpenAI(api_key=api_key)
-    user_block = user_text.strip()
-    if context:
-        user_block = f"Current tasks snapshot:\n{context}\n\nUser request:\n{user_block}"
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": _system_prompt(default_timezone())},
-            {"role": "user", "content": user_block},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.2,
+
+    # load conversation history
+    history = repo.load_agent_messages(board_id, owner_email, limit=40)
+    repo.save_agent_message(board_id, owner_email, "user", user_message)
+
+    snapshot = repo.task_snapshot(board_id)
+    system_prompt = (
+        "تو Taskflow Agent هستی — یک دستیار هوشمند مدیریت وظایف با ابزارهایی برای ایجاد، "
+        "ویرایش، حذف و فیلتر کردن تسک‌ها.\n"
+        "قوانین:\n"
+        "- پاسخ‌ها را به فارسی بده مگر اینکه کاربر به انگلیسی صحبت کند.\n"
+        "- ابزارها را ترجیح بده به جای حدس زدن.\n"
+        "- بعد از هر عملیات ابزار، خلاصه‌ای کوتاه بگو چه اتفاقی افتاد.\n"
+        "- وقتی کاربر می‌گوید 'امروز چی کار کنم' لیست تسک‌های high priority و in progress را بده.\n\n"
+        f"تسک‌های فعلی workspace:\n{snapshot}"
     )
-    raw = resp.choices[0].message.content or "{}"
-    return json.loads(raw)
 
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for m in history:
+        messages.append({"role": m["role"], "content": m["content"]})
+    messages.append({"role": "user", "content": user_message})
 
-def _parse_reminders(raw: Any) -> list[int]:
-    if raw is None:
-        return [60]
-    if isinstance(raw, int):
-        return [max(0, raw)]
-    if isinstance(raw, list):
-        out: list[int] = []
-        for x in raw:
-            try:
-                out.append(max(0, int(x)))
-            except (TypeError, ValueError):
+    full_response = ""
+    max_rounds = 6
+
+    for _round in range(max_rounds):
+        stream = client.chat.completions.create(
+            model="gpt-4o",
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            stream=True,
+            temperature=0.3,
+        )
+
+        current_text = ""
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        finish_reason = None
+
+        for chunk in stream:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            if delta is None:
                 continue
-        return out or [60]
-    try:
-        return [max(0, int(raw))]
-    except (TypeError, ValueError):
-        return [60]
+            finish_reason = chunk.choices[0].finish_reason
 
+            # stream text tokens
+            if delta.content:
+                current_text += delta.content
+                full_response += delta.content
+                safe = delta.content.replace("\n", "\\n")
+                yield f"data: {safe}\n\n"
 
-def execute_plan(
-    repo: Repository,
-    plan: dict[str, Any],
-    *,
-    calendar_credentials_json: str | None = None,
-) -> list[str]:
-    """Apply actions from LLM JSON; returns human-readable log lines."""
-    log: list[str] = []
-    actions = plan.get("actions")
-    if not isinstance(actions, list):
-        return ["خطا: actions باید آرایه باشد."]
-    tz = default_timezone()
-    for i, raw in enumerate(actions):
-        if not isinstance(raw, dict):
-            log.append(f"رد شد #{i+1}: ورودی نامعتبر")
-            continue
-        typ = raw.get("type")
-        try:
-            if typ == "create_task":
-                title = str(raw.get("title") or "").strip()
-                if not title:
-                    log.append("create_task: عنوان خالی")
-                    continue
-                st = str(raw.get("status") or "todo").lower()
-                if st not in ("todo", "doing", "done"):
-                    st = "todo"
-                tags = raw.get("tags") or []
-                tags_list = [str(x).strip() for x in tags if str(x).strip()] if isinstance(tags, list) else []
-                body = raw.get("body")
-                body_s = None if body is None else str(body)
-                due_local = raw.get("due_local")
-                due_at = None
-                if due_local:
-                    due_at = parse_local_datetime(str(due_local).strip(), tz).isoformat()
-                bid_raw = raw.get("board_id")
-                bid: int | None = None
-                if bid_raw is not None and str(bid_raw).strip() != "":
-                    try:
-                        bid = int(bid_raw)
-                    except (TypeError, ValueError):
-                        bid = None
-                tid = repo.add_task(title, body=body_s, due_at=due_at, tags=tags_list, status=st, board_id=bid)
-                log.append(f"تسک #{tid} ساخته شد: {title}")
-            elif typ == "update_task":
-                tid = int(raw["id"])
-                title_s = None if raw.get("title") is None else str(raw["title"])
-                body_s = None if raw.get("body") is None else str(raw["body"])
-                st_s = None
-                if raw.get("status") is not None:
-                    st_s = str(raw["status"]).lower()
-                    if st_s not in ("todo", "doing", "done"):
-                        st_s = None
-                clear_due = bool(raw.get("clear_due"))
-                due_at = None
-                if raw.get("due_local") and not clear_due:
-                    due_at = parse_local_datetime(str(raw["due_local"]).strip(), tz).isoformat()
-                has_core = any(
-                    x is not None for x in (title_s, body_s, st_s, due_at)
-                ) or clear_due
-                if has_core:
-                    repo.update_task(
-                        tid,
-                        title=title_s,
-                        body=body_s,
-                        status=st_s,
-                        due_at=due_at,
-                        clear_due=clear_due,
-                    )
-                tags = raw.get("tags")
-                if isinstance(tags, list):
-                    repo.set_task_tags(tid, [str(x).strip() for x in tags if str(x).strip()])
-                log.append(f"update_task #{tid}")
-            elif typ == "delete_task":
-                tid = int(raw["id"])
-                if repo.delete_task(tid):
-                    log.append(f"تسک #{tid} حذف شد")
-                else:
-                    log.append(f"تسک #{tid} پیدا نشد")
-            elif typ == "create_calendar_event":
-                title = str(raw.get("title") or "").strip()
-                start_local = str(raw.get("start_local") or "").strip()
-                if not title or not start_local:
-                    log.append("calendar: عنوان یا زمان ناقص")
-                    continue
-                if not calendar_credentials_json:
-                    log.append(
-                        "calendar: توکن تقویم ذخیره نشده — با «ادامه با Google» وارد شو تا Calendar به‌همراه لاگین ذخیره شود."
-                    )
-                    continue
-                minutes = int(raw.get("minutes") or 45)
-                desc = str(raw.get("description") or "")
-                reminders = _parse_reminders(raw.get("reminder_minutes_before"))
-                st_dt = parse_local_datetime(start_local, tz)
-                en_dt = st_dt + timedelta(minutes=minutes)
-                service, _creds = get_calendar_service_from_token_json(calendar_credentials_json)
-                ev = create_event(
-                    service,
-                    summary=title,
-                    start=st_dt,
-                    end=en_dt,
-                    description=desc,
-                    timezone=tz,
-                    reminders_minutes_before=reminders,
-                )
-                link = ev.get("htmlLink") or ""
-                log.append(f"رویداد تقویم (+یادآوری {reminders} دقیقه قبل): {title} → {link}")
-            else:
-                log.append(f"نوع ناشناخته: {typ}")
-        except Exception as e:  # noqa: BLE001 — surface to user log
-            log.append(f"خطا در action #{i+1}: {e}")
-    return log
+            # accumulate tool call fragments
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    idx = tc.index
+                    if idx not in tool_calls_acc:
+                        tool_calls_acc[idx] = {
+                            "id": tc.id or "",
+                            "name": tc.function.name or "" if tc.function else "",
+                            "args_str": "",
+                        }
+                    if tc.id:
+                        tool_calls_acc[idx]["id"] = tc.id
+                    if tc.function:
+                        if tc.function.name:
+                            tool_calls_acc[idx]["name"] = tc.function.name
+                        if tc.function.arguments:
+                            tool_calls_acc[idx]["args_str"] += tc.function.arguments
 
+        if current_text:
+            messages.append({"role": "assistant", "content": current_text})
 
-def snapshot_tasks(repo: Repository, limit: int = 80) -> str:
-    rows = repo.list_tasks()[:limit]
-    lines = []
-    for r in rows:
-        tags = r.get("tags") or ""
-        due = r.get("due_at") or ""
-        lines.append(f"#{r['id']} [{r.get('status')}] {r.get('title')} | tags:{tags} | due:{due}")
-    return "\n".join(lines) if lines else "(no tasks)"
+        if not tool_calls_acc or finish_reason == "stop":
+            break
 
+        # execute tool calls
+        tool_results: list[dict[str, Any]] = []
+        assistant_tool_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [],
+        }
+        for idx in sorted(tool_calls_acc):
+            tc = tool_calls_acc[idx]
+            try:
+                args = json.loads(tc["args_str"]) if tc["args_str"] else {}
+            except json.JSONDecodeError:
+                args = {}
+            tool_name = tc["name"]
+            tool_result = _execute_tool(tool_name, args, repo)
+            notice = f"\n⚙️ [{tool_name}] → {tool_result[:120]}...\n" if len(tool_result) > 120 else f"\n⚙️ [{tool_name}] → {tool_result}\n"
+            yield f"data: {notice.replace(chr(10), '\\n')}\n\n"
 
-def snapshot_all_boards(repo: Repository, *, limit_per_board: int = 35) -> str:
-    boards = repo.list_kanban_boards()
-    if not boards:
-        return "(no boards)"
-    parts: list[str] = []
-    for b in boards:
-        bid = int(b["id"])
-        title = str(b.get("title") or "")
-        br = Repository(repo.db_file, owner_email=repo.owner_email, board_id=bid)
-        try:
-            rows = br.list_tasks()[:limit_per_board]
-            parts.append(f"### Board {bid}: {title}")
-            if not rows:
-                parts.append("(no tasks)")
-            else:
-                for r in rows:
-                    tags = r.get("tags") or ""
-                    due = r.get("due_at") or ""
-                    parts.append(
-                        f"  #{r['id']} [{r.get('status')}] {r.get('title')} | tags:{tags} | due:{due}"
-                    )
-        finally:
-            br.close()
-    return "\n".join(parts)
+            assistant_tool_msg["tool_calls"].append({
+                "id": tc["id"],
+                "type": "function",
+                "function": {"name": tool_name, "arguments": tc["args_str"]},
+            })
+            tool_results.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": tool_result,
+            })
 
+        messages.append(assistant_tool_msg)
+        messages.extend(tool_results)
 
-def scrub_context(text: str, max_len: int = 12000) -> str:
-    if len(text) <= max_len:
-        return text
-    return text[: max_len - 20] + "\n...(truncated)"
+    # persist assistant reply
+    if full_response.strip():
+        repo.save_agent_message(board_id, owner_email, "assistant", full_response)
+
+    yield "data: [DONE]\n\n"
