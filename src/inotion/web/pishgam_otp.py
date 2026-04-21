@@ -1,162 +1,153 @@
-"""Send OTP delivery requests to Pishgam Rayan SMS API (REST).
+"""Send OTP via Pishgam Rayan SMS API v2.2
+Docs: https://smsapi.pishgamrayan.com (راهنمای وب‌سرویس پیشگام رایان)
 
-مستندات رسمی: https://smsapi.pishgamrayan.com/swagger/ … بخش «ارسال پیامک OTP».
+Endpoint : POST https://smsapi.pishgamrayan.com/Messages/SendOtp
+Auth     : Authorization: <TOKEN>   (NO "Bearer" prefix per docs)
+Success  : response body statusCode == 32
 
-آدرس و بدنهٔ JSON باید دقیقاً مطابق Swagger پنل شما باشد. این ماژول:
-- ``INOTION_PISHGAM_OTP_URL``: آدرس کامل متد OTP از Swagger (مثلاً ``https://smsapi.pishgamrayan.com/...``)
-- ``INOTION_PISHGAM_TOKEN``: توکن (پیش‌فرض: هدر ``Authorization: Bearer <token>``)
-- ``INOTION_PISHGAM_BODY_TEMPLATE_JSON``: اختیاری — رشتهٔ JSON با جایگزین‌های ``__MOBILE__`` و ``__CODE__``
-- ``INOTION_PISHGAM_TOKEN_QUERY_PARAM``: اختیاری — نام پارامتر query؛ مقدار = ``INOTION_PISHGAM_TOKEN`` (برای APIهای بدون Bearer)
-- ``INOTION_PISHGAM_SKIP_AUTH_HEADER``: اختیاری — ``1`` برای ارسال بدون هدر توکن (معمولاً همراه query)
-- ``INOTION_PISHGAM_AUTH_HEADER`` / ``INOTION_PISHGAM_AUTH_SCHEME``: هدر غیر استاندارد (مثلاً ``X-API-Key`` و scheme خالی)
+Required env variables:
+  INOTION_PISHGAM_TOKEN          – API token from the panel
+  INOTION_PISHGAM_OTP_ID         – otpId of the OTP template (e.g. 100481)
+  INOTION_PISHGAM_SENDER_NUMBER  – your SMS line number (e.g. 50003XXXXX)
 
-اگر ``INOTION_PISHGAM_BODY_TEMPLATE_JSON`` خالی باشد و ``INOTION_PISHGAM_TEMPLATE_ID`` عدد معتبر باشد،
-یک بدنهٔ نمونهٔ «الگو + پارامتر کد» ساخته می‌شود (در صورت تفاوت با API واقعی، حتماً قالب JSON را در env ست کنید).
+Optional env variables:
+  INOTION_PISHGAM_FAIL_TEXT_MARKERS  – comma-separated substrings that indicate
+                                        failure even on HTTP 200
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 
+logger = logging.getLogger(__name__)
 
-def _auth_headers() -> dict[str, str]:
-    if os.environ.get("INOTION_PISHGAM_SKIP_AUTH_HEADER", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    ):
-        return {}
-    token = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
-    header_name = os.environ.get("INOTION_PISHGAM_AUTH_HEADER", "Authorization").strip() or "Authorization"
-    scheme = os.environ.get("INOTION_PISHGAM_AUTH_SCHEME", "Bearer").strip()
-    if header_name.lower() == "authorization" and (not scheme or scheme.lower() == "bearer"):
-        return {"Authorization": f"Bearer {token}"}
-    # scheme خالی → فقط مقدار توکن در هدر (مثلاً Api-Key: <token>)
-    return {header_name: f"{scheme} {token}".strip() if scheme else token}
+BASE_URL = "https://smsapi.pishgamrayan.com"
+OTP_ENDPOINT = f"{BASE_URL}/Messages/SendOtp"
+
+# statusCode == 32 means "OTP SMS sent" per official docs
+OTP_SUCCESS_STATUS = 32
 
 
-def _url_with_query_token(url: str, token: str) -> str:
-    """اگر INOTION_PISHGAM_TOKEN_QUERY_PARAM ست باشد، توکن به query اضافه می‌شود (برای APIهایی که Bearer ندارند)."""
-    param = os.environ.get("INOTION_PISHGAM_TOKEN_QUERY_PARAM", "").strip()
-    if not param or not token:
-        return url
-    sep = "&" if "?" in url else "?"
-    return f"{url}{sep}{quote(param, safe='')}={quote(token, safe='')}"
-
-
-def _build_json_body(mobile: str, code: str) -> Any:
-    raw = os.environ.get("INOTION_PISHGAM_BODY_TEMPLATE_JSON", "").strip()
-    if raw:
-        replaced = raw.replace("__MOBILE__", mobile).replace("__CODE__", code)
-        try:
-            return json.loads(replaced)
-        except json.JSONDecodeError as e:
-            raise ValueError(
-                f"INOTION_PISHGAM_BODY_TEMPLATE_JSON is not valid JSON after substitution: {e}"
-            ) from e
-    tid = os.environ.get("INOTION_PISHGAM_TEMPLATE_ID", "").strip()
-    if tid.isdigit():
-        return {
-            "mobileNumber": mobile,
-            "templateId": int(tid),
-            "parameters": [{"name": "Code", "value": code}],
-        }
-    if tid:
-        return {
-            "mobileNumber": mobile,
-            "templateId": tid,
-            "parameters": [{"name": "Code", "value": code}],
-        }
-    return {
-        "mobile": mobile,
-        "code": code,
-    }
+def _to_pishgam_number(phone: str) -> str:
+    """Convert 09XXXXXXXXX (iNotion internal format) to 989XXXXXXXXX (Pishgam format)."""
+    digits = "".join(c for c in phone if c.isdigit())
+    if digits.startswith("09") and len(digits) == 11:
+        return "98" + digits[1:]       # 09121234567 → 989121234567
+    if digits.startswith("989") and len(digits) == 12:
+        return digits                  # already correct
+    if digits.startswith("98") and len(digits) == 12:
+        return digits
+    # Fallback — return as-is, Pishgam will reject it with statusCode 30
+    return digits
 
 
 def send_otp_sms(*, mobile: str, code: str, timeout: float = 25.0) -> tuple[bool, str]:
     """
-    POST JSON to ``INOTION_PISHGAM_OTP_URL``. Returns (success, detail for logs / errors).
+    Send an OTP code to `mobile` via Pishgam /Messages/SendOtp.
+
+    Returns (success: bool, detail: str).
+    `mobile` is expected in 09XXXXXXXXX format (as returned by normalize_ir_mobile).
     """
-    url = os.environ.get("INOTION_PISHGAM_OTP_URL", "").strip()
-    if not url:
-        return False, "INOTION_PISHGAM_OTP_URL is not set (copy full OTP endpoint URL from Swagger)."
     token = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
+    otp_id_raw = os.environ.get("INOTION_PISHGAM_OTP_ID", "").strip()
+    sender_number = os.environ.get("INOTION_PISHGAM_SENDER_NUMBER", "").strip()
+
     if not token:
         return False, "INOTION_PISHGAM_TOKEN is not set."
-    url = _url_with_query_token(url, token)
+    if not otp_id_raw or not otp_id_raw.isdigit():
+        return False, "INOTION_PISHGAM_OTP_ID is not set or is not a number."
+    if not sender_number:
+        return False, "INOTION_PISHGAM_SENDER_NUMBER is not set."
 
-    extra_headers_raw = os.environ.get("INOTION_PISHGAM_EXTRA_HEADERS_JSON", "").strip()
-    headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
-    headers.update(_auth_headers())
-    if extra_headers_raw:
-        try:
-            headers.update({str(k): str(v) for k, v in json.loads(extra_headers_raw).items()})
-        except json.JSONDecodeError as e:
-            return False, f"INOTION_PISHGAM_EXTRA_HEADERS_JSON invalid JSON: {e}"
+    recipient = _to_pishgam_number(mobile)
+    otp_id = int(otp_id_raw)
+
+    # Template "کد ورود به پنل {0}" → parameters = [code]
+    body: dict[str, Any] = {
+        "otpId": otp_id,
+        "parameters": [code],
+        "senderNumber": sender_number,
+        "recipientNumbers": [recipient],
+    }
+
+    headers = {
+        # Pishgam docs: Authorization: <token>  (no Bearer prefix)
+        "Authorization": token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    logger.info(
+        "Sending Pishgam OTP",
+        extra={"recipient": recipient, "otpId": otp_id},
+    )
 
     try:
-        body = _build_json_body(mobile, code)
-    except ValueError as e:
-        return False, str(e)
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(OTP_ENDPOINT, headers=headers, json=body)
+    except httpx.RequestError as exc:
+        return False, f"Network error: {exc}"
 
-    method = os.environ.get("INOTION_PISHGAM_HTTP_METHOD", "POST").strip().upper() or "POST"
+    raw = (resp.text or "")[:800]
 
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.request(method, url, headers=headers, json=body)
-
-    text = (resp.text or "")[:800]
     if resp.status_code >= 400:
-        return False, f"HTTP {resp.status_code}: {text}"
+        return False, f"HTTP {resp.status_code}: {raw}"
 
+    # Parse statusCode from body
+    try:
+        data = resp.json()
+        status_code = int(data.get("statusCode", -1))
+    except (ValueError, KeyError, TypeError):
+        status_code = -1
+
+    if status_code == OTP_SUCCESS_STATUS:
+        logger.info("Pishgam OTP sent OK", extra={"statusCode": status_code})
+        return True, f"statusCode={status_code} (OK)"
+
+    # Check optional failure text markers
     fail_raw = os.environ.get("INOTION_PISHGAM_FAIL_TEXT_MARKERS", "").strip()
     if fail_raw:
-        low = text.lower()
+        low = raw.lower()
         for m in fail_raw.lower().split(","):
             m = m.strip()
             if m and m in low:
-                return False, f"provider body may indicate failure: {text}"
+                return False, f"Provider body indicates failure (marker={m!r}): {raw}"
 
-    return True, f"HTTP {resp.status_code} {text[:200]}".strip()
+    logger.warning("Pishgam OTP non-success", extra={"statusCode": status_code, "body": raw[:300]})
+    return False, f"statusCode={status_code}: {raw[:300]}"
 
 
 async def send_sms(phone: str, message: str, timeout: float = 10.0) -> bool:
     """
-    Send an arbitrary SMS (not OTP) via Pishgam API.
-    Uses the same URL/token/headers as OTP but with a plain text body.
-    Returns True on success, False on failure.
-    Requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN to be set.
+    Send a plain SMS (not OTP) via Pishgam /Messages/Send.
+    Used for Daily Digest and similar notifications.
+    Returns True on success (statusCode in {1, 2}).
     """
-    url = os.environ.get("INOTION_PISHGAM_OTP_URL", "").strip()
     token = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
-    if not url or not token:
+    sender_number = os.environ.get("INOTION_PISHGAM_SENDER_NUMBER", "").strip()
+    if not token or not sender_number:
         return False
 
-    headers = {**_auth_headers(), "Content-Type": "application/json"}
-    extra_raw = os.environ.get("INOTION_PISHGAM_EXTRA_HEADERS_JSON", "").strip()
-    if extra_raw:
-        try:
-            headers.update(json.loads(extra_raw))
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    # Generic body — providers typically accept a "text" field for plain SMS
+    recipient = _to_pishgam_number(phone)
     body: dict[str, Any] = {
-        "mobileNumber": phone,
-        "text": message,
+        "senderNumber": sender_number,
+        "messageBodies": [message[:160]],
+        "recipientNumbers": [recipient],
     }
-    template_id_raw = os.environ.get("INOTION_PISHGAM_TEMPLATE_ID", "").strip()
-    if template_id_raw.isdigit():
-        body["templateId"] = int(template_id_raw)
-
-    method = os.environ.get("INOTION_PISHGAM_HTTP_METHOD", "POST").strip().upper() or "POST"
+    headers = {
+        "Authorization": token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.request(method, url, headers=headers, json=body)
-        return resp.status_code < 400
+            resp = await client.post(f"{BASE_URL}/Messages/Send", headers=headers, json=body)
+        data = resp.json()
+        return int(data.get("statusCode", -1)) in {1, 2}
     except Exception:  # noqa: BLE001
         return False
