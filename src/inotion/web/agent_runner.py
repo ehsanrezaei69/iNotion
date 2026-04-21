@@ -19,7 +19,7 @@ Return ONLY valid JSON (no markdown) with this shape:
 {{
   "summary": "one short line in Persian describing what you did",
   "actions": [
-    {{"type": "create_task", "title": "string", "status": "todo|doing|done", "tags": ["optional"], "body": null, "due_local": "YYYY-MM-DD or YYYY-MM-DD HH:MM optional"}},
+    {{"type": "create_task", "title": "string", "status": "todo|doing|done", "tags": ["optional"], "body": null, "board_id": 0, "due_local": "YYYY-MM-DD or YYYY-MM-DD HH:MM optional"}},
     {{"type": "update_task", "id": 1, "title": null, "status": null, "body": null, "due_local": null, "clear_due": false}},
     {{"type": "delete_task", "id": 1}},
     {{"type": "create_calendar_event", "title": "string", "start_local": "YYYY-MM-DD HH:MM", "minutes": 60, "description": "", "reminder_minutes_before": [60]}}
@@ -27,6 +27,7 @@ Return ONLY valid JSON (no markdown) with this shape:
 }}
 
 Rules:
+- When the snapshot lists multiple boards (dashboard), each create_task MUST set board_id to the target board id shown in headers (### Board N: ...). Omit board_id only when a single-board context is obvious.
 - Prefer create_task for new work items from a bullet list.
 - For meetings, use create_calendar_event with start_local in {tz}. Set minutes (duration). 
 - reminder_minutes_before is a list of minutes before start for BOTH popup and email reminders on Google Calendar (e.g. [60] = one hour before; can use [30, 60] for two reminders).
@@ -117,7 +118,14 @@ def execute_plan(
                 due_at = None
                 if due_local:
                     due_at = parse_local_datetime(str(due_local).strip(), tz).isoformat()
-                tid = repo.add_task(title, body=body_s, due_at=due_at, tags=tags_list, status=st)
+                bid_raw = raw.get("board_id")
+                bid: int | None = None
+                if bid_raw is not None and str(bid_raw).strip() != "":
+                    try:
+                        bid = int(bid_raw)
+                    except (TypeError, ValueError):
+                        bid = None
+                tid = repo.add_task(title, body=body_s, due_at=due_at, tags=tags_list, status=st, board_id=bid)
                 log.append(f"تسک #{tid} ساخته شد: {title}")
             elif typ == "update_task":
                 tid = int(raw["id"])
@@ -197,6 +205,32 @@ def snapshot_tasks(repo: Repository, limit: int = 80) -> str:
         due = r.get("due_at") or ""
         lines.append(f"#{r['id']} [{r.get('status')}] {r.get('title')} | tags:{tags} | due:{due}")
     return "\n".join(lines) if lines else "(no tasks)"
+
+
+def snapshot_all_boards(repo: Repository, *, limit_per_board: int = 35) -> str:
+    boards = repo.list_kanban_boards()
+    if not boards:
+        return "(no boards)"
+    parts: list[str] = []
+    for b in boards:
+        bid = int(b["id"])
+        title = str(b.get("title") or "")
+        br = Repository(repo.db_file, owner_email=repo.owner_email, board_id=bid)
+        try:
+            rows = br.list_tasks()[:limit_per_board]
+            parts.append(f"### Board {bid}: {title}")
+            if not rows:
+                parts.append("(no tasks)")
+            else:
+                for r in rows:
+                    tags = r.get("tags") or ""
+                    due = r.get("due_at") or ""
+                    parts.append(
+                        f"  #{r['id']} [{r.get('status')}] {r.get('title')} | tags:{tags} | due:{due}"
+                    )
+        finally:
+            br.close()
+    return "\n".join(parts)
 
 
 def scrub_context(text: str, max_len: int = 12000) -> str:

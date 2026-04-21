@@ -1,14 +1,26 @@
 from __future__ import annotations
 
 import os
+from typing import Literal
 
 
 def auth_enabled() -> bool:
     return os.environ.get("INOTION_AUTH_ENABLED", "").strip().lower() in ("1", "true", "yes")
 
 
+def auth_method() -> Literal["sms", "google"]:
+    v = os.environ.get("INOTION_AUTH_METHOD", "sms").strip().lower()
+    if v == "google":
+        return "google"
+    return "sms"
+
+
 def session_secret() -> str:
     return os.environ.get("INOTION_SESSION_SECRET", "dev-only-change-INOTION_SESSION_SECRET")
+
+
+def otp_pepper() -> str:
+    return os.environ.get("INOTION_OTP_PEPPER", "").strip() or session_secret()
 
 
 def google_redirect_uri() -> str | None:
@@ -27,6 +39,23 @@ def allowed_emails() -> set[str] | None:
     if not raw:
         return None
     return {x.strip().lower() for x in raw.split(",") if x.strip()}
+
+
+def allowed_phones() -> set[str] | None:
+    raw = os.environ.get("INOTION_AUTH_ALLOWED_PHONES", "").strip()
+    if not raw:
+        return None
+    return {x.strip() for x in raw.split(",") if x.strip()}
+
+
+def pishgam_otp_url() -> str | None:
+    u = os.environ.get("INOTION_PISHGAM_OTP_URL", "").strip()
+    return u or None
+
+
+def pishgam_token() -> str | None:
+    t = os.environ.get("INOTION_PISHGAM_TOKEN", "").strip()
+    return t or None
 
 
 def oauth_scopes() -> list[str]:

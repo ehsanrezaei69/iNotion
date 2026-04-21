@@ -17,32 +17,52 @@ def _client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     return TestClient(create_app())
 
 
-def test_health_and_tasks_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_and_board_tasks_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     c = _client(tmp_path, monkeypatch)
     assert c.get("/api/health").json() == {"status": "ok"}
-    assert c.get("/api/tasks").json() == []
+    boards = c.get("/api/task-boards").json()
+    assert len(boards) >= 1
+    bid = boards[0]["id"]
+    assert c.get(f"/api/task-boards/{bid}/tasks").json() == []
 
 
 def test_create_patch_delete_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     c = _client(tmp_path, monkeypatch)
-    r = c.post("/api/tasks", json={"title": "Web task", "tags": ["x"], "status": "todo"})
+    boards = c.get("/api/task-boards").json()
+    bid = boards[0]["id"]
+    r = c.post(
+        f"/api/task-boards/{bid}/tasks",
+        json={"title": "Web task", "tags": ["x"], "status": "todo"},
+    )
     assert r.status_code == 200
     tid = r.json()["id"]
     pr = c.patch(
-        f"/api/tasks/{tid}",
+        f"/api/task-boards/{bid}/tasks/{tid}",
         json={"title": "Updated", "tags": ["y"], "status": "doing"},
     )
     assert pr.status_code == 200
     assert pr.json()["title"] == "Updated"
     assert pr.json()["status"] == "doing"
-    board = c.put("/api/board", json={"todo": [], "doing": [tid], "done": []})
+    board = c.put(
+        f"/api/task-boards/{bid}/layout",
+        json={"todo": [], "doing": [tid], "done": []},
+    )
     assert board.status_code == 200
-    dr = c.delete(f"/api/tasks/{tid}")
+    dr = c.delete(f"/api/task-boards/{bid}/tasks/{tid}")
     assert dr.status_code == 200
 
 
 def test_index_html(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     c = _client(tmp_path, monkeypatch)
     r = c.get("/")
+    assert r.status_code == 200
+    assert "iNotion" in r.text
+
+
+def test_board_spa_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    c = _client(tmp_path, monkeypatch)
+    boards = c.get("/api/task-boards").json()
+    bid = boards[0]["id"]
+    r = c.get(f"/b/{bid}")
     assert r.status_code == 200
     assert "iNotion" in r.text

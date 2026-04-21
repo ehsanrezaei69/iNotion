@@ -1,18 +1,31 @@
 from __future__ import annotations
 
+import hmac
+import os
 import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
 
 from inotion.calendar_google import build_web_flow
 from inotion.paths import client_secret_path
 from inotion.repository import Repository
 from inotion.web import settings_web
+from inotion.web.ir_phone import normalize_ir_mobile
+from inotion.web import pishgam_otp
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def session_owner_id(request: Request) -> str | None:
+    if request.session.get("phone"):
+        return str(request.session["phone"])
+    em = request.session.get("email")
+    return em.strip().lower() if em else None
 
 
 def _base_url(request: Request) -> str:
@@ -22,32 +35,159 @@ def _base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _hash_otp(phone: str, code: str) -> str:
+    key = settings_web.otp_pepper().encode()
+    return hmac.new(key, f"{phone}:{code}".encode(), "sha256").hexdigest()
+
+
+def _parse_iso_utc(s: str) -> datetime:
+    t = s.replace("Z", "+00:00")
+    return datetime.fromisoformat(t)
+
+
+def _otp_cooldown_seconds() -> int:
+    try:
+        return max(30, int(os.environ.get("INOTION_OTP_RESEND_SECONDS", "60")))
+    except ValueError:
+        return 60
+
+
+def _otp_ttl_minutes() -> int:
+    try:
+        return max(2, min(30, int(os.environ.get("INOTION_OTP_TTL_MINUTES", "5"))))
+    except ValueError:
+        return 5
+
+
 @router.get("/me")
 def auth_me(request: Request) -> dict[str, Any]:
     if not settings_web.auth_enabled():
-        return {"auth": False, "email": None}
-    email = request.session.get("email")
-    if not email:
-        return {"auth": True, "logged_in": False}
+        return {"auth": False, "email": None, "phone": None, "method": None}
+    method = settings_web.auth_method()
+    owner = session_owner_id(request)
+    if not owner:
+        return {"auth": True, "logged_in": False, "method": method}
     r = Repository()
     try:
-        u = r.get_user_by_email(email)
+        u = r.get_user_by_email(owner)
     finally:
         r.close()
+    phone = owner if request.session.get("phone") else None
+    email = owner if request.session.get("email") else None
     return {
         "auth": True,
         "logged_in": True,
+        "method": method,
         "email": email,
+        "phone": phone,
         "name": u.get("name") if u else None,
         "picture": u.get("picture") if u else None,
         "has_calendar": bool(u and u.get("calendar_credentials_json")),
     }
 
 
+class SmsOtpRequestBody(BaseModel):
+    phone: str = Field(..., min_length=10, max_length=20)
+
+
+class SmsOtpVerifyBody(BaseModel):
+    phone: str = Field(..., min_length=10, max_length=20)
+    code: str = Field(..., min_length=4, max_length=12)
+
+
+@router.post("/sms/request")
+def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]:
+    if not settings_web.auth_enabled():
+        raise HTTPException(status_code=503, detail="auth disabled")
+    if settings_web.auth_method() != "sms":
+        raise HTTPException(status_code=503, detail="SMS auth not enabled (INOTION_AUTH_METHOD)")
+    phone = normalize_ir_mobile(body.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="invalid Iranian mobile number")
+    allow = settings_web.allowed_phones()
+    if allow is not None and phone not in allow:
+        raise HTTPException(status_code=403, detail="phone not allowed")
+
+    r = Repository()
+    try:
+        row = r.get_otp_challenge(phone)
+        if row:
+            try:
+                created = _parse_iso_utc(str(row["created_at"]))
+                if datetime.now(timezone.utc) - created < timedelta(seconds=_otp_cooldown_seconds()):
+                    raise HTTPException(
+                        status_code=429,
+                        detail="too soon — wait before requesting a new code",
+                    )
+            except (TypeError, ValueError):
+                pass
+
+        code = f"{secrets.randbelow(900_000) + 100_000:06d}"
+        chash = _hash_otp(phone, code)
+        exp = datetime.now(timezone.utc) + timedelta(minutes=_otp_ttl_minutes())
+        exp_s = exp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        r.replace_otp_challenge(phone, chash, exp_s)
+    finally:
+        r.close()
+
+    ok, detail = pishgam_otp.send_otp_sms(mobile=phone, code=code)
+    if not ok:
+        r2 = Repository()
+        try:
+            r2.delete_otp_challenge(phone)
+        finally:
+            r2.close()
+        raise HTTPException(status_code=502, detail=detail)
+    return {"ok": True}
+
+
+@router.post("/sms/verify")
+def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
+    if not settings_web.auth_enabled():
+        raise HTTPException(status_code=503, detail="auth disabled")
+    if settings_web.auth_method() != "sms":
+        raise HTTPException(status_code=503, detail="SMS auth not enabled")
+    phone = normalize_ir_mobile(body.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="invalid Iranian mobile number")
+    allow = settings_web.allowed_phones()
+    if allow is not None and phone not in allow:
+        raise HTTPException(status_code=403, detail="phone not allowed")
+
+    code = body.code.strip().replace(" ", "")
+    r = Repository()
+    try:
+        row = r.get_otp_challenge(phone)
+        if not row:
+            raise HTTPException(status_code=400, detail="no code — request OTP first")
+        try:
+            if datetime.now(timezone.utc) > _parse_iso_utc(str(row["expires_at"])):
+                r.delete_otp_challenge(phone)
+                raise HTTPException(status_code=400, detail="code expired")
+        except HTTPException:
+            raise
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="invalid challenge") from None
+
+        if not hmac.compare_digest(str(row["code_hash"]), _hash_otp(phone, code)):
+            raise HTTPException(status_code=400, detail="wrong code")
+
+        r.delete_otp_challenge(phone)
+        r.upsert_user_phone(phone)
+    finally:
+        r.close()
+
+    request.session.clear()
+    request.session["phone"] = phone
+    return {"ok": True}
+
+
 @router.get("/google")
 def google_start(request: Request) -> RedirectResponse:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
+    if settings_web.auth_method() != "google":
+        raise HTTPException(status_code=503, detail="Google auth disabled — use SMS (INOTION_AUTH_METHOD=sms)")
     redir = settings_web.google_redirect_uri()
     if not redir:
         raise HTTPException(status_code=500, detail="INOTION_GOOGLE_REDIRECT_URI not set")
@@ -74,6 +214,8 @@ def google_start(request: Request) -> RedirectResponse:
 def google_callback(request: Request, code: str | None = None, state: str | None = None) -> RedirectResponse:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
+    if settings_web.auth_method() != "google":
+        raise HTTPException(status_code=503, detail="Google auth disabled")
     if not code or not state:
         raise HTTPException(status_code=400, detail="missing code or state")
     if state != request.session.get("oauth_state"):

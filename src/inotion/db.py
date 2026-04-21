@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def connect(db_file: Path) -> sqlite3.Connection:
@@ -35,6 +40,15 @@ def init_schema(conn: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS boards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
@@ -45,6 +59,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             calendar_event_id TEXT,
             position INTEGER NOT NULL DEFAULT 0,
             owner_email TEXT NOT NULL DEFAULT '',
+            board_id INTEGER,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -64,6 +79,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
         CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
         CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email);
+        CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id);
+        CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email);
+
+        CREATE TABLE IF NOT EXISTS otp_challenges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone TEXT NOT NULL,
+            code_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone);
         """
     )
     migrate_schema(conn)
@@ -98,7 +124,62 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS boards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email)")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS otp_challenges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone TEXT NOT NULL,
+            code_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone)")
+
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if cols and "board_id" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN board_id INTEGER")
+
+    now = _now_iso()
+    if conn.execute("SELECT COUNT(*) AS c FROM boards").fetchone()["c"] == 0:
+        conn.execute(
+            "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES ('', ?, 0, ?, ?)",
+            ("اصلی", now, now),
+        )
+
+    for row in conn.execute("SELECT id, owner_email, board_id FROM tasks WHERE board_id IS NULL").fetchall():
+        oid = row["owner_email"] or ""
+        bid = conn.execute(
+            "SELECT id FROM boards WHERE owner_email = ? ORDER BY id LIMIT 1",
+            (oid,),
+        ).fetchone()
+        if not bid:
+            conn.execute(
+                "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES (?, ?, 0, ?, ?)",
+                (oid, "اصلی", now, now),
+            )
+            bid = conn.execute(
+                "SELECT id FROM boards WHERE owner_email = ? ORDER BY id DESC LIMIT 1",
+                (oid,),
+            ).fetchone()
+        conn.execute("UPDATE tasks SET board_id = ? WHERE id = ?", (int(bid["id"]), int(row["id"])))
 
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if row is not None:
