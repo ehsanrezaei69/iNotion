@@ -66,3 +66,16 @@ def test_board_spa_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     r = c.get(f"/b/{bid}")
     assert r.status_code == 200
     assert "iNotion" in r.text
+
+
+def test_user_settings_default_auth_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    c = _client(tmp_path, monkeypatch)
+    r = c.get("/api/user/settings")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["ai_provider"] == "deepseek"
+    assert data["persist_available"] is False
+    bad = c.patch(
+        "/api/user/settings", json={"ai_provider": "openai"}
+    )
+    assert bad.status_code == 400

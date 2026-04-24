@@ -29,6 +29,9 @@ let cpItems = [];
 let selectedTemplate = "blank";
 let fabOpen = false;
 let isLoggedIn = false;  // set to true after successful auth
+/** Agent LLM: 'deepseek' | 'openai' — synced with server when logged in, else localStorage */
+let userAiProvider = "deepseek";
+let aiSettingsPersist = false;
 const currentFilters = { q: "", status: "", priority: "", tag: "", due_after: "", due_before: "" };
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -91,6 +94,7 @@ function showApp() {
   // Register keyboard shortcuts globally
   document.addEventListener("keydown", handleGlobalKey);
   pollInbox();
+  void loadUserAiSettings();
 }
 
 // ── Dark Mode ─────────────────────────────────────────────────────────────────
@@ -111,6 +115,76 @@ function toggleDarkMode() {
 function toggleDensity() {
   const cur = document.documentElement.getAttribute("data-density");
   document.documentElement.setAttribute("data-density", cur === "compact" ? "comfortable" : "compact");
+}
+
+// ── User settings (AI provider) ─────────────────────────────────────────────
+async function loadUserAiSettings() {
+  try {
+    const r = await fetch("/api/user/settings");
+    if (!r.ok) return;
+    const d = await r.json();
+    aiSettingsPersist = Boolean(d.persist_available);
+    if (aiSettingsPersist) {
+      userAiProvider = d.ai_provider === "openai" ? "openai" : "deepseek";
+    } else {
+      const ls = localStorage.getItem("inotion-ai-provider");
+      userAiProvider = (ls === "openai" || ls === "deepseek")
+        ? ls
+        : (d.ai_provider === "openai" ? "openai" : "deepseek");
+    }
+    const sel = el("setting-ai-provider");
+    if (sel) sel.value = userAiProvider;
+    const hint = el("ai-settings-hint");
+    if (hint) {
+      hint.textContent = aiSettingsPersist
+        ? "برای این حساب روی سرور ذخیره می‌شود."
+        : "بدون ورود، انتخاب فقط روی این مرورگر است و با هر درخواست Agent ارسال می‌شود.";
+    }
+    updateAgentModelHint();
+  } catch { /* */ }
+}
+
+function updateAgentModelHint() {
+  const h = el("agent-model-hint");
+  if (!h) return;
+  const label = userAiProvider === "openai" ? "OpenAI (GPT-4o)" : "DeepSeek";
+  h.textContent = `${label} · ابزار + حافظه`;
+}
+
+function openUserSettings() {
+  const sel = el("setting-ai-provider");
+  if (sel) sel.value = userAiProvider;
+  el("user-settings-modal").classList.remove("hidden");
+}
+
+function closeUserSettings() {
+  el("user-settings-modal").classList.add("hidden");
+}
+
+async function applyAiSettings() {
+  const sel = el("setting-ai-provider");
+  const v = (sel && (sel.value === "openai" || sel.value === "deepseek")) ? sel.value : "deepseek";
+  if (aiSettingsPersist) {
+    const r = await fetch("/api/user/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ai_provider: v }),
+    });
+    if (!r.ok) {
+      toast("ذخیرهٔ تنظیمات ممکن نشد", "error");
+      return;
+    }
+    const d = await r.json();
+    userAiProvider = d.ai_provider === "openai" ? "openai" : "deepseek";
+  } else {
+    userAiProvider = v;
+    try {
+      localStorage.setItem("inotion-ai-provider", v);
+    } catch { /* */ }
+  }
+  updateAgentModelHint();
+  closeUserSettings();
+  toast("تنظیمات AI به‌روز شد", "info", 3000);
 }
 
 // ── Keyboard shortcuts ────────────────────────────────────────────────────────
@@ -1004,7 +1078,11 @@ async function sendAgentMessage() {
     const res = await fetch("/api/agent/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: msg, board_id: currentBoardId }),
+      body: JSON.stringify({
+        message: msg,
+        board_id: currentBoardId,
+        ai_provider: userAiProvider,
+      }),
     });
     const reader = res.body.getReader();
     const decoder = new TextDecoder();

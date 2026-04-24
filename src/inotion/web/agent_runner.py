@@ -1,5 +1,5 @@
 """
-Agent runner — OpenAI gpt-4o with streaming + tool calling.
+Agent runner — DeepSeek (default) or OpenAI, streaming + tool calling (OpenAI-compatible API).
 Conversation history is persisted in agent_messages table per board/user.
 """
 from __future__ import annotations
@@ -284,29 +284,51 @@ def _execute_tool(name: str, args: dict[str, Any], repo: Repository) -> str:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
+def _make_chat_client(
+    provider: str,
+) -> tuple[Any, str, str | None]:
+    """
+    Build an OpenAI SDK client. DeepSeek uses the same wire protocol (base_url override).
+    Returns (client, model_id, error_message). On failure client may be a dummy; check error_message.
+    """
+    try:
+        from openai import OpenAI
+    except ImportError:
+        return None, "", "openai package not installed"  # type: ignore[return-value]
+
+    p = (provider or "deepseek").strip().lower()
+    if p not in ("openai", "deepseek"):
+        p = "deepseek"
+
+    if p == "deepseek":
+        key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        if not key:
+            return None, "", "DEEPSEEK_API_KEY not set"
+        client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
+        return client, "deepseek-chat", None
+
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key:
+        return None, "", "OPENAI_API_KEY not set"
+    return OpenAI(api_key=key), "gpt-4o", None
+
+
 def stream_agent(
     user_message: str,
     repo: Repository,
     board_id: int | None,
     owner_email: str,
+    ai_provider: str = "deepseek",
 ) -> Generator[str, None, None]:
     """
     Yield SSE-formatted text chunks.
     Format: "data: <text>\\n\\n"
     Sentinel: "data: [DONE]\\n\\n"
     """
-    try:
-        from openai import OpenAI
-    except ImportError:
-        yield "data: [ERROR] openai not installed\n\n"
+    client, model, err = _make_chat_client(ai_provider)
+    if err:
+        yield f"data: [ERROR] {err}\n\n"
         return
-
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        yield "data: [ERROR] OPENAI_API_KEY not set\n\n"
-        return
-
-    client = OpenAI(api_key=api_key)
 
     # load conversation history
     history = repo.load_agent_messages(board_id, owner_email, limit=40)
@@ -334,7 +356,7 @@ def stream_agent(
 
     for _round in range(max_rounds):
         stream = client.chat.completions.create(
-            model="gpt-4o",
+            model=model,
             messages=messages,
             tools=TOOLS,
             tool_choice="auto",
@@ -424,23 +446,17 @@ def stream_agent(
 
 def generate_daily_digest(repo: Repository, owner_email: str) -> str:
     """
-    Generate a short Persian SMS digest (≤160 chars) of today's tasks using GPT-4o.
+    Generate a short Persian SMS digest (≤160 chars) of today's tasks using the user's chosen LLM.
     Returns the digest text, or raises RuntimeError on failure.
     """
-    import os  # noqa: PLC0415
-    try:
-        from openai import OpenAI  # noqa: PLC0415
-    except ImportError as exc:
-        raise RuntimeError("openai not installed") from exc
-
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY not set")
+    prov = repo.get_ai_provider()
+    client, model, err = _make_chat_client(prov)
+    if err or client is None:
+        raise RuntimeError(err or "LLM not configured")
 
     snapshot = repo.task_snapshot()
-    client = OpenAI(api_key=api_key)
     resp = client.chat.completions.create(
-        model="gpt-4o",
+        model=model,
         messages=[
             {
                 "role": "system",

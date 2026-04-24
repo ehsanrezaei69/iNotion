@@ -972,8 +972,8 @@ class Repository:
         if row is None:
             self._conn.execute(
                 """
-                INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at, ai_provider)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'deepseek')
                 """,
                 (google_sub, email_l, name, picture, calendar_credentials_json, now, now),
             )
@@ -991,6 +991,34 @@ class Repository:
         ).fetchone()
         return dict(row) if row else None
 
+    def get_ai_provider(self) -> str:
+        """Preferred LLM for the Agent: 'deepseek' (default) or 'openai'."""
+        import os  # noqa: PLC0415
+
+        default = (os.getenv("INOTION_DEFAULT_AI_PROVIDER") or "deepseek").strip().lower()
+        if default not in ("openai", "deepseek"):
+            default = "deepseek"
+        if not self._owner:
+            return default
+        row = self.get_user_by_email(self._owner)
+        if not row:
+            return default
+        raw = row.get("ai_provider") or "deepseek"
+        p = str(raw).strip().lower()
+        return p if p in ("openai", "deepseek") else "deepseek"
+
+    def set_ai_provider(self, provider: str) -> None:
+        if not self._owner:
+            raise ValueError("no user context")
+        p = provider.strip().lower()
+        if p not in ("openai", "deepseek"):
+            raise ValueError("invalid ai_provider")
+        self._conn.execute(
+            "UPDATE users SET ai_provider = ?, updated_at = ? WHERE email = ?",
+            (p, _utc_now_iso(), self._owner),
+        )
+        self._conn.commit()
+
     def get_calendar_credentials_json(self, email: str) -> str | None:
         row = self._conn.execute(
             "SELECT calendar_credentials_json FROM users WHERE email = ?", (email.strip().lower(),)
@@ -1006,7 +1034,7 @@ class Repository:
         row = self._conn.execute("SELECT id FROM users WHERE email = ?", (p,)).fetchone()
         if row is None:
             self._conn.execute(
-                "INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at) VALUES (?,?,NULL,NULL,NULL,?,?)",
+                "INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at, ai_provider) VALUES (?,?,NULL,NULL,NULL,?,?,'deepseek')",
                 (sub, p, now, now),
             )
         else:

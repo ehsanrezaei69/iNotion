@@ -68,6 +68,7 @@
       <!-- Command Palette hint -->
       <button class="btn btn-sm btn-outline" onclick="openCommandPalette()" title="Cmd+K">⌘K</button>
       <button class="btn btn-sm btn-primary" onclick="showNewTaskModal()">+ تسک</button>
+      <button class="btn btn-sm btn-ghost" type="button" onclick="openUserSettings()" title="تنظیمات">⚙️</button>
       <button class="btn btn-sm btn-outline" id="agent-toggle-btn" onclick="toggleAgent()">🤖 Agent</button>
       <span id="user-badge" class="user-badge hidden"></span>
       <a href="/api/auth/logout" id="logout-link" class="btn btn-sm btn-ghost hidden">خروج</a>
@@ -177,7 +178,7 @@
     <aside id="agent-sidebar" class="agent-sidebar">
       <div class="agent-header">
         <span class="agent-title">🤖 Agent</span>
-        <span class="agent-subtitle">GPT-4o · ابزار + حافظه</span>
+        <span class="agent-subtitle" id="agent-model-hint">DeepSeek · ابزار + حافظه</span>
         <button class="btn btn-sm btn-ghost" onclick="toggleAgent()">✕</button>
       </div>
       <div id="agent-messages" class="agent-messages">
@@ -336,6 +337,27 @@
     </div>
     <div class="modal-footer">
       <button class="btn btn-primary" onclick="createBoard()">ایجاد</button>
+    </div>
+  </div>
+</div>
+
+<!-- User settings (LLM) -->
+<div id="user-settings-modal" class="modal hidden" onclick="if(event.target===this)closeUserSettings()">
+  <div class="modal-box modal-sm">
+    <div class="modal-header">
+      <h3>تنظیمات</h3>
+      <button class="btn btn-ghost" type="button" onclick="closeUserSettings()">✕</button>
+    </div>
+    <div class="modal-body">
+      <label for="setting-ai-provider" style="display:block;font-size:13px;font-weight:600;margin-bottom:8px">مدل هوش مصنوعی Agent</label>
+      <select id="setting-ai-provider" class="input-full">
+        <option value="deepseek">DeepSeek (پیش‌فرض)</option>
+        <option value="openai">OpenAI GPT-4o</option>
+      </select>
+      <p id="ai-settings-hint" class="form-hint" style="margin-top:10px;font-size:12px;color:var(--text-muted)"></p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" type="button" onclick="applyAiSettings()">ذخیره</button>
     </div>
   </div>
 </div>

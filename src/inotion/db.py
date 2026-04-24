@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _now_iso() -> str:
@@ -42,6 +42,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             name TEXT,
             picture TEXT,
             calendar_credentials_json TEXT,
+            ai_provider TEXT NOT NULL DEFAULT 'deepseek'
+                CHECK (ai_provider IN ('deepseek', 'openai')),
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -185,6 +187,8 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
             name TEXT,
             picture TEXT,
             calendar_credentials_json TEXT,
+            ai_provider TEXT NOT NULL DEFAULT 'deepseek'
+                CHECK (ai_provider IN ('deepseek', 'openai')),
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -259,6 +263,20 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     conn.execute(
         "UPDATE tasks SET assignee_email = LOWER(assignee_email) "
         "WHERE assignee_email IS NOT NULL AND assignee_email != LOWER(assignee_email)"
+    )
+
+    u_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    _add_col(
+        conn,
+        u_cols,
+        "users",
+        "ai_provider",
+        "TEXT NOT NULL DEFAULT 'deepseek'",
+    )
+    conn.execute(
+        "UPDATE users SET ai_provider = 'deepseek' "
+        "WHERE ai_provider IS NULL OR trim(ai_provider) = '' "
+        "OR LOWER(ai_provider) NOT IN ('deepseek', 'openai')"
     )
 
     # step 3: now all columns exist — create indices safely

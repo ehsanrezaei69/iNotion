@@ -66,6 +66,17 @@ class KanbanBoardCreate(BaseModel):
 class AgentStreamPayload(BaseModel):
     message: str = Field(..., min_length=1)
     board_id: int | None = None
+    # When auth is off, client may send chosen provider; when auth is on, DB setting wins.
+    ai_provider: Literal["openai", "deepseek"] | None = None
+
+
+class UserSettingsOut(BaseModel):
+    ai_provider: Literal["openai", "deepseek"]
+    persist_available: bool
+
+
+class UserSettingsPatch(BaseModel):
+    ai_provider: Literal["openai", "deepseek"]
 
 
 class CommentPayload(BaseModel):
@@ -82,6 +93,15 @@ def _session_owner(request: Request) -> str | None:
     if settings_web.auth_enabled():
         return auth_routes.session_owner_id(request)
     return None
+
+
+def _resolve_agent_ai_provider(r: Repository, payload_ai: str | None) -> str:
+    if settings_web.auth_enabled():
+        return r.get_ai_provider()
+    p = (payload_ai or "").strip().lower() if payload_ai else ""
+    if p in ("openai", "deepseek"):
+        return p
+    return r.get_ai_provider()
 
 
 def get_repo_dashboard(request: Request) -> Iterator[Repository]:
@@ -473,16 +493,42 @@ def create_app() -> FastAPI:
     def list_tags(r: RepoBoard) -> list[dict[str, Any]]:
         return r.list_tags()
 
+    # ── User settings (LLM) ───────────────────────────────────────────────────
+
+    @app.get("/api/user/settings", response_model=UserSettingsOut)
+    def user_settings_get(r: RepoDash) -> UserSettingsOut:
+        p = r.get_ai_provider()
+        if p not in ("openai", "deepseek"):
+            p = "deepseek"
+        return UserSettingsOut(ai_provider=p, persist_available=bool(settings_web.auth_enabled()))
+
+    @app.patch("/api/user/settings")
+    def user_settings_patch(body: UserSettingsPatch, r: RepoDash) -> UserSettingsOut:
+        if not settings_web.auth_enabled():
+            raise HTTPException(
+                status_code=400,
+                detail="saving LLM choice requires sign-in; use client override when auth is disabled",
+            )
+        try:
+            r.set_ai_provider(body.ai_provider)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return UserSettingsOut(
+            ai_provider=r.get_ai_provider(),  # type: ignore[arg-type]
+            persist_available=True,
+        )
+
     # ── Agent — streaming SSE ─────────────────────────────────────────────────
 
     @app.post("/api/agent/stream")
     def agent_stream(payload: AgentStreamPayload, r: RepoDash, request: Request) -> StreamingResponse:
         owner = _session_owner(request) or r.owner_email or ""
         bid = payload.board_id
+        prov = _resolve_agent_ai_provider(r, payload.ai_provider)
 
         def generate():
             try:
-                yield from stream_agent(payload.message.strip(), r, bid, owner)
+                yield from stream_agent(payload.message.strip(), r, bid, owner, ai_provider=prov)
             except Exception as exc:  # noqa: BLE001
                 err = str(exc).replace("\n", " ")
                 yield f"data: [ERROR] {err}\n\n"
@@ -551,9 +597,12 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="instruction required")
         owner = _session_owner(request) or r.owner_email or ""
         board_id = payload.get("board_id")
+        raw_ai = payload.get("ai_provider")
+        p_ai: str | None = str(raw_ai) if raw_ai is not None else None
+        prov = _resolve_agent_ai_provider(r, p_ai)
         try:
             chunks: list[str] = []
-            for line in stream_agent(instruction, r, board_id, owner):
+            for line in stream_agent(instruction, r, board_id, owner, ai_provider=prov):
                 # strip SSE framing ("data: ...\n\n") to collect plain text
                 if line.startswith("data: "):
                     text = line[6:].rstrip("\n")
