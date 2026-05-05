@@ -389,6 +389,9 @@ def stream_agent(
     switched_to_fallback = active_provider != ai_provider  # already switched above if key was missing
 
     for _round in range(max_rounds):
+        current_text = ""
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        finish_reason = None
         try:
             stream = client.chat.completions.create(
                 model=model,
@@ -398,69 +401,52 @@ def stream_agent(
                 stream=True,
                 temperature=0.3,
             )
+            for chunk in stream:
+                delta = chunk.choices[0].delta if chunk.choices else None
+                if delta is None:
+                    continue
+                finish_reason = chunk.choices[0].finish_reason
+
+                # stream text tokens
+                if delta.content:
+                    current_text += delta.content
+                    full_response += delta.content
+                    safe = delta.content.replace("\n", "\\n")
+                    yield f"data: {safe}\n\n"
+
+                # accumulate tool call fragments
+                if delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        idx = tc.index
+                        if idx not in tool_calls_acc:
+                            tool_calls_acc[idx] = {
+                                "id": tc.id or "",
+                                "name": tc.function.name or "" if tc.function else "",
+                                "args_str": "",
+                            }
+                        if tc.id:
+                            tool_calls_acc[idx]["id"] = tc.id
+                        if tc.function:
+                            if tc.function.name:
+                                tool_calls_acc[idx]["name"] = tc.function.name
+                            if tc.function.arguments:
+                                tool_calls_acc[idx]["args_str"] += tc.function.arguments
         except Exception as exc:  # noqa: BLE001
             if not switched_to_fallback and _is_retryable_error(exc):
                 fallback = _fallback_provider(active_provider)
                 fb_client, fb_model, fb_err = _make_chat_client(fallback)
                 if not fb_err:
                     short_err = str(exc)[:80].replace("\n", " ")
-                    notice = f"⚠️ {active_provider} خطا داد ({short_err})، به‌طور خودکار از {fallback} استفاده می‌شود."
+                    notice = (
+                        f"⚠️ {active_provider} خطا داد ({short_err})، "
+                        f"به‌طور خودکار از {fallback} استفاده می‌شود."
+                    )
                     yield f"data: {notice}\\n\n\n"
                     client, model, active_provider = fb_client, fb_model, fallback
                     switched_to_fallback = True
-                    try:
-                        stream = client.chat.completions.create(
-                            model=model,
-                            messages=messages,
-                            tools=TOOLS,
-                            tool_choice="auto",
-                            stream=True,
-                            temperature=0.3,
-                        )
-                    except Exception as exc2:  # noqa: BLE001
-                        yield f"data: [ERROR] {exc2}\n\n"
-                        return
-                else:
-                    yield f"data: [ERROR] {exc}\n\n"
-                    return
-            else:
-                yield f"data: [ERROR] {exc}\n\n"
-                return
-
-        current_text = ""
-        tool_calls_acc: dict[int, dict[str, Any]] = {}
-        finish_reason = None
-
-        for chunk in stream:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if delta is None:
-                continue
-            finish_reason = chunk.choices[0].finish_reason
-
-            # stream text tokens
-            if delta.content:
-                current_text += delta.content
-                full_response += delta.content
-                safe = delta.content.replace("\n", "\\n")
-                yield f"data: {safe}\n\n"
-
-            # accumulate tool call fragments
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    idx = tc.index
-                    if idx not in tool_calls_acc:
-                        tool_calls_acc[idx] = {
-                            "id": tc.id or "",
-                            "name": tc.function.name or "" if tc.function else "",
-                            "args_str": "",
-                        }
-                    if tc.id:
-                        tool_calls_acc[idx]["id"] = tc.id
-                    if tc.function:
-                        if tc.function.name:
-                            tool_calls_acc[idx]["name"] = tc.function.name
-                        if tc.function.arguments:
-                            tool_calls_acc[idx]["args_str"] += tc.function.arguments
+                    continue
+            yield f"data: [ERROR] {exc}\n\n"
+            return
 
         if current_text:
             messages.append({"role": "assistant", "content": current_text})
