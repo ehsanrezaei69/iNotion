@@ -31,6 +31,17 @@
         <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="verifyOtp()">تایید</button>
       </div>
     </div>
+    <div id="email-form-wrap" class="hidden">
+      <div id="email-step1">
+        <input id="email-input" type="email" placeholder="ایمیل" />
+        <input id="email-username" type="text" placeholder="نام کاربری (اختیاری)" style="margin-top:8px" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="sendEmailOtp()">ارسال کد</button>
+      </div>
+      <div id="email-step2" class="hidden">
+        <input id="email-otp" type="text" placeholder="کد ورود" maxlength="8" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="verifyEmailOtp()">تایید</button>
+      </div>
+    </div>
     <p id="auth-error" class="error hidden" style="margin-top:12px"></p>
   </div>
 </div>
@@ -244,7 +255,8 @@
           </select>
         </label>
         <label>مسئول
-          <input id="task-assignee-input" type="text" placeholder="ایمیل یا شماره" />
+          <input id="task-assignee-input" type="text" placeholder="ایمیل / شماره / نام کاربری" list="user-suggestions" oninput="searchUsersForAssign(this.value)" />
+          <datalist id="user-suggestions"></datalist>
         </label>
       </div>
       <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">برچسب‌ها (با کاما)
@@ -352,7 +364,7 @@
       <label for="setting-ai-provider" style="display:block;font-size:13px;font-weight:600;margin-bottom:8px">مدل هوش مصنوعی Agent</label>
       <select id="setting-ai-provider" class="input-full">
         <option value="deepseek">DeepSeek (پیش‌فرض)</option>
-        <option value="openai">OpenAI GPT-4o</option>
+        <option value="openai">OpenAI GPT-4o mini</option>
       </select>
       <p id="ai-settings-hint" class="form-hint" style="margin-top:10px;font-size:12px;color:var(--text-muted)"></p>
     </div>

@@ -58,7 +58,29 @@ class Repository:
     def _owner_insert_value(self) -> str:
         return self._owner or ""
 
+    def _accessible_board_ids(self) -> list[int]:
+        """Boards that current user can access (owned + shared)."""
+        if not self._owner:
+            rows = self._conn.execute("SELECT id FROM boards ORDER BY id ASC").fetchall()
+            return [int(r["id"]) for r in rows]
+        rows = self._conn.execute(
+            """
+            SELECT b.id
+            FROM boards b
+            WHERE b.owner_email = ?
+            UNION
+            SELECT bm.board_id AS id
+            FROM board_members bm
+            WHERE bm.user_email = ?
+            ORDER BY id ASC
+            """,
+            (self._owner, self._owner),
+        ).fetchall()
+        return [int(r["id"]) for r in rows]
+
     def _owner_where_t(self) -> tuple[str, list[Any]]:
+        if self._owner and self._board_id is not None:
+            return "", []
         if self._owner:
             return " AND t.owner_email = ?", [self._owner]
         return "", []
@@ -71,7 +93,7 @@ class Repository:
     def _task_where_sql(self, alias: str = "tasks") -> tuple[str, list[Any]]:
         parts: list[str] = []
         params: list[Any] = []
-        if self._owner:
+        if self._owner and self._board_id is None:
             parts.append(f"{alias}.owner_email = ?")
             params.append(self._owner)
         if self._board_id is not None:
@@ -94,7 +116,13 @@ class Repository:
                 "SELECT 1 FROM boards WHERE id = ? AND owner_email = ?",
                 (bid, self._owner),
             ).fetchone()
-            return row is not None
+            if row is not None:
+                return True
+            shared = self._conn.execute(
+                "SELECT 1 FROM board_members WHERE board_id = ? AND user_email = ?",
+                (bid, self._owner),
+            ).fetchone()
+            return shared is not None
         return self.board_exists(bid)
 
     def _default_board_id(self) -> int:
@@ -133,6 +161,10 @@ class Repository:
         ).fetchone()
         return int(row["m"]) + 1 if row else 0
 
+    def _board_owner_email(self, board_id: int) -> str:
+        row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (int(board_id),)).fetchone()
+        return str(row["owner_email"] or "") if row else ""
+
     def _ensure_tag(self, cur: sqlite3.Cursor, name: str, color: str = "#6366f1") -> int:
         name = name.strip()
         if not name:
@@ -155,17 +187,24 @@ class Repository:
             rows = self._conn.execute(
                 """
                 SELECT b.id, b.title, b.position, b.created_at, b.updated_at,
+                  b.owner_email,
+                  CASE WHEN b.owner_email = ? THEN 1 ELSE 0 END AS is_owner,
+                  CASE WHEN b.owner_email = ? THEN 'owner' ELSE IFNULL(bm.role, 'viewer') END AS role,
                   (SELECT COUNT(*) FROM tasks t WHERE t.board_id = b.id) AS task_count
                 FROM boards b
-                WHERE b.owner_email = ?
+                LEFT JOIN board_members bm ON bm.board_id = b.id AND bm.user_email = ?
+                WHERE b.owner_email = ? OR bm.user_email = ?
                 ORDER BY b.position ASC, b.id ASC
                 """,
-                (owner,),
+                (owner, owner, owner, owner, owner),
             ).fetchall()
         else:
             rows = self._conn.execute(
                 """
                 SELECT b.id, b.title, b.position, b.created_at, b.updated_at,
+                  b.owner_email,
+                  1 AS is_owner,
+                  'owner' AS role,
                   (SELECT COUNT(*) FROM tasks t WHERE t.board_id = b.id) AS task_count
                 FROM boards b
                 ORDER BY b.owner_email COLLATE NOCASE, b.position ASC, b.id ASC
@@ -227,7 +266,7 @@ class Repository:
         now = _utc_now_iso()
         bid = self._resolve_board_for_insert(board_id)
         pos = self._next_position(status, bid)
-        owner = self._owner_insert_value()
+        owner = self._owner_insert_value() or self._board_owner_email(bid)
         cur = self._conn.cursor()
         cur.execute(
             """
@@ -1040,6 +1079,92 @@ class Repository:
         else:
             self._conn.execute("UPDATE users SET google_sub=?, updated_at=? WHERE email=?", (sub, now, p))
         self._conn.commit()
+
+    def upsert_user_email(self, email: str, *, name: str | None = None, username: str | None = None) -> None:
+        now = _utc_now_iso()
+        em = email.strip().lower()
+        sub = f"email:{em}"
+        row = self._conn.execute("SELECT id FROM users WHERE email = ?", (em,)).fetchone()
+        username_norm = username.strip().lower() if username else None
+        if row is None:
+            self._conn.execute(
+                """
+                INSERT INTO users(
+                  google_sub, email, username, phone, name, picture,
+                  calendar_credentials_json, created_at, updated_at, ai_provider
+                ) VALUES (?,?,?,NULL,?,NULL,NULL,?,?,'deepseek')
+                """,
+                (sub, em, username_norm, name, now, now),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE users SET google_sub=?, username=COALESCE(?, username), name=COALESCE(?, name), updated_at=? WHERE email=?",
+                (sub, username_norm, name, now, em),
+            )
+        self._conn.commit()
+
+    def list_users(self, q: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Search users by username, email or phone for assign/share pickers."""
+        term = f"%{q.strip().lower()}%"
+        rows = self._conn.execute(
+            """
+            SELECT email, username, phone, name
+            FROM users
+            WHERE LOWER(email) LIKE ?
+               OR (username IS NOT NULL AND LOWER(username) LIKE ?)
+               OR (phone IS NOT NULL AND phone LIKE ?)
+               OR (name IS NOT NULL AND LOWER(name) LIKE ?)
+            ORDER BY
+              CASE WHEN username IS NULL OR trim(username) = '' THEN 1 ELSE 0 END,
+              username COLLATE NOCASE,
+              email COLLATE NOCASE
+            LIMIT ?
+            """,
+            (term, term, term, term, max(1, min(50, int(limit)))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def share_board(self, board_id: int, user_email: str, role: str = "editor") -> None:
+        if not self._owner:
+            raise ValueError("no user context")
+        bid = int(board_id)
+        target = user_email.strip().lower()
+        if role not in ("viewer", "editor"):
+            raise ValueError("invalid role")
+        row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (bid,)).fetchone()
+        if not row:
+            raise ValueError("board not found")
+        owner = str(row["owner_email"] or "").strip().lower()
+        if owner != self._owner:
+            raise ValueError("only board owner can share")
+        if target == owner:
+            return
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO board_members(board_id, user_email, role, created_at)
+            VALUES (?,?,?,?)
+            ON CONFLICT(board_id, user_email) DO UPDATE SET role=excluded.role
+            """,
+            (bid, target, role, now),
+        )
+        self._conn.commit()
+
+    def list_board_members(self, board_id: int) -> list[dict[str, Any]]:
+        bid = int(board_id)
+        rows = self._conn.execute(
+            """
+            SELECT b.owner_email AS user_email, 'owner' AS role
+            FROM boards b WHERE b.id = ?
+            UNION ALL
+            SELECT bm.user_email, bm.role
+            FROM board_members bm
+            WHERE bm.board_id = ?
+            ORDER BY role DESC, user_email COLLATE NOCASE
+            """,
+            (bid, bid),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def replace_otp_challenge(self, phone: str, code_hash: str, expires_at: str) -> None:
         now = _utc_now_iso()

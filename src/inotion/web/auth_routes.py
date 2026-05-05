@@ -3,7 +3,9 @@ from __future__ import annotations
 import hmac
 import os
 import secrets
+import smtplib
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from typing import Any
 
 import httpx
@@ -38,6 +40,25 @@ def _base_url(request: Request) -> str:
 def _hash_otp(phone: str, code: str) -> str:
     key = settings_web.otp_pepper().encode()
     return hmac.new(key, f"{phone}:{code}".encode(), "sha256").hexdigest()
+
+
+def _send_email_otp(email: str, code: str) -> None:
+    host = os.environ.get("INOTION_SMTP_HOST", "").strip()
+    port = int(os.environ.get("INOTION_SMTP_PORT", "587"))
+    user = os.environ.get("INOTION_SMTP_USER", "").strip()
+    password = os.environ.get("INOTION_SMTP_PASS", "").strip()
+    sender = os.environ.get("INOTION_SMTP_FROM", user).strip()
+    if not host or not user or not password or not sender:
+        raise RuntimeError("SMTP config missing (INOTION_SMTP_HOST/USER/PASS/FROM)")
+    msg = EmailMessage()
+    msg["Subject"] = "iNotion login code"
+    msg["From"] = sender
+    msg["To"] = email
+    msg.set_content(f"Your iNotion login code is: {code}\nThis code expires in {_otp_ttl_minutes()} minutes.")
+    with smtplib.SMTP(host=host, port=port, timeout=20) as smtp:
+        smtp.starttls()
+        smtp.login(user, password)
+        smtp.send_message(msg)
 
 
 def _parse_iso_utc(s: str) -> datetime:
@@ -101,6 +122,16 @@ class SmsOtpRequestBody(BaseModel):
 
 class SmsOtpVerifyBody(BaseModel):
     phone: str = Field(..., min_length=10, max_length=20)
+    code: str = Field(..., min_length=4, max_length=12)
+
+
+class EmailOtpRequestBody(BaseModel):
+    email: str = Field(..., min_length=6, max_length=254)
+    username: str | None = Field(None, min_length=3, max_length=32)
+
+
+class EmailOtpVerifyBody(BaseModel):
+    email: str = Field(..., min_length=6, max_length=254)
     code: str = Field(..., min_length=4, max_length=12)
 
 
@@ -188,6 +219,75 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
 
     request.session.clear()
     request.session["phone"] = phone
+    return {"ok": True}
+
+
+@router.post("/email/request")
+def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
+    if not settings_web.auth_enabled():
+        raise HTTPException(status_code=503, detail="auth disabled")
+    if settings_web.auth_method() != "email":
+        raise HTTPException(status_code=503, detail="Email auth not enabled")
+    email = body.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="invalid email")
+    allow = settings_web.allowed_emails()
+    if allow is not None and email not in allow:
+        raise HTTPException(status_code=403, detail="email not allowed")
+    r = Repository()
+    try:
+        row = r.get_otp_challenge(email)
+        if row:
+            try:
+                created = _parse_iso_utc(str(row["created_at"]))
+                if datetime.now(timezone.utc) - created < timedelta(seconds=_otp_cooldown_seconds()):
+                    raise HTTPException(status_code=429, detail="too soon — wait before requesting a new code")
+            except (TypeError, ValueError):
+                pass
+        code = f"{secrets.randbelow(900_000) + 100_000:06d}"
+        chash = _hash_otp(email, code)
+        exp = datetime.now(timezone.utc) + timedelta(minutes=_otp_ttl_minutes())
+        exp_s = exp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        r.replace_otp_challenge(email, chash, exp_s)
+        r.upsert_user_email(email, username=body.username)
+    finally:
+        r.close()
+    try:
+        _send_email_otp(email, code)
+    except Exception as exc:  # noqa: BLE001
+        r2 = Repository()
+        try:
+            r2.delete_otp_challenge(email)
+        finally:
+            r2.close()
+        raise HTTPException(status_code=502, detail=f"email send failed: {exc}") from exc
+    return {"ok": True}
+
+
+@router.post("/email/verify")
+def email_verify_otp(request: Request, body: EmailOtpVerifyBody) -> dict[str, Any]:
+    if not settings_web.auth_enabled():
+        raise HTTPException(status_code=503, detail="auth disabled")
+    if settings_web.auth_method() != "email":
+        raise HTTPException(status_code=503, detail="Email auth not enabled")
+    email = body.email.strip().lower()
+    code = body.code.strip().replace(" ", "")
+    r = Repository()
+    try:
+        row = r.get_otp_challenge(email)
+        if not row:
+            raise HTTPException(status_code=400, detail="no code — request OTP first")
+        if datetime.now(timezone.utc) > _parse_iso_utc(str(row["expires_at"])):
+            r.delete_otp_challenge(email)
+            raise HTTPException(status_code=400, detail="code expired")
+        if not hmac.compare_digest(str(row["code_hash"]), _hash_otp(email, code)):
+            raise HTTPException(status_code=400, detail="wrong code")
+        r.delete_otp_challenge(email)
+        r.upsert_user_email(email)
+    finally:
+        r.close()
+    request.session.clear()
+    request.session["email"] = email
     return {"ok": True}
 
 

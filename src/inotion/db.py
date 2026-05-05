@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def _now_iso() -> str:
@@ -39,6 +39,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             google_sub TEXT UNIQUE NOT NULL,
             email TEXT UNIQUE NOT NULL,
+            username TEXT UNIQUE,
+            phone TEXT UNIQUE,
             name TEXT,
             picture TEXT,
             calendar_credentials_json TEXT,
@@ -55,6 +57,15 @@ def init_schema(conn: sqlite3.Connection) -> None:
             position INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        );
+        
+        CREATE TABLE IF NOT EXISTS board_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+            user_email TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'editor' CHECK (role IN ('viewer', 'editor')),
+            created_at TEXT NOT NULL,
+            UNIQUE(board_id, user_email)
         );
 
         CREATE TABLE IF NOT EXISTS tasks (
@@ -198,6 +209,14 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
             created_at TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS board_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+            user_email TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'editor' CHECK (role IN ('viewer', 'editor')),
+            created_at TEXT NOT NULL,
+            UNIQUE(board_id, user_email)
+        );
         CREATE TABLE IF NOT EXISTS otp_challenges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             phone TEXT NOT NULL,
@@ -273,6 +292,8 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         "ai_provider",
         "TEXT NOT NULL DEFAULT 'deepseek'",
     )
+    _add_col(conn, u_cols, "users", "username", "TEXT")
+    _add_col(conn, u_cols, "users", "phone", "TEXT")
     conn.execute(
         "UPDATE users SET ai_provider = 'deepseek' "
         "WHERE ai_provider IS NULL OR trim(ai_provider) = '' "
@@ -287,6 +308,12 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
         CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_email);
         CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email);
+        CREATE INDEX IF NOT EXISTS idx_board_members_board ON board_members(board_id);
+        CREATE INDEX IF NOT EXISTS idx_board_members_user ON board_members(user_email);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique
+          ON users(username) WHERE username IS NOT NULL AND trim(username) <> '';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique
+          ON users(phone) WHERE phone IS NOT NULL AND trim(phone) <> '';
         CREATE INDEX IF NOT EXISTS idx_reminders_remind_at ON reminders(remind_at, sent);
         CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id);
         CREATE INDEX IF NOT EXISTS idx_task_activity_task ON task_activity(task_id);

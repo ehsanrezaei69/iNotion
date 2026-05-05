@@ -79,6 +79,11 @@ class UserSettingsPatch(BaseModel):
     ai_provider: Literal["openai", "deepseek"]
 
 
+class BoardSharePayload(BaseModel):
+    user: str = Field(..., min_length=3)
+    role: Literal["viewer", "editor"] = "editor"
+
+
 class CommentPayload(BaseModel):
     body: str = Field(..., min_length=1)
 
@@ -123,8 +128,14 @@ def get_repo_board(board_id: int, request: Request) -> Iterator[Repository]:
         owner = _session_owner(request)
         if not owner:
             raise HTTPException(status_code=401, detail="login required")
-        r = Repository(owner_email=owner, board_id=board_id)
-        if not r.board_owned(board_id):
+        probe = Repository(owner_email=owner)
+        if not probe.board_owned(board_id):
+            probe.close()
+            raise HTTPException(status_code=404, detail="board not found")
+        probe.close()
+        # Board-scoped repository intentionally skips owner filter to support shared boards.
+        r = Repository(board_id=board_id)
+        if not r.board_exists(board_id):
             r.close()
             raise HTTPException(status_code=404, detail="board not found")
     else:
@@ -157,6 +168,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 raise RuntimeError(
                     "SMS auth requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN"
                 )
+        elif settings_web.auth_method() == "email":
+            if not os.environ.get("INOTION_SMTP_HOST", "").strip():
+                raise RuntimeError("Email auth requires SMTP env vars")
     yield
 
 
@@ -214,6 +228,28 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"ok": True}
 
+    @app.get("/api/task-boards/{board_id}/members")
+    def list_board_members(board_id: int, r: RepoDash) -> list[dict[str, Any]]:
+        if not r.board_owned(board_id):
+            raise HTTPException(status_code=404, detail="board not found")
+        return r.list_board_members(board_id)
+
+    @app.post("/api/task-boards/{board_id}/share")
+    def share_board(board_id: int, payload: BoardSharePayload, r: RepoDash) -> dict[str, bool]:
+        if "@" not in payload.user:
+            raise HTTPException(status_code=400, detail="use user email for sharing")
+        try:
+            r.share_board(board_id, payload.user, payload.role)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"ok": True}
+
+    @app.get("/api/users/search")
+    def search_users(q: str, r: RepoDash, limit: int = 20) -> list[dict[str, Any]]:
+        if not q.strip():
+            return []
+        return r.list_users(q=q, limit=limit)
+
     # ── Board tasks ───────────────────────────────────────────────────────────
 
     @app.get("/api/task-boards/{board_id}/tasks")
@@ -221,9 +257,9 @@ def create_app() -> FastAPI:
         return r.list_tasks()
 
     @app.post("/api/task-boards/{board_id}/tasks")
-    def create_board_task(board_id: int, payload: TaskCreate, r: RepoBoard) -> dict[str, Any]:
+    def create_board_task(board_id: int, payload: TaskCreate, r: RepoBoard, request: Request) -> dict[str, Any]:
         due_norm = _parse_due(payload.due_at)
-        owner = r.owner_email or ""
+        owner = _session_owner(request) or r.owner_email or ""
         tid = r.add_task(
             payload.title.strip(),
             body=payload.body,
@@ -250,7 +286,7 @@ def create_app() -> FastAPI:
 
     @app.patch("/api/task-boards/{board_id}/tasks/{task_id}")
     def patch_board_task(
-        board_id: int, task_id: int, payload: TaskPatch, r: RepoBoard
+        board_id: int, task_id: int, payload: TaskPatch, r: RepoBoard, request: Request
     ) -> dict[str, Any]:
         clear_due = payload.clear_due
         due_norm: str | None = None
@@ -260,7 +296,7 @@ def create_app() -> FastAPI:
                 clear_due = True
             else:
                 due_norm = _parse_due(raw)
-        owner = r.owner_email or ""
+        owner = _session_owner(request) or r.owner_email or ""
         ok = r.update_task(
             task_id,
             title=payload.title,

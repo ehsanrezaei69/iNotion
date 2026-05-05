@@ -75,6 +75,11 @@ function showAuthGate() {
     if (d.method === "sms") {
       el("sms-form-wrap").classList.remove("hidden");
       el("google-btn-wrap").classList.add("hidden");
+      el("email-form-wrap").classList.add("hidden");
+    } else if (d.method === "email") {
+      el("email-form-wrap").classList.remove("hidden");
+      el("google-btn-wrap").classList.add("hidden");
+      el("sms-form-wrap").classList.add("hidden");
     }
   }).catch(() => {});
 }
@@ -147,7 +152,7 @@ async function loadUserAiSettings() {
 function updateAgentModelHint() {
   const h = el("agent-model-hint");
   if (!h) return;
-  const label = userAiProvider === "openai" ? "OpenAI (GPT-4o)" : "DeepSeek";
+  const label = userAiProvider === "openai" ? "OpenAI (GPT-4o mini)" : "DeepSeek";
   h.textContent = `${label} · ابزار + حافظه`;
 }
 
@@ -506,6 +511,30 @@ async function verifyOtp() {
   const phone = el("sms-phone").value.trim();
   const code = el("sms-otp").value.trim();
   const res = await apiFetch("/api/auth/sms/verify", "POST", { phone, code });
+  if (res.ok) { window.location.reload(); }
+  else {
+    const d = await res.json().catch(() => ({}));
+    showError("auth-error", d.detail || "کد نادرست است");
+  }
+}
+
+async function sendEmailOtp() {
+  const email = el("email-input").value.trim();
+  const username = el("email-username").value.trim() || null;
+  const res = await apiFetch("/api/auth/email/request", "POST", { email, username });
+  if (res.ok) {
+    el("email-step1").classList.add("hidden");
+    el("email-step2").classList.remove("hidden");
+  } else {
+    const d = await res.json().catch(() => ({}));
+    showError("auth-error", d.detail || "خطا در ارسال کد ایمیل");
+  }
+}
+
+async function verifyEmailOtp() {
+  const email = el("email-input").value.trim();
+  const code = el("email-otp").value.trim();
+  const res = await apiFetch("/api/auth/email/verify", "POST", { email, code });
   if (res.ok) { window.location.reload(); }
   else {
     const d = await res.json().catch(() => ({}));
@@ -887,6 +916,23 @@ function closeTaskModal() {
   editingBoardId = null;
 }
 function modalBgClick(e) { if (e.target === el("task-modal")) closeTaskModal(); }
+
+let userSuggestTimer = null;
+async function searchUsersForAssign(query) {
+  if (userSuggestTimer) clearTimeout(userSuggestTimer);
+  userSuggestTimer = setTimeout(async () => {
+    const q = (query || "").trim();
+    if (q.length < 2) return;
+    const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}&limit=12`);
+    if (!res.ok) return;
+    const users = await res.json();
+    const dl = el("user-suggestions");
+    dl.innerHTML = users.map(u => {
+      const label = u.username ? `${u.username} · ${u.email}` : (u.email || u.phone || "");
+      return `<option value="${u.email || u.phone || ''}">${label}</option>`;
+    }).join("");
+  }, 250);
+}
 
 async function saveTask() {
   const title = el("task-title-input").value.trim();

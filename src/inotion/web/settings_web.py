@@ -8,10 +8,12 @@ def auth_enabled() -> bool:
     return os.environ.get("INOTION_AUTH_ENABLED", "").strip().lower() in ("1", "true", "yes")
 
 
-def auth_method() -> Literal["sms", "google"]:
+def auth_method() -> Literal["sms", "google", "email"]:
     v = os.environ.get("INOTION_AUTH_METHOD", "sms").strip().lower()
     if v == "google":
         return "google"
+    if v == "email":
+        return "email"
     return "sms"
 
 
