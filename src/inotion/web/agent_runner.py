@@ -1,6 +1,11 @@
 """
 Agent runner — DeepSeek (default) or OpenAI, streaming + tool calling (OpenAI-compatible API).
 Conversation history is persisted in agent_messages table per board/user.
+
+Provider strategy:
+  - Default: deepseek (overridden by user DB setting or INOTION_DEFAULT_AI_PROVIDER env)
+  - Automatic fallback: if the chosen provider fails (missing key, timeout, connection error),
+    the other provider is tried automatically and the user is notified inline.
 """
 from __future__ import annotations
 
@@ -9,6 +14,8 @@ import os
 from typing import Any, Generator
 
 from inotion.repository import Repository
+
+_PROVIDER_TIMEOUT = 90.0  # seconds — applied to both connect and read
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -284,8 +291,14 @@ def _execute_tool(name: str, args: dict[str, Any], repo: Repository) -> str:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
+def _fallback_provider(primary: str) -> str:
+    """Return the other provider when the primary one is unavailable."""
+    return "openai" if primary == "deepseek" else "deepseek"
+
+
 def _make_chat_client(
     provider: str,
+    timeout: float = _PROVIDER_TIMEOUT,
 ) -> tuple[Any, str, str | None]:
     """
     Build an OpenAI SDK client. DeepSeek uses the same wire protocol (base_url override).
@@ -304,13 +317,21 @@ def _make_chat_client(
         key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         if not key:
             return None, "", "DEEPSEEK_API_KEY not set"
-        client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
+        client = OpenAI(api_key=key, base_url="https://api.deepseek.com", timeout=timeout)
         return client, "deepseek-chat", None
 
     key = os.getenv("OPENAI_API_KEY", "").strip()
     if not key:
         return None, "", "OPENAI_API_KEY not set"
-    return OpenAI(api_key=key), "gpt-4o", None
+    return OpenAI(api_key=key, timeout=timeout), "gpt-4o-mini", None
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    """Return True for errors where switching provider makes sense (timeout / connection)."""
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    retryable_keywords = ("timeout", "timed out", "connection", "connect", "network", "unreachable")
+    return any(k in cls_name or k in msg for k in retryable_keywords)
 
 
 def stream_agent(
@@ -324,11 +345,23 @@ def stream_agent(
     Yield SSE-formatted text chunks.
     Format: "data: <text>\\n\\n"
     Sentinel: "data: [DONE]\\n\\n"
+
+    Automatic fallback: if the chosen provider is unavailable (missing key, timeout,
+    or connection error) the other provider is tried and the user is notified inline.
     """
     client, model, err = _make_chat_client(ai_provider)
+    active_provider = ai_provider
+
     if err:
-        yield f"data: [ERROR] {err}\n\n"
-        return
+        # Primary provider is not configured — try the other one automatically
+        fallback = _fallback_provider(ai_provider)
+        client, model, err2 = _make_chat_client(fallback)
+        if err2:
+            yield f"data: [ERROR] {err}\n\n"
+            return
+        notice = f"⚠️ {ai_provider} در دسترس نیست ({err})، به‌طور خودکار از {fallback} استفاده می‌شود."
+        yield f"data: {notice}\\n\n\n"
+        active_provider = fallback
 
     # load conversation history
     history = repo.load_agent_messages(board_id, owner_email, limit=40)
@@ -353,16 +386,46 @@ def stream_agent(
 
     full_response = ""
     max_rounds = 6
+    switched_to_fallback = active_provider != ai_provider  # already switched above if key was missing
 
     for _round in range(max_rounds):
-        stream = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
-            stream=True,
-            temperature=0.3,
-        )
+        try:
+            stream = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=TOOLS,
+                tool_choice="auto",
+                stream=True,
+                temperature=0.3,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not switched_to_fallback and _is_retryable_error(exc):
+                fallback = _fallback_provider(active_provider)
+                fb_client, fb_model, fb_err = _make_chat_client(fallback)
+                if not fb_err:
+                    short_err = str(exc)[:80].replace("\n", " ")
+                    notice = f"⚠️ {active_provider} خطا داد ({short_err})، به‌طور خودکار از {fallback} استفاده می‌شود."
+                    yield f"data: {notice}\\n\n\n"
+                    client, model, active_provider = fb_client, fb_model, fallback
+                    switched_to_fallback = True
+                    try:
+                        stream = client.chat.completions.create(
+                            model=model,
+                            messages=messages,
+                            tools=TOOLS,
+                            tool_choice="auto",
+                            stream=True,
+                            temperature=0.3,
+                        )
+                    except Exception as exc2:  # noqa: BLE001
+                        yield f"data: [ERROR] {exc2}\n\n"
+                        return
+                else:
+                    yield f"data: [ERROR] {exc}\n\n"
+                    return
+            else:
+                yield f"data: [ERROR] {exc}\n\n"
+                return
 
         current_text = ""
         tool_calls_acc: dict[int, dict[str, Any]] = {}
@@ -447,12 +510,16 @@ def stream_agent(
 def generate_daily_digest(repo: Repository, owner_email: str) -> str:
     """
     Generate a short Persian SMS digest (≤160 chars) of today's tasks using the user's chosen LLM.
+    Falls back to the other provider automatically if the primary one is unavailable.
     Returns the digest text, or raises RuntimeError on failure.
     """
     prov = repo.get_ai_provider()
     client, model, err = _make_chat_client(prov)
     if err or client is None:
-        raise RuntimeError(err or "LLM not configured")
+        fallback = _fallback_provider(prov)
+        client, model, err2 = _make_chat_client(fallback)
+        if err2 or client is None:
+            raise RuntimeError(err or "LLM not configured")
 
     snapshot = repo.task_snapshot()
     resp = client.chat.completions.create(
