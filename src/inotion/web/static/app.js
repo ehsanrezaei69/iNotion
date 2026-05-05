@@ -72,15 +72,11 @@ function showAuthGate() {
   el("auth-gate").classList.remove("hidden");
   el("app").classList.add("hidden");
   fetch("/api/auth/methods").then(r => r.json()).then(d => {
-    if (d.method === "sms") {
-      el("sms-form-wrap").classList.remove("hidden");
-      el("google-btn-wrap").classList.add("hidden");
-      el("email-form-wrap").classList.add("hidden");
-    } else if (d.method === "email") {
-      el("email-form-wrap").classList.remove("hidden");
-      el("google-btn-wrap").classList.add("hidden");
-      el("sms-form-wrap").classList.add("hidden");
-    }
+    const methods = Array.isArray(d.methods) ? d.methods : (d.method ? [d.method] : []);
+    el("sms-form-wrap").classList.toggle("hidden", !methods.includes("sms"));
+    el("email-form-wrap").classList.toggle("hidden", !methods.includes("email"));
+    el("password-form-wrap").classList.toggle("hidden", !methods.includes("password"));
+    el("google-btn-wrap").classList.toggle("hidden", !methods.includes("google"));
   }).catch(() => {});
 }
 
@@ -539,6 +535,17 @@ async function verifyEmailOtp() {
   else {
     const d = await res.json().catch(() => ({}));
     showError("auth-error", d.detail || "کد نادرست است");
+  }
+}
+
+async function loginWithPassword() {
+  const email = el("password-email").value.trim();
+  const password = el("password-value").value;
+  const res = await apiFetch("/api/auth/password/login", "POST", { email, password });
+  if (res.ok) { window.location.reload(); }
+  else {
+    const d = await res.json().catch(() => ({}));
+    showError("auth-error", d.detail || "ورود ناموفق");
   }
 }
 

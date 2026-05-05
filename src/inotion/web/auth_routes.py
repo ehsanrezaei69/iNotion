@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hmac
+import hashlib
 import os
 import secrets
 import smtplib
+import base64
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
@@ -61,6 +63,28 @@ def _send_email_otp(email: str, code: str) -> None:
         smtp.send_message(msg)
 
 
+def _hash_password(password: str, *, salt: bytes | None = None) -> str:
+    s = salt or secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s, 120_000)
+    return f"pbkdf2_sha256$120000${base64.b64encode(s).decode()}${base64.b64encode(dk).decode()}"
+
+
+def _verify_password(password: str, encoded: str | None) -> bool:
+    if not encoded:
+        return False
+    try:
+        algo, rounds_s, salt_b64, hash_b64 = encoded.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        rounds = int(rounds_s)
+        salt = base64.b64decode(salt_b64.encode())
+        expected = base64.b64decode(hash_b64.encode())
+    except Exception:  # noqa: BLE001
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, rounds)
+    return hmac.compare_digest(actual, expected)
+
+
 def _parse_iso_utc(s: str) -> datetime:
     t = s.replace("Z", "+00:00")
     return datetime.fromisoformat(t)
@@ -86,6 +110,7 @@ def auth_methods() -> dict[str, Any]:
     return {
         "auth_enabled": settings_web.auth_enabled(),
         "method": settings_web.auth_method() if settings_web.auth_enabled() else None,
+        "methods": settings_web.auth_methods() if settings_web.auth_enabled() else [],
     }
 
 
@@ -135,11 +160,24 @@ class EmailOtpVerifyBody(BaseModel):
     code: str = Field(..., min_length=4, max_length=12)
 
 
+class PasswordLoginBody(BaseModel):
+    email: str = Field(..., min_length=6, max_length=254)
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class ManualUserCreateBody(BaseModel):
+    email: str = Field(..., min_length=6, max_length=254)
+    password: str = Field(..., min_length=6, max_length=128)
+    username: str | None = Field(None, min_length=3, max_length=32)
+    name: str | None = Field(None, min_length=1, max_length=120)
+    admin_token: str = Field(..., min_length=8, max_length=256)
+
+
 @router.post("/sms/request")
 def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
-    if settings_web.auth_method() != "sms":
+    if not settings_web.auth_method_enabled("sms"):
         raise HTTPException(status_code=503, detail="SMS auth not enabled (INOTION_AUTH_METHOD)")
     phone = normalize_ir_mobile(body.phone)
     if not phone:
@@ -185,7 +223,7 @@ def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]
 def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
-    if settings_web.auth_method() != "sms":
+    if not settings_web.auth_method_enabled("sms"):
         raise HTTPException(status_code=503, detail="SMS auth not enabled")
     phone = normalize_ir_mobile(body.phone)
     if not phone:
@@ -226,7 +264,7 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
 def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
-    if settings_web.auth_method() != "email":
+    if not settings_web.auth_method_enabled("email"):
         raise HTTPException(status_code=503, detail="Email auth not enabled")
     email = body.email.strip().lower()
     if "@" not in email:
@@ -268,7 +306,7 @@ def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
 def email_verify_otp(request: Request, body: EmailOtpVerifyBody) -> dict[str, Any]:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
-    if settings_web.auth_method() != "email":
+    if not settings_web.auth_method_enabled("email"):
         raise HTTPException(status_code=503, detail="Email auth not enabled")
     email = body.email.strip().lower()
     code = body.code.strip().replace(" ", "")
@@ -291,11 +329,55 @@ def email_verify_otp(request: Request, body: EmailOtpVerifyBody) -> dict[str, An
     return {"ok": True}
 
 
+@router.post("/password/login")
+def password_login(request: Request, body: PasswordLoginBody) -> dict[str, Any]:
+    if not settings_web.auth_enabled():
+        raise HTTPException(status_code=503, detail="auth disabled")
+    if not settings_web.auth_method_enabled("password"):
+        raise HTTPException(status_code=503, detail="Password auth not enabled")
+    email = body.email.strip().lower()
+    r = Repository()
+    try:
+        row = r.get_user_by_email(email)
+        if not row:
+            raise HTTPException(status_code=401, detail="invalid credentials")
+        if not _verify_password(body.password, row.get("password_hash")):
+            raise HTTPException(status_code=401, detail="invalid credentials")
+    finally:
+        r.close()
+    request.session.clear()
+    request.session["email"] = email
+    return {"ok": True}
+
+
+@router.post("/manual/create-user")
+def manual_create_user(body: ManualUserCreateBody) -> dict[str, Any]:
+    """
+    Emergency/manual provisioning when email OTP delivery fails.
+    Protected by INOTION_ADMIN_BOOTSTRAP_TOKEN.
+    """
+    expected = os.environ.get("INOTION_ADMIN_BOOTSTRAP_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="admin bootstrap token is not configured")
+    if not hmac.compare_digest(expected, body.admin_token.strip()):
+        raise HTTPException(status_code=403, detail="forbidden")
+    email = body.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="invalid email")
+    pw_hash = _hash_password(body.password)
+    r = Repository()
+    try:
+        r.upsert_user_email(email, username=body.username, name=body.name, password_hash=pw_hash)
+    finally:
+        r.close()
+    return {"ok": True, "email": email}
+
+
 @router.get("/google")
 def google_start(request: Request) -> RedirectResponse:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
-    if settings_web.auth_method() != "google":
+    if not settings_web.auth_method_enabled("google"):
         raise HTTPException(status_code=503, detail="Google auth disabled — use SMS (INOTION_AUTH_METHOD=sms)")
     redir = settings_web.google_redirect_uri()
     if not redir:
@@ -323,7 +405,7 @@ def google_start(request: Request) -> RedirectResponse:
 def google_callback(request: Request, code: str | None = None, state: str | None = None) -> RedirectResponse:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
-    if settings_web.auth_method() != "google":
+    if not settings_web.auth_method_enabled("google"):
         raise HTTPException(status_code=503, detail="Google auth disabled")
     if not code or not state:
         raise HTTPException(status_code=400, detail="missing code or state")

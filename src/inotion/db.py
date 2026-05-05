@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def _now_iso() -> str:
@@ -41,6 +41,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             email TEXT UNIQUE NOT NULL,
             username TEXT UNIQUE,
             phone TEXT UNIQUE,
+            password_hash TEXT,
             name TEXT,
             picture TEXT,
             calendar_credentials_json TEXT,
@@ -294,6 +295,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     )
     _add_col(conn, u_cols, "users", "username", "TEXT")
     _add_col(conn, u_cols, "users", "phone", "TEXT")
+    _add_col(conn, u_cols, "users", "password_hash", "TEXT")
     conn.execute(
         "UPDATE users SET ai_provider = 'deepseek' "
         "WHERE ai_provider IS NULL OR trim(ai_provider) = '' "

@@ -158,17 +158,18 @@ RepoBoard = Annotated[Repository, Depends(get_repo_board)]
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings_web.auth_enabled():
-        if settings_web.auth_method() == "google":
+        methods = settings_web.auth_methods()
+        if "google" in methods:
             if not settings_web.google_redirect_uri():
                 raise RuntimeError(
                     "INOTION_GOOGLE_REDIRECT_URI is required when INOTION_AUTH_METHOD=google"
                 )
-        elif settings_web.auth_method() == "sms":
+        if "sms" in methods:
             if not settings_web.pishgam_otp_url() or not settings_web.pishgam_token():
                 raise RuntimeError(
                     "SMS auth requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN"
                 )
-        elif settings_web.auth_method() == "email":
+        if "email" in methods:
             if not os.environ.get("INOTION_SMTP_HOST", "").strip():
                 raise RuntimeError("Email auth requires SMTP env vars")
     yield
@@ -590,7 +591,7 @@ def create_app() -> FastAPI:
 
         # Send via Pishgam if SMS auth is enabled and owner is a phone number
         sms_sent = False
-        if settings_web.auth_enabled() and settings_web.auth_method() == "sms" and owner:
+        if settings_web.auth_enabled() and settings_web.auth_method_enabled("sms") and owner:
             try:
                 from inotion.web import pishgam_otp  # noqa: PLC0415
                 import asyncio  # noqa: PLC0415

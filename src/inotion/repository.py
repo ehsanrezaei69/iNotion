@@ -1080,7 +1080,14 @@ class Repository:
             self._conn.execute("UPDATE users SET google_sub=?, updated_at=? WHERE email=?", (sub, now, p))
         self._conn.commit()
 
-    def upsert_user_email(self, email: str, *, name: str | None = None, username: str | None = None) -> None:
+    def upsert_user_email(
+        self,
+        email: str,
+        *,
+        name: str | None = None,
+        username: str | None = None,
+        password_hash: str | None = None,
+    ) -> None:
         now = _utc_now_iso()
         em = email.strip().lower()
         sub = f"email:{em}"
@@ -1090,16 +1097,16 @@ class Repository:
             self._conn.execute(
                 """
                 INSERT INTO users(
-                  google_sub, email, username, phone, name, picture,
+                  google_sub, email, username, phone, password_hash, name, picture,
                   calendar_credentials_json, created_at, updated_at, ai_provider
-                ) VALUES (?,?,?,NULL,?,NULL,NULL,?,?,'deepseek')
+                ) VALUES (?,?,?,NULL,?,?,NULL,NULL,?,?,'deepseek')
                 """,
-                (sub, em, username_norm, name, now, now),
+                (sub, em, username_norm, password_hash, name, now, now),
             )
         else:
             self._conn.execute(
-                "UPDATE users SET google_sub=?, username=COALESCE(?, username), name=COALESCE(?, name), updated_at=? WHERE email=?",
-                (sub, username_norm, name, now, em),
+                "UPDATE users SET google_sub=?, username=COALESCE(?, username), password_hash=COALESCE(?, password_hash), name=COALESCE(?, name), updated_at=? WHERE email=?",
+                (sub, username_norm, password_hash, name, now, em),
             )
         self._conn.commit()
 

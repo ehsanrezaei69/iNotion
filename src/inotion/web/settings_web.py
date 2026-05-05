@@ -17,6 +17,29 @@ def auth_method() -> Literal["sms", "google", "email"]:
     return "sms"
 
 
+def auth_methods() -> list[Literal["sms", "google", "email", "password"]]:
+    """
+    Multi-method auth support.
+    Priority:
+      1) INOTION_AUTH_METHODS (comma-separated, e.g. "sms,email,password")
+      2) legacy INOTION_AUTH_METHOD (single value)
+    """
+    raw = os.environ.get("INOTION_AUTH_METHODS", "").strip().lower()
+    if not raw:
+        legacy = auth_method()
+        return [legacy]
+    allowed = {"sms", "google", "email", "password"}
+    out: list[Literal["sms", "google", "email", "password"]] = []
+    for part in (x.strip().lower() for x in raw.split(",")):
+        if part in allowed and part not in out:
+            out.append(part)  # type: ignore[arg-type]
+    return out or [auth_method()]
+
+
+def auth_method_enabled(name: Literal["sms", "google", "email", "password"]) -> bool:
+    return name in auth_methods()
+
+
 def session_secret() -> str:
     return os.environ.get("INOTION_SESSION_SECRET", "dev-only-change-INOTION_SESSION_SECRET")
 
