@@ -92,6 +92,11 @@ class ReminderPayload(BaseModel):
     remind_at: str = Field(..., description="ISO datetime e.g. 2026-04-25T09:00:00")
 
 
+class TimeLogPayload(BaseModel):
+    minutes_spent: int = Field(..., ge=1, le=24 * 60)
+    note: str | None = None
+
+
 # ── Dependency helpers ────────────────────────────────────────────────────────
 
 def _session_owner(request: Request) -> str | None:
@@ -411,6 +416,41 @@ def create_app() -> FastAPI:
     @app.get("/api/task-boards/{board_id}/tasks/{task_id}/activity")
     def list_activity(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
         return r.list_activity(task_id)
+
+    # ── Time tracking ─────────────────────────────────────────────────────────
+
+    @app.get("/api/task-boards/{board_id}/tasks/{task_id}/time-logs")
+    def list_time_logs(board_id: int, task_id: int, r: RepoBoard) -> dict[str, Any]:
+        if not r.get_task(task_id):
+            raise HTTPException(status_code=404, detail="task not found")
+        return {
+            "items": r.list_time_logs(task_id),
+            "summary": r.time_summary(task_id),
+        }
+
+    @app.post("/api/task-boards/{board_id}/tasks/{task_id}/time-logs")
+    def add_time_log(
+        board_id: int,
+        task_id: int,
+        payload: TimeLogPayload,
+        r: RepoBoard,
+        request: Request,
+    ) -> dict[str, Any]:
+        actor = _session_owner(request) or r.owner_email or "anonymous"
+        try:
+            log_id = r.add_time_log(task_id, actor, payload.minutes_spent, payload.note)
+        except ValueError as e:
+            detail = str(e)
+            if detail == "task not found":
+                raise HTTPException(status_code=404, detail=detail) from e
+            raise HTTPException(status_code=400, detail=detail) from e
+        return {
+            "id": log_id,
+            "task_id": task_id,
+            "actor_email": actor,
+            "minutes_spent": payload.minutes_spent,
+            "note": payload.note,
+        }
 
     # ── Reminders ─────────────────────────────────────────────────────────────
 

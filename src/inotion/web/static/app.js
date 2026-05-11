@@ -873,6 +873,11 @@ function showNewTaskModal() {
   el("attachment-list").innerHTML = "";
   el("comment-section").classList.add("hidden");
   el("activity-section").classList.add("hidden");
+  el("timelog-section").classList.add("hidden");
+  el("timelog-summary").innerHTML = "";
+  el("timelog-list").innerHTML = "";
+  el("timelog-minutes-input").value = "";
+  el("timelog-note-input").value = "";
   el("task-modal").classList.remove("hidden");
   el("task-title-input").focus();
 }
@@ -910,11 +915,15 @@ async function openTask(taskId, boardId = null) {
   el("delete-task-btn").classList.remove("hidden");
   el("comment-section").classList.remove("hidden");
   el("activity-section").classList.remove("hidden");
+  el("timelog-section").classList.remove("hidden");
+  el("timelog-minutes-input").value = "";
+  el("timelog-note-input").value = "";
   el("task-modal").classList.remove("hidden");
   loadSubtasks(taskId);
   loadAttachments(taskId);
   loadComments(taskId);
   loadActivity(taskId);
+  loadTimeLogs(taskId);
 }
 
 function closeTaskModal() {
@@ -1075,6 +1084,69 @@ async function loadActivity(taskId) {
       <span class="activity-detail">${escHtml(a.detail || "")}</span>
       <span class="activity-date">${a.created_at.slice(0, 16)}</span>
     </div>`).join("") || '<p class="empty-state">هیچ فعالیتی ثبت نشده.</p>';
+}
+
+// ── Time logs ────────────────────────────────────────────────────────────────
+function fmtMinutes(total) {
+  const mins = Number(total || 0);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (!h) return `${m} دقیقه`;
+  if (!m) return `${h} ساعت`;
+  return `${h} ساعت و ${m} دقیقه`;
+}
+
+async function loadTimeLogs(taskId) {
+  const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${taskId}/time-logs`);
+  if (!res.ok) {
+    el("timelog-summary").innerHTML = '<p class="empty-state">خطا در بارگذاری زمان‌ها.</p>';
+    el("timelog-list").innerHTML = "";
+    return;
+  }
+  const data = await res.json();
+  const sum = data.summary || { total_minutes: 0, by_user: [] };
+  const byUser = (sum.by_user || []).map(
+    u => `<span class="chip">${escHtml(u.actor_email || "anonymous")}: ${fmtMinutes(u.total_minutes)}</span>`,
+  ).join(" ");
+  el("timelog-summary").innerHTML = `
+    <div class="activity-item">
+      <span class="activity-action">مجموع</span>
+      <span class="activity-detail">${fmtMinutes(sum.total_minutes)}</span>
+    </div>
+    ${byUser ? `<div style="margin-top:6px">${byUser}</div>` : ""}
+  `;
+
+  const items = data.items || [];
+  el("timelog-list").innerHTML = items.map(i => `
+    <div class="comment-item">
+      <span class="comment-author">${escHtml(i.actor_email || "anonymous")}</span>
+      <span class="comment-body">${fmtMinutes(i.minutes_spent)}${i.note ? ` — ${escHtml(i.note)}` : ""}</span>
+      <span class="comment-date">${(i.created_at || "").slice(0, 16)}</span>
+    </div>`).join("") || '<p class="empty-state">هنوز زمانی ثبت نشده.</p>';
+}
+
+async function addTimeLog() {
+  if (!editingTaskId) return;
+  const mins = parseInt(el("timelog-minutes-input").value, 10);
+  if (!Number.isFinite(mins) || mins <= 0) {
+    toast("دقیقه معتبر وارد کنید", "error");
+    return;
+  }
+  const note = el("timelog-note-input").value.trim();
+  const res = await apiFetch(
+    `/api/task-boards/${editingBoardId}/tasks/${editingTaskId}/time-logs`,
+    "POST",
+    { minutes_spent: mins, note: note || null },
+  );
+  if (!res.ok) {
+    toast("ثبت زمان انجام نشد", "error");
+    return;
+  }
+  el("timelog-minutes-input").value = "";
+  el("timelog-note-input").value = "";
+  toast("زمان ثبت شد");
+  loadTimeLogs(editingTaskId);
+  loadActivity(editingTaskId);
 }
 
 // ── Reminders ─────────────────────────────────────────────────────────────────

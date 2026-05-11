@@ -48,3 +48,22 @@ def test_clear_due(tmp_path: Path) -> None:
         assert row["due_at"] is None
     finally:
         r.close()
+
+
+def test_task_time_logs_and_summary(tmp_path: Path) -> None:
+    db = tmp_path / "time.db"
+    r = Repository(db, owner_email="owner@example.com")
+    try:
+        tid = r.add_task("Track me", actor_email="owner@example.com")
+        r.add_time_log(tid, "ali@example.com", 30, "initial work")
+        r.add_time_log(tid, "ali@example.com", 45)
+        r.add_time_log(tid, "sara@example.com", 20, "review")
+        logs = r.list_time_logs(tid)
+        assert len(logs) == 3
+        summary = r.time_summary(tid)
+        assert summary["total_minutes"] == 95
+        by_user = {x["actor_email"]: x["total_minutes"] for x in summary["by_user"]}
+        assert by_user["ali@example.com"] == 75
+        assert by_user["sara@example.com"] == 20
+    finally:
+        r.close()

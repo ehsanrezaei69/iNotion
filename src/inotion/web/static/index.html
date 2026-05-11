@@ -310,6 +310,17 @@
         <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">تاریخچه</p>
         <div id="activity-list" class="activity-list"></div>
       </div>
+      <!-- Time Logs -->
+      <div id="timelog-section" class="hidden">
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">زمان صرف‌شده</p>
+        <div id="timelog-summary" class="activity-list"></div>
+        <div class="subtask-add-row" style="margin-top:6px">
+          <input id="timelog-minutes-input" type="number" min="1" max="1440" placeholder="دقیقه" class="input-full" />
+          <input id="timelog-note-input" type="text" placeholder="توضیح (اختیاری)" class="input-full" />
+          <button class="btn btn-sm btn-outline" onclick="addTimeLog()">ثبت</button>
+        </div>
+        <div id="timelog-list" class="comment-list" style="margin-top:8px"></div>
+      </div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-primary" onclick="saveTask()">💾 ذخیره</button>

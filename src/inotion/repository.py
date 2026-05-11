@@ -883,6 +883,56 @@ class Repository:
         ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
+    # ── Time logs ─────────────────────────────────────────────────────────────
+
+    def add_time_log(self, task_id: int, actor_email: str, minutes_spent: int, note: str | None = None) -> int:
+        mins = int(minutes_spent)
+        if mins <= 0:
+            raise ValueError("minutes_spent must be positive")
+        if not self.get_task(task_id):
+            raise ValueError("task not found")
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO task_time_logs(task_id, actor_email, minutes_spent, note, created_at)
+            VALUES (?,?,?,?,?)
+            """,
+            (task_id, (actor_email or "anonymous").strip(), mins, note, now),
+        )
+        self._conn.commit()
+        self.add_activity(task_id, (actor_email or "anonymous").strip(), "logged_time", f"{mins}m")
+        return int(cur.lastrowid)
+
+    def list_time_logs(self, task_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM task_time_logs WHERE task_id = ? ORDER BY id DESC",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def time_summary(self, task_id: int) -> dict[str, Any]:
+        total_row = self._conn.execute(
+            "SELECT COALESCE(SUM(minutes_spent),0) AS total_minutes FROM task_time_logs WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        by_user_rows = self._conn.execute(
+            """
+            SELECT actor_email, SUM(minutes_spent) AS total_minutes
+            FROM task_time_logs
+            WHERE task_id = ?
+            GROUP BY actor_email
+            ORDER BY total_minutes DESC, actor_email ASC
+            """,
+            (task_id,),
+        ).fetchall()
+        return {
+            "total_minutes": int(total_row["total_minutes"]) if total_row else 0,
+            "by_user": [
+                {"actor_email": str(r["actor_email"] or ""), "total_minutes": int(r["total_minutes"] or 0)}
+                for r in by_user_rows
+            ],
+        }
+
     # ── Reminders ─────────────────────────────────────────────────────────────
 
     def add_reminder(self, task_id: int, remind_at: str) -> int:

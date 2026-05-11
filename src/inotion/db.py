@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 def _now_iso() -> str:
@@ -144,6 +144,15 @@ def init_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS task_time_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            actor_email TEXT NOT NULL,
+            minutes_spent INTEGER NOT NULL CHECK (minutes_spent > 0),
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS otp_challenges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             phone TEXT NOT NULL,
@@ -263,6 +272,14 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
             detail TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS task_time_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            actor_email TEXT NOT NULL,
+            minutes_spent INTEGER NOT NULL CHECK (minutes_spent > 0),
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone);
         """
     )
@@ -319,6 +336,8 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         CREATE INDEX IF NOT EXISTS idx_reminders_remind_at ON reminders(remind_at, sent);
         CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id);
         CREATE INDEX IF NOT EXISTS idx_task_activity_task ON task_activity(task_id);
+        CREATE INDEX IF NOT EXISTS idx_task_time_logs_task ON task_time_logs(task_id);
+        CREATE INDEX IF NOT EXISTS idx_task_time_logs_actor ON task_time_logs(actor_email);
         CREATE INDEX IF NOT EXISTS idx_agent_messages_board ON agent_messages(board_id, owner_email);
         CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id);
         """

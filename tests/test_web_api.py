@@ -79,3 +79,22 @@ def test_user_settings_default_auth_off(tmp_path: Path, monkeypatch: pytest.Monk
         "/api/user/settings", json={"ai_provider": "openai"}
     )
     assert bad.status_code == 400
+
+
+def test_time_log_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    c = _client(tmp_path, monkeypatch)
+    boards = c.get("/api/task-boards").json()
+    bid = boards[0]["id"]
+    created = c.post(f"/api/task-boards/{bid}/tasks", json={"title": "Timer task"})
+    assert created.status_code == 200
+    tid = created.json()["id"]
+    log = c.post(
+        f"/api/task-boards/{bid}/tasks/{tid}/time-logs",
+        json={"minutes_spent": 25, "note": "focus session"},
+    )
+    assert log.status_code == 200
+    listed = c.get(f"/api/task-boards/{bid}/tasks/{tid}/time-logs")
+    assert listed.status_code == 200
+    data = listed.json()
+    assert data["summary"]["total_minutes"] == 25
+    assert len(data["items"]) == 1
