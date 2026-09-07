@@ -83,12 +83,14 @@ function showAuthGate() {
 function showApp() {
   el("auth-gate").classList.add("hidden");
   el("app").classList.remove("hidden");
+  renderGreeting("");
   fetch("/api/auth/me").then(r => r.json()).then(d => {
     if (d.logged_in) {
       const badge = el("user-badge");
       badge.textContent = d.name || d.phone || d.email || "";
       badge.classList.remove("hidden");
       el("logout-link").classList.remove("hidden");
+      renderGreeting(d.name || "");
     }
   }).catch(() => {});
   if (Notification.permission === "default") Notification.requestPermission();
@@ -160,6 +162,26 @@ function openUserSettings() {
 
 function closeUserSettings() {
   el("user-settings-modal").classList.add("hidden");
+}
+
+function toggleFilterBar() {
+  const bar = el("filter-bar");
+  if (!bar) return;
+  bar.classList.toggle("filters-open");
+  const btn = el("filter-toggle");
+  if (btn) btn.textContent = bar.classList.contains("filters-open") ? "🔍 بستن فیلترها" : "🔍 فیلتر و جستجو";
+}
+
+let mobileKanbanTab = "todo";
+
+function setMobileKanbanTab(status) {
+  mobileKanbanTab = status;
+  document.querySelectorAll(".mktab").forEach(b => {
+    b.classList.toggle("active", b.dataset.status === status);
+  });
+  document.querySelectorAll(".kanban-col").forEach(col => {
+    col.classList.toggle("is-mobile-active", col.dataset.status === status);
+  });
 }
 
 async function applyAiSettings() {
@@ -284,6 +306,65 @@ async function loadInboxDropdown() {
       document.removeEventListener("click", handler);
     }
   }), 0);
+}
+
+// ── Greeting hero & week strip ────────────────────────────────────────────────
+function renderGreeting(name) {
+  const title = el("greeting-title");
+  if (!title) return;
+  const h = new Date().getHours();
+  let g = "سلام";
+  if (h >= 5 && h < 12) g = "صبح بخیر";
+  else if (h >= 12 && h < 15) g = "ظهر بخیر";
+  else if (h >= 15 && h < 19) g = "عصر بخیر";
+  else if (h >= 19 || h < 5) g = "شب بخیر";
+  title.textContent = name ? `${g}، ${name} 👋` : `${g} 👋`;
+  const dateEl = el("greeting-date");
+  if (dateEl) {
+    dateEl.textContent = new Date().toLocaleDateString("fa-IR", { dateStyle: "full" });
+  }
+}
+
+const WEEK_DAY_NAMES = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
+
+function renderWeekStrip(tasks) {
+  const strip = el("week-strip");
+  if (!strip) return;
+  const now = new Date();
+  // Persian week starts on Saturday (JS getDay: 6 = Saturday)
+  const offsetToSaturday = (now.getDay() + 1) % 7;
+  const saturday = new Date(now);
+  saturday.setDate(now.getDate() - offsetToSaturday);
+  const counts = {};
+  (tasks || []).forEach(t => {
+    if (t.due_at) {
+      const d = t.due_at.slice(0, 10);
+      counts[d] = (counts[d] || 0) + 1;
+    }
+  });
+  const todayStr = now.toISOString().slice(0, 10);
+  let html = "";
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(saturday);
+    d.setDate(saturday.getDate() + i);
+    const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const isToday = ds === todayStr;
+    const faNum = d.toLocaleDateString("fa-IR", { day: "numeric" });
+    const c = counts[ds] || 0;
+    html += `<button type="button" class="week-day${isToday ? " today" : ""}" onclick="filterByDay('${ds}')" title="نمایش تسک‌های ${WEEK_DAY_NAMES[i]}">
+      <span class="week-day-name">${WEEK_DAY_NAMES[i]}</span>
+      <span class="week-day-num">${faNum}</span>
+      <span class="week-day-count">${c ? c + " تسک" : "—"}</span>
+    </button>`;
+  }
+  strip.innerHTML = html;
+}
+
+function filterByDay(ds) {
+  el("filter-due-after").value = ds;
+  el("filter-due-before").value = ds;
+  currentView = "list";
+  applyFilters();
 }
 
 // ── Stats Widget ──────────────────────────────────────────────────────────────
@@ -506,7 +587,8 @@ async function sendOtp() {
 async function verifyOtp() {
   const phone = el("sms-phone").value.trim();
   const code = el("sms-otp").value.trim();
-  const res = await apiFetch("/api/auth/sms/verify", "POST", { phone, code });
+  const name = el("sms-name") ? el("sms-name").value.trim() : "";
+  const res = await apiFetch("/api/auth/sms/verify", "POST", { phone, code, name: name || null });
   if (res.ok) { window.location.reload(); }
   else {
     const d = await res.json().catch(() => ({}));
@@ -565,15 +647,208 @@ async function loadBoards() {
   }
 }
 
+function boardDisplayName(b) {
+  const ownerLabel = (b.owner_name || b.owner_email || "").trim();
+  const shared = b.is_owner === 0 || b.is_owner === false;
+  if (shared && ownerLabel) return `${b.title} · ${ownerLabel}`;
+  if (ownerLabel) return `${b.title} · ${ownerLabel}`;
+  return b.title || `برد #${b.id}`;
+}
+
 function renderBoardSelect() {
   const sel = el("board-select");
-  sel.innerHTML = boards.map(b => `<option value="${b.id}">${b.title}</option>`).join("");
+  if (sel) {
+    sel.innerHTML = boards.map(b => {
+      const shared = b.is_owner === 0 || b.is_owner === false;
+      const mark = shared ? " 👁" : "";
+      return `<option value="${b.id}">${escHtml(boardDisplayName(b))}${mark}</option>`;
+    }).join("");
+    if (currentBoardId) sel.value = String(currentBoardId);
+  }
+  syncMobileBoardLabel();
+}
+
+function syncMobileBoardLabel() {
+  const label = el("mobile-board-label");
+  if (!label) return;
+  const b = boards.find(x => Number(x.id) === Number(currentBoardId));
+  label.textContent = b ? boardDisplayName(b) : "انتخاب برد";
+}
+
+function openMobileBoardPicker() {
+  const list = el("mobile-board-list");
+  const sheet = el("mobile-board-sheet");
+  if (!list || !sheet) return;
+  if (!boards.length) {
+    list.innerHTML = `<div class="mobile-board-empty">بردی نیست</div>`;
+  } else {
+    list.innerHTML = boards.map(b => {
+      const shared = b.is_owner === 0 || b.is_owner === false;
+      const active = Number(b.id) === Number(currentBoardId);
+      const meta = shared ? "مشترک · ویرایشگر/بیننده" : "برد من";
+      const count = typeof b.task_count === "number" ? `${b.task_count} تسک` : "";
+      return `<button type="button" class="mobile-board-item ${active ? "active" : ""}"
+        onclick="pickMobileBoard(${b.id})">
+        <div>
+          <strong>${escHtml(boardDisplayName(b))}</strong>
+          <div class="mobile-board-meta">${escHtml(meta)}${count ? " · " + count : ""}</div>
+        </div>
+        <span>${active ? "✓" : ""}</span>
+      </button>`;
+    }).join("");
+  }
+  sheet.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+}
+
+function closeMobileBoardPicker() {
+  const sheet = el("mobile-board-sheet");
+  if (sheet) sheet.classList.add("hidden");
+  document.body.style.overflow = "";
+}
+
+async function pickMobileBoard(id) {
+  closeMobileBoardPicker();
+  const sel = el("board-select");
+  if (sel) sel.value = String(id);
+  await onBoardChange(id);
+}
+
+// ── Board sharing ─────────────────────────────────────────────────────────────
+let shareSuggestItems = [];
+let shareSuggestTimer = null;
+
+async function openShareBoardModal() {
+  if (!currentBoardId) { toast("اول یک برد انتخاب کن", "error"); return; }
+  const b = boards.find(x => x.id === currentBoardId);
+  el("share-board-title").textContent = b ? `برد: ${b.title}` : `برد #${currentBoardId}`;
+  el("share-user-identity").value = "";
+  el("share-user-display").value = "";
+  el("share-user-suggest").classList.add("hidden");
+  el("share-board-modal").classList.remove("hidden");
+  await refreshShareMembers();
+}
+
+function closeShareBoardModal() {
+  el("share-board-modal").classList.add("hidden");
+}
+
+async function refreshShareMembers() {
+  const box = el("share-members-list");
+  box.innerHTML = "<div class='assignee-suggest-empty'>در حال بارگذاری...</div>";
+  const res = await fetch(`/api/task-boards/${currentBoardId}/members`);
+  if (!res.ok) {
+    box.innerHTML = "<div class='assignee-suggest-empty'>خطا در دریافت اعضا</div>";
+    return;
+  }
+  const members = await res.json();
+  if (!members.length) {
+    box.innerHTML = "<div class='assignee-suggest-empty'>هنوز عضوی ندارد</div>";
+    return;
+  }
+  // resolve names
+  const named = await fetch(`/api/users/search?q=&limit=50`).then(r => r.ok ? r.json() : []).catch(() => []);
+  const byId = Object.fromEntries(named.map(u => [(u.identity || u.email || "").toLowerCase(), u]));
+  box.innerHTML = members.map(m => {
+    const id = (m.user_email || "").toLowerCase();
+    const u = byId[id];
+    const name = u?.name || id;
+    const role = m.role === "owner" ? "مالک" : (m.role === "editor" ? "ویرایشگر" : "بیننده");
+    return `<div class="share-member-row">
+      <div><strong>${escHtml(name)}</strong><div class="assignee-suggest-meta">${escHtml(id)}</div></div>
+      <span class="status-badge status-todo">${escHtml(role)}</span>
+    </div>`;
+  }).join("");
+}
+
+function openShareUserSuggest() {
+  searchUsersForShare(el("share-user-display").value || "");
+}
+
+async function searchUsersForShare(query) {
+  if (shareSuggestTimer) clearTimeout(shareSuggestTimer);
+  shareSuggestTimer = setTimeout(async () => {
+    const res = await fetch(`/api/users/search?q=${encodeURIComponent((query || "").trim())}&limit=20`);
+    if (!res.ok) return;
+    shareSuggestItems = await res.json();
+    const box = el("share-user-suggest");
+    if (!shareSuggestItems.length) {
+      box.innerHTML = `<div class="assignee-suggest-empty">کاربری پیدا نشد</div>`;
+      box.classList.remove("hidden");
+      return;
+    }
+    box.innerHTML = shareSuggestItems.map((u, i) => {
+      const identity = u.identity || u.email || u.phone || "";
+      return `<button type="button" class="assignee-suggest-item"
+        onmousedown="event.preventDefault(); pickShareUser(${i})">
+        <span class="assignee-suggest-name">${escHtml(u.name || "بدون نام")}</span>
+        <span class="assignee-suggest-meta">${escHtml(identity)}</span>
+      </button>`;
+    }).join("");
+    box.classList.remove("hidden");
+  }, 180);
+}
+
+function pickShareUser(idx) {
+  const u = shareSuggestItems[idx];
+  if (!u) return;
+  const identity = u.identity || u.email || u.phone || "";
+  el("share-user-identity").value = identity;
+  el("share-user-display").value = `${u.name || ""} · ${identity}`.trim();
+  el("share-user-suggest").classList.add("hidden");
+}
+
+async function shareCurrentBoard() {
+  const user = el("share-user-identity").value.trim();
+  const role = el("share-role-input").value || "editor";
+  if (!user) {
+    toast("یک عضو از لیست انتخاب کن", "error");
+    return;
+  }
+  const res = await apiFetch(`/api/task-boards/${currentBoardId}/share`, "POST", { user, role });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    toast(err.detail || "خطا در اشتراک‌گذاری", "error");
+    return;
+  }
+  toast("عضو به برد اضافه شد");
+  el("share-user-identity").value = "";
+  el("share-user-display").value = "";
+  await refreshShareMembers();
+  await loadBoards();
 }
 
 async function onBoardChange(val) {
-  currentBoardId = parseInt(val);
+  currentBoardId = parseInt(val, 10);
+  syncMobileBoardLabel();
+  const sel = el("board-select");
+  if (sel && String(sel.value) !== String(currentBoardId)) sel.value = String(currentBoardId);
   await loadTagsForFilter();
   await switchView(currentView);
+}
+
+async function deleteCurrentBoard() {
+  if (!currentBoardId) { toast("بردی انتخاب نشده", "error"); return; }
+  const b = boards.find(x => x.id === currentBoardId);
+  if (b && (b.is_owner === 0 || b.is_owner === false)) {
+    toast("فقط مالک برد می‌تواند آن را حذف کند", "error");
+    return;
+  }
+  const title = b ? b.title : `#${currentBoardId}`;
+  const n = b && typeof b.task_count === "number" ? b.task_count : null;
+  const warn = n != null
+    ? `برد «${title}» با ${n} تسک برای همیشه حذف می‌شود. مطمئنی؟`
+    : `برد «${title}» و همهٔ تسک‌هایش حذف می‌شوند. مطمئنی؟`;
+  if (!confirm(warn)) return;
+  const res = await apiFetch(`/api/task-boards/${currentBoardId}`, "DELETE");
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    toast(err.detail || "حذف برد ناموفق بود", "error");
+    return;
+  }
+  toast("برد حذف شد");
+  currentBoardId = null;
+  await loadBoards();
 }
 
 async function loadTagsForFilter() {
@@ -612,10 +887,20 @@ function templateLabel(tpl) {
 }
 
 // ── Views ─────────────────────────────────────────────────────────────────────
+const VIEW_TITLES = {
+  board: "📋 برد", inbox: "📥 ورودی", today: "☀️ امروز", upcoming: "📅 آینده",
+  list: "📄 لیست", calendar: "🗓️ تقویم", mine: "👤 وظایف من",
+};
+
 async function switchView(view) {
   currentView = view;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  document.querySelectorAll(".bnav-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.view === view);
+  });
   document.querySelectorAll(".view-section").forEach(s => s.classList.add("hidden"));
+  const hvt = el("header-view-title");
+  if (hvt) hvt.textContent = VIEW_TITLES[view] || "";
 
   let tasks = [];
   if (view === "board") {
@@ -742,6 +1027,8 @@ function renderKanban(tasks) {
   for (const [status, list] of Object.entries(cols)) {
     const container = el(`col-${status}`);
     el(`count-${status}`).textContent = list.length;
+    const mcount = el(`mcount-${status}`);
+    if (mcount) mcount.textContent = list.length;
     container.innerHTML = list.sort((a, b) => a.position - b.position)
       .map(t => renderKanbanCard(t)).join("");
     sortableInstances.push(Sortable.create(container, {
@@ -750,6 +1037,8 @@ function renderKanban(tasks) {
       onEnd: onKanbanDragEnd,
     }));
   }
+  setMobileKanbanTab(mobileKanbanTab || "todo");
+  renderWeekStrip(tasks);
 }
 
 function renderKanbanCard(t) {
@@ -865,7 +1154,7 @@ function showNewTaskModal() {
   el("task-due-input").value = "";
   el("task-tags-input").value = "";
   el("task-body-input").value = "";
-  el("task-assignee-input").value = "";
+  setAssigneePicker("", "");
   el("task-recurrence-input").value = "";
   el("task-reminder-input").value = "";
   el("delete-task-btn").classList.add("hidden");
@@ -910,7 +1199,7 @@ async function openTask(taskId, boardId = null) {
   el("task-due-input").value = t.due_at ? t.due_at.slice(0, 10) : "";
   el("task-tags-input").value = t.tags || "";
   el("task-body-input").value = t.body || "";
-  el("task-assignee-input").value = t.assignee_email || "";
+  await hydrateAssigneePicker(t.assignee_email || "");
   el("task-recurrence-input").value = t.recurrence || "";
   el("delete-task-btn").classList.remove("hidden");
   el("comment-section").classList.remove("hidden");
@@ -934,25 +1223,135 @@ function closeTaskModal() {
 function modalBgClick(e) { if (e.target === el("task-modal")) closeTaskModal(); }
 
 let userSuggestTimer = null;
+let assigneeSuggestItems = [];
+let assigneeSuggestIndex = -1;
+let assigneeBlurTimer = null;
+
+function setAssigneePicker(identity, label) {
+  el("task-assignee-input").value = identity || "";
+  el("task-assignee-display").value = label || identity || "";
+  hideAssigneeSuggest();
+}
+
+async function hydrateAssigneePicker(identity) {
+  const id = (identity || "").trim();
+  if (!id) { setAssigneePicker("", ""); return; }
+  try {
+    const res = await fetch(`/api/users/search?q=${encodeURIComponent(id)}&limit=20`);
+    if (res.ok) {
+      const users = await res.json();
+      const match = users.find(u => (u.identity || u.email || u.phone) === id);
+      if (match && match.name) {
+        setAssigneePicker(id, `${match.name} · ${id}`);
+        return;
+      }
+    }
+  } catch { /* ignore */ }
+  setAssigneePicker(id, id);
+}
+
+function openAssigneeSuggest() {
+  searchUsersForAssign(el("task-assignee-display").value || "");
+}
+
+function hideAssigneeSuggest() {
+  el("assignee-suggest").classList.add("hidden");
+  assigneeSuggestIndex = -1;
+}
+
+function hideAssigneeSuggestSoon() {
+  if (assigneeBlurTimer) clearTimeout(assigneeBlurTimer);
+  assigneeBlurTimer = setTimeout(hideAssigneeSuggest, 180);
+}
+
+function renderAssigneeSuggest(users) {
+  const box = el("assignee-suggest");
+  assigneeSuggestItems = users || [];
+  assigneeSuggestIndex = -1;
+  if (!assigneeSuggestItems.length) {
+    box.innerHTML = `<div class="assignee-suggest-empty">کاربری با نام پیدا نشد</div>`;
+    box.classList.remove("hidden");
+    return;
+  }
+  box.innerHTML = assigneeSuggestItems.map((u, i) => {
+    const identity = u.identity || u.email || u.phone || "";
+    const name = u.name || "بدون نام";
+    return `<button type="button" class="assignee-suggest-item" data-idx="${i}"
+      onmousedown="event.preventDefault(); pickAssignee(${i})">
+      <span class="assignee-suggest-name">${escHtml(name)}</span>
+      <span class="assignee-suggest-meta">${escHtml(identity)}${u.username ? " · @" + escHtml(u.username) : ""}</span>
+    </button>`;
+  }).join("");
+  box.classList.remove("hidden");
+}
+
+function pickAssignee(idx) {
+  const u = assigneeSuggestItems[idx];
+  if (!u) return;
+  const identity = u.identity || u.email || u.phone || "";
+  const name = (u.name || "").trim();
+  if (!name) {
+    toast("این کاربر نام ندارد؛ اول برایش نام تعریف کنید", "error");
+    return;
+  }
+  setAssigneePicker(identity, `${name} · ${identity}`);
+}
+
+function assigneeKeydown(e) {
+  const box = el("assignee-suggest");
+  if (box.classList.contains("hidden") || !assigneeSuggestItems.length) return;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    assigneeSuggestIndex = Math.min(assigneeSuggestItems.length - 1, assigneeSuggestIndex + 1);
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    assigneeSuggestIndex = Math.max(0, assigneeSuggestIndex - 1);
+  } else if (e.key === "Enter") {
+    if (assigneeSuggestIndex >= 0) {
+      e.preventDefault();
+      pickAssignee(assigneeSuggestIndex);
+    }
+    return;
+  } else if (e.key === "Escape") {
+    hideAssigneeSuggest();
+    return;
+  } else {
+    return;
+  }
+  [...box.querySelectorAll(".assignee-suggest-item")].forEach((node, i) => {
+    node.classList.toggle("active", i === assigneeSuggestIndex);
+  });
+}
+
 async function searchUsersForAssign(query) {
   if (userSuggestTimer) clearTimeout(userSuggestTimer);
+  // typing clears previously selected identity until a suggestion is picked
+  const display = (query || "").trim();
+  const currentId = el("task-assignee-input").value;
+  if (!display) {
+    el("task-assignee-input").value = "";
+  } else if (currentId && !display.includes(currentId) && display !== currentId) {
+    el("task-assignee-input").value = "";
+  }
   userSuggestTimer = setTimeout(async () => {
-    const q = (query || "").trim();
-    if (q.length < 2) return;
-    const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}&limit=12`);
+    const q = display;
+    const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}&limit=20`);
     if (!res.ok) return;
     const users = await res.json();
-    const dl = el("user-suggestions");
-    dl.innerHTML = users.map(u => {
-      const label = u.username ? `${u.username} · ${u.email}` : (u.email || u.phone || "");
-      return `<option value="${u.email || u.phone || ''}">${label}</option>`;
-    }).join("");
-  }, 250);
+    renderAssigneeSuggest(users);
+  }, 180);
 }
 
 async function saveTask() {
   const title = el("task-title-input").value.trim();
   if (!title) { toast("عنوان تسک نمی‌تواند خالی باشد", "error"); return; }
+  const assigneeIdentity = el("task-assignee-input").value.trim();
+  const assigneeDisplay = el("task-assignee-display").value.trim();
+  if (assigneeDisplay && !assigneeIdentity) {
+    toast("مسئول را از لیست پیشنهادها انتخاب کنید (باید نام داشته باشد)", "error");
+    openAssigneeSuggest();
+    return;
+  }
   const payload = {
     title,
     body: el("task-body-input").value,
@@ -960,7 +1359,7 @@ async function saveTask() {
     priority: el("task-priority-input").value,
     due_at: el("task-due-input").value || null,
     tags: el("task-tags-input").value.split(",").map(t => t.trim()).filter(Boolean),
-    assignee_email: el("task-assignee-input").value.trim() || null,
+    assignee_email: assigneeIdentity || null,
     recurrence: el("task-recurrence-input").value || null,
   };
   if (editingTaskId) {
@@ -1183,7 +1582,11 @@ async function pollReminders() {
 function toggleAgent() {
   agentVisible = !agentVisible;
   el("agent-sidebar").classList.toggle("hidden", !agentVisible);
-  el("agent-toggle-btn").textContent = agentVisible ? "✕ Agent" : "🤖 Agent";
+  const tbtn = el("agent-toggle-btn");
+  if (tbtn) tbtn.textContent = agentVisible ? "✕" : "🤖";
+  document.querySelectorAll('.bnav-btn[data-view="agent"]').forEach(b => {
+    b.classList.toggle("active", agentVisible);
+  });
 }
 
 function agentKeydown(e) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAgentMessage(); } }
@@ -1277,12 +1680,23 @@ function stopRecording() {
     toast("در حال تبدیل صدا به متن...", "info");
     try {
       const res = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
-      if (!res.ok) throw new Error("server error");
+      if (!res.ok) {
+        let detail = "server error";
+        try {
+          const err = await res.json();
+          detail = err.detail || detail;
+        } catch { /* ignore */ }
+        throw new Error(detail);
+      }
       const data = await res.json();
       if (data.text) {
         el("agent-input").value = data.text;
         el("agent-input").focus();
-        toast("صدا به متن تبدیل شد");
+        toast("صدا به متن تبدیل شد — در حال ارسال به Agent...");
+        // Auto-send so voice → task creation is one gesture
+        await sendAgentMessage();
+      } else {
+        toast("متنی از صدا تشخیص داده نشد", "error");
       }
     } catch (e) {
       toast("خطا در تبدیل صدا: " + e.message, "error");
