@@ -18,21 +18,31 @@ from pathlib import Path
 async def transcribe_audio(audio_bytes: bytes, filename: str = "voice.webm") -> str:
     """
     Transcribe audio bytes to Persian text.
-    Tries Groq first (better Persian accuracy), falls back to OpenAI Whisper.
-    Raises RuntimeError if neither API key is configured.
+    Tries Groq first (better Persian accuracy), falls back to OpenAI Whisper
+    when Groq is missing or fails (e.g. 403 / network).
+    Raises RuntimeError if neither API key is configured / usable.
     """
+    import logging
+
+    logger = logging.getLogger(__name__)
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
 
     if groq_key:
-        return await _transcribe_groq(audio_bytes, filename, groq_key)
-    elif openai_key:
+        try:
+            return await _transcribe_groq(audio_bytes, filename, groq_key)
+        except Exception as exc:  # noqa: BLE001
+            if not openai_key:
+                raise
+            logger.warning("Groq transcription failed (%s); falling back to OpenAI Whisper", exc)
+
+    if openai_key:
         return await _transcribe_openai(audio_bytes, filename, openai_key)
-    else:
-        raise RuntimeError(
-            "No transcription API key set. "
-            "Set GROQ_API_KEY (recommended) or OPENAI_API_KEY."
-        )
+
+    raise RuntimeError(
+        "No transcription API key set. "
+        "Set GROQ_API_KEY (recommended) or OPENAI_API_KEY."
+    )
 
 
 async def _transcribe_groq(audio_bytes: bytes, filename: str, api_key: str) -> str:

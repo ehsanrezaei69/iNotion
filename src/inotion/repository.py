@@ -183,16 +183,32 @@ class Repository:
 
     def list_kanban_boards(self) -> list[dict[str, Any]]:
         owner = self._owner_insert_value()
+        owner_name_sql = """
+                  COALESCE(
+                    NULLIF(TRIM(u.name), ''),
+                    NULLIF(TRIM(b.owner_email), ''),
+                    '—'
+                  ) AS owner_name
+        """
+        owner_join_sql = """
+                LEFT JOIN users u ON (
+                  LOWER(u.email) = LOWER(b.owner_email)
+                  OR (u.phone IS NOT NULL AND u.phone = b.owner_email)
+                  OR (u.alt_email IS NOT NULL AND LOWER(u.alt_email) = LOWER(b.owner_email))
+                )
+        """
         if self._owner:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT b.id, b.title, b.position, b.created_at, b.updated_at,
                   b.owner_email,
+                  {owner_name_sql},
                   CASE WHEN b.owner_email = ? THEN 1 ELSE 0 END AS is_owner,
                   CASE WHEN b.owner_email = ? THEN 'owner' ELSE IFNULL(bm.role, 'viewer') END AS role,
                   (SELECT COUNT(*) FROM tasks t WHERE t.board_id = b.id) AS task_count
                 FROM boards b
                 LEFT JOIN board_members bm ON bm.board_id = b.id AND bm.user_email = ?
+                {owner_join_sql}
                 WHERE b.owner_email = ? OR bm.user_email = ?
                 ORDER BY b.position ASC, b.id ASC
                 """,
@@ -200,13 +216,15 @@ class Repository:
             ).fetchall()
         else:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT b.id, b.title, b.position, b.created_at, b.updated_at,
                   b.owner_email,
+                  {owner_name_sql},
                   1 AS is_owner,
                   'owner' AS role,
                   (SELECT COUNT(*) FROM tasks t WHERE t.board_id = b.id) AS task_count
                 FROM boards b
+                {owner_join_sql}
                 ORDER BY b.owner_email COLLATE NOCASE, b.position ASC, b.id ASC
                 """
             ).fetchall()
@@ -228,9 +246,21 @@ class Repository:
         self._conn.commit()
         return int(cur.lastrowid)
 
+    def is_board_owner(self, board_id: int) -> bool:
+        """True only if current user owns the board (not merely shared)."""
+        bid = int(board_id)
+        if not self._owner:
+            return self.board_exists(bid)
+        row = self._conn.execute(
+            "SELECT 1 FROM boards WHERE id = ? AND owner_email = ?",
+            (bid, self._owner),
+        ).fetchone()
+        return row is not None
+
     def delete_kanban_board(self, board_id: int) -> bool:
         bid = int(board_id)
-        if not self.board_owned(bid):
+        # Shared viewers/editors must not delete someone else's board.
+        if not self.is_board_owner(bid):
             return False
         row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (bid,)).fetchone()
         if not row:
@@ -240,7 +270,9 @@ class Repository:
             "SELECT COUNT(*) AS c FROM boards WHERE owner_email = ?", (owner_key,)
         ).fetchone()
         if int(cnt["c"]) <= 1:
-            raise ValueError("cannot delete the last board")
+            raise ValueError("نمی‌توان آخرین برد را حذف کرد")
+        self._conn.execute("DELETE FROM board_members WHERE board_id = ?", (bid,))
+        self._conn.execute("DELETE FROM agent_messages WHERE board_id = ?", (bid,))
         self._conn.execute("DELETE FROM tasks WHERE board_id = ?", (bid,))
         self._conn.execute("DELETE FROM boards WHERE id = ?", (bid,))
         self._conn.commit()
@@ -292,6 +324,8 @@ class Repository:
             )
         self._conn.commit()
         self.add_activity(tid, actor_email or owner, "created", f"تسک «{title}» ایجاد شد")
+        if assignee_email:
+            self.ensure_board_member(bid, assignee_email.strip().lower(), role="editor")
         return tid
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
@@ -689,6 +723,14 @@ class Repository:
         if ok and changes:
             actor = actor_email or self._owner or ""
             self.add_activity(task_id, actor, "updated", " | ".join(changes))
+
+        # Assignee must see the board where the task lives.
+        if ok and assignee_email is not None:
+            normalized_assignee = assignee_email.strip().lower() if assignee_email else None
+            if normalized_assignee and old:
+                bid = int(old["board_id"]) if old.get("board_id") else None
+                if bid:
+                    self.ensure_board_member(bid, normalized_assignee, role="editor")
         return ok
 
     def _spawn_recurrence(self, task: dict[str, Any]) -> None:
@@ -1080,6 +1122,122 @@ class Repository:
         ).fetchone()
         return dict(row) if row else None
 
+    def get_user_by_login(self, login: str) -> dict[str, Any] | None:
+        """Resolve login by primary email, phone, or linked alt_email."""
+        key = (login or "").strip().lower()
+        if not key:
+            return None
+        row = self._conn.execute(
+            """
+            SELECT * FROM users
+            WHERE LOWER(email) = ?
+               OR (phone IS NOT NULL AND phone = ?)
+               OR (alt_email IS NOT NULL AND LOWER(alt_email) = ?)
+            LIMIT 1
+            """,
+            (key, key, key),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def merge_user_into(self, source_email: str, target_email: str) -> dict[str, Any]:
+        """Merge source account into target. Target email remains the canonical identity.
+
+        Transfers boards/tasks/memberships/activity, copies password/username/alt_email
+        onto target, then deletes the source user row.
+        """
+        src = (source_email or "").strip().lower()
+        dst = (target_email or "").strip().lower()
+        if not src or not dst or src == dst:
+            raise ValueError("invalid merge identities")
+        source = self.get_user_by_email(src)
+        target = self.get_user_by_email(dst)
+        if not source:
+            raise ValueError(f"source user not found: {src}")
+        if not target:
+            raise ValueError(f"target user not found: {dst}")
+
+        # board_members: drop source rows that would collide, then rename the rest
+        bm_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(board_members)").fetchall()}
+        if "user_email" in bm_cols:
+            self._conn.execute(
+                """
+                DELETE FROM board_members
+                WHERE LOWER(user_email) = ?
+                  AND board_id IN (
+                    SELECT board_id FROM board_members WHERE LOWER(user_email) = ?
+                  )
+                """,
+                (src, dst),
+            )
+            self._conn.execute(
+                "UPDATE board_members SET user_email = ? WHERE LOWER(user_email) = ?",
+                (dst, src),
+            )
+
+        # Rewrite ownership / identity refs
+        for table, col in (
+            ("boards", "owner_email"),
+            ("tasks", "owner_email"),
+            ("tasks", "assignee_email"),
+            ("agent_messages", "owner_email"),
+            ("task_activity", "actor_email"),
+            ("task_comments", "author_email"),
+            ("task_time_logs", "actor_email"),
+        ):
+            cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                continue
+            self._conn.execute(
+                f"UPDATE {table} SET {col} = ? WHERE LOWER(IFNULL({col}, '')) = ?",
+                (dst, src),
+            )
+
+        # Drop self-memberships on boards the target now owns
+        self._conn.execute(
+            """
+            DELETE FROM board_members
+            WHERE LOWER(user_email) = ?
+              AND board_id IN (SELECT id FROM boards WHERE LOWER(owner_email) = ?)
+            """,
+            (dst, dst),
+        )
+
+        # Prefer keeping a real email as alt_email when merging email → phone
+        alt = src if "@" in src else (source.get("alt_email") or None)
+        if alt and alt == dst:
+            alt = None
+        name = (target.get("name") or "").strip() or (source.get("name") or "").strip() or None
+        username = target.get("username") or source.get("username")
+        pw = target.get("password_hash") or source.get("password_hash")
+        now = _utc_now_iso()
+        # Free unique fields on source before copying onto target.
+        self._conn.execute(
+            "UPDATE users SET username = NULL, alt_email = NULL, updated_at = ? WHERE LOWER(email) = ?",
+            (now, src),
+        )
+        self._conn.execute(
+            """
+            UPDATE users SET
+              alt_email = COALESCE(?, alt_email),
+              username = COALESCE(?, username),
+              password_hash = COALESCE(?, password_hash),
+              name = COALESCE(?, name),
+              updated_at = ?
+            WHERE LOWER(email) = ?
+            """,
+            (alt, username, pw, name, now, dst),
+        )
+        self._conn.execute("DELETE FROM users WHERE LOWER(email) = ?", (src,))
+        self._conn.commit()
+        merged = self.get_user_by_email(dst)
+        return {
+            "ok": True,
+            "canonical": dst,
+            "alt_email": (merged or {}).get("alt_email"),
+            "phone": (merged or {}).get("phone"),
+            "name": (merged or {}).get("name"),
+        }
+
     def get_ai_provider(self) -> str:
         """Preferred LLM for the Agent: 'deepseek' (default) or 'openai'."""
         import os  # noqa: PLC0415
@@ -1116,18 +1274,34 @@ class Repository:
             return None
         return str(row["calendar_credentials_json"])
 
-    def upsert_user_phone(self, phone: str) -> None:
+    def upsert_user_phone(self, phone: str, *, name: str | None = None) -> None:
         now = _utc_now_iso()
         p = phone.strip()
         sub = f"sms:{p}"
+        name_norm = name.strip() if name and name.strip() else None
         row = self._conn.execute("SELECT id FROM users WHERE email = ?", (p,)).fetchone()
         if row is None:
             self._conn.execute(
-                "INSERT INTO users(google_sub, email, name, picture, calendar_credentials_json, created_at, updated_at, ai_provider) VALUES (?,?,NULL,NULL,NULL,?,?,'deepseek')",
-                (sub, p, now, now),
+                """
+                INSERT INTO users(
+                  google_sub, email, phone, name, picture, calendar_credentials_json,
+                  created_at, updated_at, ai_provider
+                ) VALUES (?,?,?,?,NULL,NULL,?,?,'deepseek')
+                """,
+                (sub, p, p, name_norm, now, now),
             )
         else:
-            self._conn.execute("UPDATE users SET google_sub=?, updated_at=? WHERE email=?", (sub, now, p))
+            self._conn.execute(
+                """
+                UPDATE users
+                SET google_sub=?,
+                    phone=COALESCE(phone, ?),
+                    name=COALESCE(?, name),
+                    updated_at=?
+                WHERE email=?
+                """,
+                (sub, p, name_norm, now, p),
+            )
         self._conn.commit()
 
     def upsert_user_email(
@@ -1143,7 +1317,10 @@ class Repository:
         sub = f"email:{em}"
         row = self._conn.execute("SELECT id FROM users WHERE email = ?", (em,)).fetchone()
         username_norm = username.strip().lower() if username else None
+        name_norm = name.strip() if name and name.strip() else None
         if row is None:
+            if not name_norm:
+                raise ValueError("name is required for new users")
             self._conn.execute(
                 """
                 INSERT INTO users(
@@ -1151,35 +1328,141 @@ class Repository:
                   calendar_credentials_json, created_at, updated_at, ai_provider
                 ) VALUES (?,?,?,NULL,?,?,NULL,NULL,?,?,'deepseek')
                 """,
-                (sub, em, username_norm, password_hash, name, now, now),
+                (sub, em, username_norm, password_hash, name_norm, now, now),
             )
         else:
             self._conn.execute(
                 "UPDATE users SET google_sub=?, username=COALESCE(?, username), password_hash=COALESCE(?, password_hash), name=COALESCE(?, name), updated_at=? WHERE email=?",
-                (sub, username_norm, password_hash, name, now, em),
+                (sub, username_norm, password_hash, name_norm, now, em),
             )
         self._conn.commit()
 
-    def list_users(self, q: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Search users by username, email or phone for assign/share pickers."""
-        term = f"%{q.strip().lower()}%"
-        rows = self._conn.execute(
+    def delete_user(self, email: str) -> bool:
+        """Remove a user account and board memberships. Boards/tasks they own are left intact."""
+        em = email.strip().lower()
+        if not em:
+            return False
+        cur = self._conn.execute("DELETE FROM board_members WHERE LOWER(user_email) = ?", (em,))
+        cur2 = self._conn.execute("DELETE FROM users WHERE LOWER(email) = ?", (em,))
+        # clear assignee on tasks pointing at this user
+        self._conn.execute(
+            "UPDATE tasks SET assignee_email = NULL WHERE LOWER(IFNULL(assignee_email,'')) = ?",
+            (em,),
+        )
+        self._conn.commit()
+        return (cur2.rowcount or 0) > 0 or (cur.rowcount or 0) > 0
+
+    def set_user_name(self, email: str, name: str) -> bool:
+        em = email.strip().lower()
+        name_norm = name.strip()
+        if not em or not name_norm:
+            return False
+        cur = self._conn.execute(
+            "UPDATE users SET name = ?, updated_at = ? WHERE LOWER(email) = ?",
+            (name_norm, _utc_now_iso(), em),
+        )
+        self._conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    def list_users(self, q: str = "", limit: int = 20, *, named_only: bool = True) -> list[dict[str, Any]]:
+        """Search users by name/username/email/phone for assign/share pickers.
+
+        By default only returns users that have a non-empty display name.
+        Empty query returns the first N named users (for dropdown on focus).
+        When searching by phone/email digits, unnamed users are included so they
+        can be found and named.
+        """
+        lim = max(1, min(50, int(limit)))
+        qn = q.strip().lower()
+        digits = "".join(ch for ch in qn if ch.isdigit())
+        identity_search = bool(qn) and ("@" in qn or len(digits) >= 4)
+        require_named = named_only and not identity_search
+        named_sql = "AND name IS NOT NULL AND trim(name) != ''" if require_named else ""
+        if not qn:
+            rows = self._conn.execute(
+                f"""
+                SELECT email, username, phone, alt_email, name
+                FROM users
+                WHERE 1=1 {named_sql}
+                ORDER BY name COLLATE NOCASE, email COLLATE NOCASE
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        else:
+            term = f"%{qn}%"
+            rows = self._conn.execute(
+                f"""
+                SELECT email, username, phone, alt_email, name
+                FROM users
+                WHERE (LOWER(email) LIKE ?
+                   OR (username IS NOT NULL AND LOWER(username) LIKE ?)
+                   OR (phone IS NOT NULL AND phone LIKE ?)
+                   OR (alt_email IS NOT NULL AND LOWER(alt_email) LIKE ?)
+                   OR (name IS NOT NULL AND LOWER(name) LIKE ?))
+                  {named_sql}
+                ORDER BY
+                  CASE WHEN name IS NULL OR trim(name) = '' THEN 1 ELSE 0 END,
+                  name COLLATE NOCASE,
+                  email COLLATE NOCASE
+                LIMIT ?
+                """,
+                (term, term, term, term, term, lim),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            identity = (d.get("email") or d.get("phone") or "").strip()
+            name = (d.get("name") or "").strip()
+            d["identity"] = identity
+            meta_bits = [x for x in (d.get("phone"), d.get("alt_email"), identity) if x]
+            # unique preserve order
+            seen: set[str] = set()
+            meta = " · ".join(x for x in meta_bits if not (x in seen or seen.add(x)))  # type: ignore[func-returns-value]
+            if name and meta:
+                d["label"] = f"{name} · {meta}"
+            elif name:
+                d["label"] = name
+            elif meta:
+                d["label"] = f"بدون نام · {meta}"
+            else:
+                d["label"] = ""
+            out.append(d)
+        return out
+
+    def ensure_board_member(self, board_id: int, user_email: str, role: str = "editor") -> None:
+        """Grant board access (used when assigning a task so assignee can open it)."""
+        bid = int(board_id)
+        target = (user_email or "").strip().lower()
+        if not target or role not in ("viewer", "editor"):
+            return
+        row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (bid,)).fetchone()
+        if not row:
+            return
+        owner = str(row["owner_email"] or "").strip().lower()
+        if target == owner:
+            return
+        # Prefer editor if already a member with weaker role.
+        existing = self._conn.execute(
+            "SELECT role FROM board_members WHERE board_id = ? AND user_email = ?",
+            (bid, target),
+        ).fetchone()
+        if existing and existing["role"] == "editor":
+            return
+        now = _utc_now_iso()
+        self._conn.execute(
             """
-            SELECT email, username, phone, name
-            FROM users
-            WHERE LOWER(email) LIKE ?
-               OR (username IS NOT NULL AND LOWER(username) LIKE ?)
-               OR (phone IS NOT NULL AND phone LIKE ?)
-               OR (name IS NOT NULL AND LOWER(name) LIKE ?)
-            ORDER BY
-              CASE WHEN username IS NULL OR trim(username) = '' THEN 1 ELSE 0 END,
-              username COLLATE NOCASE,
-              email COLLATE NOCASE
-            LIMIT ?
+            INSERT INTO board_members(board_id, user_email, role, created_at)
+            VALUES (?,?,?,?)
+            ON CONFLICT(board_id, user_email) DO UPDATE SET
+              role = CASE
+                WHEN board_members.role = 'editor' OR excluded.role = 'editor' THEN 'editor'
+                ELSE excluded.role
+              END
             """,
-            (term, term, term, term, max(1, min(50, int(limit)))),
-        ).fetchall()
-        return [dict(r) for r in rows]
+            (bid, target, role, now),
+        )
+        self._conn.commit()
 
     def share_board(self, board_id: int, user_email: str, role: str = "editor") -> None:
         if not self._owner:
@@ -1196,16 +1479,7 @@ class Repository:
             raise ValueError("only board owner can share")
         if target == owner:
             return
-        now = _utc_now_iso()
-        self._conn.execute(
-            """
-            INSERT INTO board_members(board_id, user_email, role, created_at)
-            VALUES (?,?,?,?)
-            ON CONFLICT(board_id, user_email) DO UPDATE SET role=excluded.role
-            """,
-            (bid, target, role, now),
-        )
-        self._conn.commit()
+        self.ensure_board_member(bid, target, role=role)
 
     def list_board_members(self, board_id: int) -> list[dict[str, Any]]:
         bid = int(board_id)

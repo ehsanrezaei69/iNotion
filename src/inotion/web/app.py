@@ -84,6 +84,11 @@ class BoardSharePayload(BaseModel):
     role: Literal["viewer", "editor"] = "editor"
 
 
+class UserSetNamePayload(BaseModel):
+    user: str = Field(..., min_length=3)
+    name: str = Field(..., min_length=1, max_length=120)
+
+
 class CommentPayload(BaseModel):
     body: str = Field(..., min_length=1)
 
@@ -189,7 +194,7 @@ def create_app() -> FastAPI:
         SessionMiddleware,
         secret_key=settings_web.session_secret(),
         session_cookie="inotion_session",
-        max_age=14 * 24 * 3600,
+        max_age=365 * 24 * 3600,  # 1 year
         same_site="lax",
         https_only=settings_web.cookie_secure(),
     )
@@ -242,19 +247,64 @@ def create_app() -> FastAPI:
 
     @app.post("/api/task-boards/{board_id}/share")
     def share_board(board_id: int, payload: BoardSharePayload, r: RepoDash) -> dict[str, bool]:
-        if "@" not in payload.user:
-            raise HTTPException(status_code=400, detail="use user email for sharing")
+        target = payload.user.strip().lower()
+        if not target:
+            raise HTTPException(status_code=400, detail="user required")
+        # Accept email or phone identity that already exists as a named user.
+        matches = r.list_users(q=target, limit=20, named_only=True)
+        identity = next(
+            (
+                (u.get("identity") or u.get("email") or "").strip().lower()
+                for u in matches
+                if (u.get("identity") or u.get("email") or "").strip().lower() == target
+            ),
+            None,
+        )
+        if not identity:
+            raise HTTPException(
+                status_code=400,
+                detail="user not found — pick a named team member (email or mobile)",
+            )
         try:
-            r.share_board(board_id, payload.user, payload.role)
+            r.share_board(board_id, identity, payload.role)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"ok": True}
 
     @app.get("/api/users/search")
-    def search_users(q: str, r: RepoDash, limit: int = 20) -> list[dict[str, Any]]:
-        if not q.strip():
-            return []
-        return r.list_users(q=q, limit=limit)
+    def search_users(r: RepoDash, q: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        # Empty q returns named users for assignee dropdown on focus.
+        return r.list_users(q=q, limit=limit, named_only=True)
+
+    @app.post("/api/users/set-name")
+    def set_user_display_name(payload: UserSetNamePayload, r: RepoDash) -> dict[str, Any]:
+        """Let a signed-in teammate set display name for a user (e.g. SMS signup without name)."""
+        target = payload.user.strip()
+        matches = r.list_users(q=target, limit=20, named_only=False)
+        identity = next(
+            (
+                (u.get("identity") or u.get("email") or u.get("phone") or "").strip()
+                for u in matches
+                if target.lower() in (
+                    (u.get("identity") or "").lower(),
+                    (u.get("email") or "").lower(),
+                    (u.get("phone") or "").lower(),
+                )
+                or target.lower() == (u.get("identity") or "").lower()
+            ),
+            None,
+        )
+        if not identity:
+            # direct phone/email even if not in fuzzy list
+            row = r.get_user_by_email(target)
+            if not row and target.isdigit():
+                row = r.get_user_by_email(target)
+            identity = (row.get("email") if row else "") or ""
+        if not identity:
+            raise HTTPException(status_code=404, detail="user not found")
+        if not r.set_user_name(identity, payload.name.strip()):
+            raise HTTPException(status_code=404, detail="user not found")
+        return {"ok": True, "identity": identity, "name": payload.name.strip()}
 
     # ── Board tasks ───────────────────────────────────────────────────────────
 
@@ -658,8 +708,10 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="empty audio file")
         try:
             text = await transcribe_audio(content, audio.filename or "voice.webm")
-        except RuntimeError as e:
-            raise HTTPException(status_code=503, detail=str(e)) from e
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=503, detail=f"transcription failed: {e}") from e
         return {"text": text}
 
     # ── Legacy /api/agent (kept for backward compat) ──────────────────────────
@@ -715,7 +767,13 @@ def _spa_file() -> FileResponse:
     p = STATIC_DIR / "index.html"
     if not p.is_file():
         raise HTTPException(status_code=500, detail="static UI missing")
-    return FileResponse(p)
+    return FileResponse(
+        p,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 def _parse_due(raw: str | None) -> str | None:

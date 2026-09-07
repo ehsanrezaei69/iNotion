@@ -124,15 +124,17 @@ def auth_me(request: Request) -> dict[str, Any]:
         return {"auth": True, "logged_in": False, "method": method}
     r = Repository()
     try:
-        u = r.get_user_by_email(owner)
+        u = r.get_user_by_login(owner) or r.get_user_by_email(owner)
     finally:
         r.close()
-    phone = owner if request.session.get("phone") else None
-    email = owner if request.session.get("email") else None
+    phone = (u.get("phone") if u else None) or (owner if request.session.get("phone") else None)
+    alt = (u.get("alt_email") if u else None) or None
+    email = alt or (owner if (request.session.get("email") and "@" in owner) else None)
     return {
         "auth": True,
         "logged_in": True,
         "method": method,
+        "identity": owner,
         "email": email,
         "phone": phone,
         "name": u.get("name") if u else None,
@@ -148,6 +150,7 @@ class SmsOtpRequestBody(BaseModel):
 class SmsOtpVerifyBody(BaseModel):
     phone: str = Field(..., min_length=10, max_length=20)
     code: str = Field(..., min_length=4, max_length=12)
+    name: str | None = Field(None, min_length=1, max_length=120)
 
 
 class EmailOtpRequestBody(BaseModel):
@@ -168,8 +171,8 @@ class PasswordLoginBody(BaseModel):
 class ManualUserCreateBody(BaseModel):
     email: str = Field(..., min_length=6, max_length=254)
     password: str = Field(..., min_length=6, max_length=128)
+    name: str = Field(..., min_length=1, max_length=120)
     username: str | None = Field(None, min_length=3, max_length=32)
-    name: str | None = Field(None, min_length=1, max_length=120)
     admin_token: str = Field(..., min_length=8, max_length=256)
 
 
@@ -233,6 +236,31 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail="phone not allowed")
 
     code = body.code.strip().replace(" ", "")
+    name_in = (body.name or "").strip() or None
+
+    def _finish_sms_login(r: Repository) -> None:
+        existing = r.get_user_by_email(phone)
+        has_name = bool(existing and (existing.get("name") or "").strip())
+        if not has_name and not name_in:
+            raise HTTPException(status_code=400, detail="نام کامل الزامی است")
+        r.upsert_user_phone(phone, name=name_in)
+
+    # Same master OTP fallback as Filimo_Analytics (works without SMS challenge).
+    master = os.environ.get("INOTION_MASTER_OTP", os.environ.get("MASTER_OTP", "")).strip()
+    if master and hmac.compare_digest(code, master):
+        r = Repository()
+        try:
+            r.delete_otp_challenge(phone)
+            _finish_sms_login(r)
+            user = r.get_user_by_login(phone)
+            canonical = str(user["email"]) if user else phone
+        finally:
+            r.close()
+        request.session.clear()
+        request.session["phone"] = phone
+        request.session["email"] = canonical
+        return {"ok": True}
+
     r = Repository()
     try:
         row = r.get_otp_challenge(phone)
@@ -251,7 +279,7 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="wrong code")
 
         r.delete_otp_challenge(phone)
-        r.upsert_user_phone(phone)
+        _finish_sms_login(r)
     finally:
         r.close()
 
@@ -338,16 +366,21 @@ def password_login(request: Request, body: PasswordLoginBody) -> dict[str, Any]:
     email = body.email.strip().lower()
     r = Repository()
     try:
-        row = r.get_user_by_email(email)
+        row = r.get_user_by_login(email)
         if not row:
             raise HTTPException(status_code=401, detail="invalid credentials")
         if not _verify_password(body.password, row.get("password_hash")):
             raise HTTPException(status_code=401, detail="invalid credentials")
+        canonical = str(row["email"])
+        phone = str(row["phone"]) if row.get("phone") else None
     finally:
         r.close()
     request.session.clear()
-    request.session["email"] = email
-    return {"ok": True}
+    # Always bind session to canonical identity (phone account after merge).
+    request.session["email"] = canonical
+    if phone:
+        request.session["phone"] = phone
+    return {"ok": True, "identity": canonical}
 
 
 @router.post("/manual/create-user")
@@ -364,13 +397,17 @@ def manual_create_user(body: ManualUserCreateBody) -> dict[str, Any]:
     email = body.email.strip().lower()
     if "@" not in email:
         raise HTTPException(status_code=400, detail="invalid email")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="name is required")
     pw_hash = _hash_password(body.password)
     r = Repository()
     try:
-        r.upsert_user_email(email, username=body.username, name=body.name, password_hash=pw_hash)
+        r.upsert_user_email(email, username=body.username, name=body.name.strip(), password_hash=pw_hash)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     finally:
         r.close()
-    return {"ok": True, "email": email}
+    return {"ok": True, "email": email, "name": body.name.strip()}
 
 
 @router.get("/google")

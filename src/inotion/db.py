@@ -313,6 +313,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     _add_col(conn, u_cols, "users", "username", "TEXT")
     _add_col(conn, u_cols, "users", "phone", "TEXT")
     _add_col(conn, u_cols, "users", "password_hash", "TEXT")
+    _add_col(conn, u_cols, "users", "alt_email", "TEXT")
     conn.execute(
         "UPDATE users SET ai_provider = 'deepseek' "
         "WHERE ai_provider IS NULL OR trim(ai_provider) = '' "
@@ -327,6 +328,8 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
         CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_email);
         CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_email);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_alt_email_unique
+          ON users(alt_email) WHERE alt_email IS NOT NULL AND trim(alt_email) <> '';
         CREATE INDEX IF NOT EXISTS idx_board_members_board ON board_members(board_id);
         CREATE INDEX IF NOT EXISTS idx_board_members_user ON board_members(user_email);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique
