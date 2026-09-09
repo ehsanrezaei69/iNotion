@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#6d5df6" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <link rel="stylesheet" href="/static/styles.css?v=20260907a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20260909b" />
   <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js" defer></script>
 </head>
 <body>
@@ -81,6 +81,7 @@
 
       <nav class="side-nav" aria-label="بخش‌ها">
         <button class="nav-btn active" data-view="board"    onclick="switchView('board')"><span class="nav-ico">📋</span> برد</button>
+        <button class="nav-btn"        data-view="attendance" onclick="switchView('attendance')"><span class="nav-ico">🕘</span> حضور</button>
         <button class="nav-btn"        data-view="inbox"    onclick="switchView('inbox')"><span class="nav-ico">📥</span> ورودی</button>
         <button class="nav-btn"        data-view="today"    onclick="switchView('today')"><span class="nav-ico">☀️</span> امروز</button>
         <button class="nav-btn"        data-view="upcoming" onclick="switchView('upcoming')"><span class="nav-ico">📅</span> آینده</button>
@@ -201,7 +202,7 @@
               </div>
             </div>
 
-            <div id="week-strip" aria-label="هفتهٔ من"></div>
+            <div id="attendance-bar" class="attendance-bar hidden"></div>
 
             <div id="mobile-kanban-tabs" class="mobile-kanban-tabs" role="tablist">
               <button type="button" class="mktab active" data-status="todo" onclick="setMobileKanbanTab('todo')">باید انجام <span id="mcount-todo">0</span></button>
@@ -231,6 +232,14 @@
                 <div class="kanban-cards" id="col-done"></div>
               </div>
             </div>
+          </div>
+
+          <!-- Attendance View -->
+          <div id="view-attendance" class="view-section hidden">
+            <h2 class="view-title">حضور و غیاب</h2>
+            <p id="att-policy-hint" class="att-policy-hint"></p>
+            <div id="att-my-panel"></div>
+            <div id="att-admin-panel" class="hidden"></div>
           </div>
 
           <!-- List View -->
@@ -543,8 +552,8 @@
 <!-- Mobile bottom navigation -->
 <nav id="bottom-nav" class="bottom-nav" aria-label="منوی موبایل">
   <button type="button" class="bnav-btn active" data-view="board" onclick="switchView('board')"><span>📋</span><em>برد</em></button>
+  <button type="button" class="bnav-btn" data-view="attendance" onclick="switchView('attendance')"><span>🕘</span><em>حضور</em></button>
   <button type="button" class="bnav-btn" data-view="today" onclick="switchView('today')"><span>☀️</span><em>امروز</em></button>
-  <button type="button" class="bnav-btn" data-view="list" onclick="switchView('list')"><span>📄</span><em>لیست</em></button>
   <button type="button" class="bnav-btn" data-view="mine" onclick="switchView('mine')"><span>👤</span><em>من</em></button>
   <button type="button" class="bnav-btn" data-view="agent" onclick="toggleAgent()"><span>🤖</span><em>Agent</em></button>
 </nav>
@@ -552,6 +561,6 @@
 <!-- Toasts -->
 <div id="toast-container"></div>
 
-<script src="/static/app.js?v=20260907a"></script>
+<script src="/static/app.js?v=20260909b"></script>
 </body>
 </html>

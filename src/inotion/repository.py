@@ -1183,6 +1183,8 @@ class Repository:
             ("task_activity", "actor_email"),
             ("task_comments", "author_email"),
             ("task_time_logs", "actor_email"),
+            ("attendance_days", "user_identity"),
+            ("leave_requests", "user_identity"),
         ):
             cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if col not in cols:
@@ -1515,6 +1517,404 @@ class Repository:
     def delete_otp_challenge(self, phone: str) -> None:
         self._conn.execute("DELETE FROM otp_challenges WHERE phone = ?", (phone,))
         self._conn.commit()
+
+    # ── Attendance ────────────────────────────────────────────────────────────
+
+    def _user_identity_key(self, identity: str) -> str:
+        return (identity or "").strip().lower()
+
+    def list_staff_identities(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT email, phone, name, username
+            FROM users
+            ORDER BY name COLLATE NOCASE, email COLLATE NOCASE
+            """
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["identity"] = d.get("email") or d.get("phone")
+            out.append(d)
+        return out
+
+    def _attendance_row(self, identity: str, work_date: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM attendance_days
+            WHERE LOWER(user_identity) = ? AND work_date = ?
+            """,
+            (self._user_identity_key(identity), work_date),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_attendance_day(self, identity: str, work_date: str) -> dict[str, Any] | None:
+        day = self._attendance_row(identity, work_date)
+        if not day:
+            return None
+        day["deductions"] = self.list_attendance_deductions(int(day["id"]))
+        extra = sum(int(x["minutes"]) for x in day["deductions"])
+        day["extra_deduct_minutes"] = extra
+        return day
+
+    def list_attendance_deductions(self, day_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM attendance_deductions WHERE day_id = ? ORDER BY id ASC",
+            (int(day_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_my_attendance(self, identity: str, *, limit: int = 21) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM attendance_days
+            WHERE LOWER(user_identity) = ?
+            ORDER BY work_date DESC
+            LIMIT ?
+            """,
+            (self._user_identity_key(identity), max(1, min(90, int(limit)))),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["deductions"] = self.list_attendance_deductions(int(d["id"]))
+            d["extra_deduct_minutes"] = sum(int(x["minutes"]) for x in d["deductions"])
+            out.append(d)
+        return out
+
+    def list_attendance_for_date(self, work_date: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM attendance_days WHERE work_date = ? ORDER BY check_in_at ASC",
+            (work_date,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["deductions"] = self.list_attendance_deductions(int(d["id"]))
+            d["extra_deduct_minutes"] = sum(int(x["minutes"]) for x in d["deductions"])
+            out.append(d)
+        return out
+
+    def _refresh_day_totals(self, day_id: int) -> None:
+        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+
+        row = self._conn.execute("SELECT * FROM attendance_days WHERE id = ?", (int(day_id),)).fetchone()
+        if not row:
+            return
+        extra = self._conn.execute(
+            "SELECT COALESCE(SUM(minutes), 0) AS s FROM attendance_deductions WHERE day_id = ?",
+            (int(day_id),),
+        ).fetchone()["s"]
+        late_m, penalty = 0, 0
+        if row["check_in_at"]:
+            late_m, penalty = late_penalty_minutes(parse_iso(str(row["check_in_at"])))
+        self._conn.execute(
+            """
+            UPDATE attendance_days
+            SET extra_deduct_minutes = ?, late_minutes = ?, late_penalty_minutes = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (int(extra or 0), late_m, penalty, _utc_now_iso(), int(day_id)),
+        )
+
+    def ensure_attendance_day(self, identity: str, work_date: str) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        existing = self._attendance_row(ident, work_date)
+        if existing:
+            return existing
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO attendance_days(
+              user_identity, work_date, check_in_source, late_minutes, late_penalty_minutes,
+              extra_deduct_minutes, created_at, updated_at
+            ) VALUES (?, ?, 'live', 0, 0, 0, ?, ?)
+            """,
+            (ident, work_date, now, now),
+        )
+        self._conn.commit()
+        return self._attendance_row(ident, work_date) or {}
+
+    def punch_check_in(
+        self,
+        identity: str,
+        *,
+        at_iso: str,
+        source: str,
+        work_date: str,
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        src = "manual" if source == "manual" else "live"
+        day = self._attendance_row(ident, work_date)
+        if day and day.get("check_in_at"):
+            raise ValueError("برای این روز قبلاً ورود ثبت شده")
+        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+
+        late_m, penalty = late_penalty_minutes(parse_iso(at_iso))
+        now = _utc_now_iso()
+        lv = self.approved_leave_covering(ident, work_date)
+        mode = "remote" if lv and lv.get("leave_type") == "remote" else "office"
+        if day:
+            self._conn.execute(
+                """
+                UPDATE attendance_days
+                SET check_in_at=?, check_in_source=?, late_minutes=?, late_penalty_minutes=?,
+                    work_mode=?, updated_at=?
+                WHERE id=?
+                """,
+                (at_iso, src, late_m, penalty, mode, now, int(day["id"])),
+            )
+        else:
+            self._conn.execute(
+                """
+                INSERT INTO attendance_days(
+                  user_identity, work_date, check_in_at, check_out_at, check_in_source,
+                  late_minutes, late_penalty_minutes, extra_deduct_minutes, work_mode,
+                  created_at, updated_at
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (ident, work_date, at_iso, src, late_m, penalty, mode, now, now),
+            )
+        self._conn.commit()
+        return self.get_attendance_day(ident, work_date) or {}
+
+    def punch_check_out(
+        self,
+        identity: str,
+        *,
+        at_iso: str,
+        source: str,
+        work_date: str,
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        src = "manual" if source == "manual" else "live"
+        day = self._attendance_row(ident, work_date)
+        if not day or not day.get("check_in_at"):
+            raise ValueError("اول باید ورود ثبت شود")
+        if day.get("check_out_at"):
+            raise ValueError("برای این روز قبلاً خروج ثبت شده")
+        from inotion.web.attendance import parse_iso  # noqa: PLC0415
+
+        if parse_iso(at_iso) <= parse_iso(str(day["check_in_at"])):
+            raise ValueError("ساعت خروج باید بعد از ورود باشد")
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE attendance_days
+            SET check_out_at=?, check_out_source=?, updated_at=?
+            WHERE id=?
+            """,
+            (at_iso, src, now, int(day["id"])),
+        )
+        self._conn.commit()
+        return self.get_attendance_day(ident, work_date) or {}
+
+    def admin_set_attendance(
+        self,
+        identity: str,
+        work_date: str,
+        *,
+        check_in_at: str | None,
+        check_out_at: str | None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        day = self.ensure_attendance_day(ident, work_date)
+        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+
+        cin = check_in_at if check_in_at is not None else day.get("check_in_at")
+        cout = check_out_at if check_out_at is not None else day.get("check_out_at")
+        late_m, penalty = (0, 0)
+        if cin:
+            late_m, penalty = late_penalty_minutes(parse_iso(cin))
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE attendance_days SET
+              check_in_at = ?,
+              check_out_at = ?,
+              check_in_source = CASE WHEN ? IS NOT NULL THEN 'manual' ELSE check_in_source END,
+              check_out_source = CASE WHEN ? IS NOT NULL THEN 'manual' ELSE check_out_source END,
+              late_minutes = ?,
+              late_penalty_minutes = ?,
+              note = COALESCE(?, note),
+              updated_at = ?
+            WHERE id = ?
+            """,
+            (cin, cout, check_in_at, check_out_at, late_m, penalty, note, now, int(day["id"])),
+        )
+        self._conn.commit()
+        return self.get_attendance_day(ident, work_date) or {}
+
+    def add_attendance_deduction(
+        self,
+        identity: str,
+        work_date: str,
+        *,
+        minutes: int,
+        reason: str,
+        source: str,
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        day = self._attendance_row(ident, work_date)
+        if not day or not day.get("check_in_at"):
+            raise ValueError("اول باید ورود ثبت شود")
+        src = "manual" if source == "manual" else "live"
+        self._conn.execute(
+            """
+            INSERT INTO attendance_deductions(day_id, minutes, reason, source, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(day["id"]), int(minutes), reason.strip(), src, _utc_now_iso()),
+        )
+        self._refresh_day_totals(int(day["id"]))
+        self._conn.commit()
+        return self.get_attendance_day(ident, work_date) or {}
+
+    def delete_attendance_deduction(self, identity: str, deduct_id: int, *, admin: bool) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT d.id, d.day_id, a.user_identity
+            FROM attendance_deductions d
+            JOIN attendance_days a ON a.id = d.day_id
+            WHERE d.id = ?
+            """,
+            (int(deduct_id),),
+        ).fetchone()
+        if not row:
+            return False
+        if not admin and self._user_identity_key(identity) != self._user_identity_key(str(row["user_identity"])):
+            return False
+        self._conn.execute("DELETE FROM attendance_deductions WHERE id = ?", (int(deduct_id),))
+        self._refresh_day_totals(int(row["day_id"]))
+        self._conn.commit()
+        return True
+
+    def create_leave_request(
+        self,
+        identity: str,
+        *,
+        leave_type: str,
+        start_date: str,
+        end_date: str,
+        start_time: str | None,
+        end_time: str | None,
+        minutes: int | None,
+        reason: str | None,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO leave_requests(
+              user_identity, leave_type, start_date, end_date, start_time, end_time,
+              minutes, reason, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                self._user_identity_key(identity),
+                leave_type,
+                start_date,
+                end_date,
+                start_time,
+                end_time,
+                minutes,
+                (reason or "").strip() or None,
+                now,
+                now,
+            ),
+        )
+        self._conn.commit()
+        row = self._conn.execute("SELECT * FROM leave_requests WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row) if row else {}
+
+    def list_leave_requests(
+        self,
+        *,
+        identity: str | None = None,
+        status: str | None = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM leave_requests WHERE 1=1"
+        args: list[Any] = []
+        if identity:
+            sql += " AND LOWER(user_identity) = ?"
+            args.append(self._user_identity_key(identity))
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        args.append(max(1, min(200, int(limit))))
+        return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    def set_leave_status(self, leave_id: int, status: str, reviewer: str) -> dict[str, Any] | None:
+        if status not in ("approved", "rejected", "pending"):
+            raise ValueError("invalid leave status")
+        cur = self._conn.execute(
+            """
+            UPDATE leave_requests
+            SET status = ?, reviewer_identity = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (status, self._user_identity_key(reviewer), _utc_now_iso(), int(leave_id)),
+        )
+        self._conn.commit()
+        if not cur.rowcount:
+            return None
+        row = self._conn.execute("SELECT * FROM leave_requests WHERE id = ?", (int(leave_id),)).fetchone()
+        return dict(row) if row else None
+
+    def approved_leave_covering(self, identity: str, work_date: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM leave_requests
+            WHERE LOWER(user_identity) = ?
+              AND status = 'approved'
+              AND start_date <= ?
+              AND end_date >= ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (self._user_identity_key(identity), work_date, work_date),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def approved_leaves_on_date(self, work_date: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM leave_requests
+            WHERE status = 'approved' AND start_date <= ? AND end_date >= ?
+            """,
+            (work_date, work_date),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_attendance_range(
+        self, identity: str | None, start: str, end: str
+    ) -> list[dict[str, Any]]:
+        if identity:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM attendance_days
+                WHERE LOWER(user_identity) = ? AND work_date >= ? AND work_date <= ?
+                ORDER BY work_date ASC
+                """,
+                (self._user_identity_key(identity), start, end),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM attendance_days
+                WHERE work_date >= ? AND work_date <= ?
+                ORDER BY user_identity, work_date
+                """,
+                (start, end),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["deductions"] = self.list_attendance_deductions(int(d["id"]))
+            d["extra_deduct_minutes"] = sum(int(x["minutes"]) for x in d["deductions"])
+            out.append(d)
+        return out
 
     # ── Export helpers ────────────────────────────────────────────────────────
 

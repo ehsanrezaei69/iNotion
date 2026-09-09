@@ -36,7 +36,7 @@ def test_sms_request_verify_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     r2 = c.post(
         "/api/auth/sms/verify",
-        json={"phone": "09123456789", "code": captured["code"]},
+        json={"phone": "09123456789", "code": captured["code"], "name": "کاربر تست"},
     )
     assert r2.status_code == 200, r2.text
 

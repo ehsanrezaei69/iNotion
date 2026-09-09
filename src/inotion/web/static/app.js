@@ -31,6 +31,8 @@ let fabOpen = false;
 let isLoggedIn = false;  // set to true after successful auth
 /** Agent LLM: 'deepseek' | 'openai' — synced with server when logged in, else localStorage */
 let userAiProvider = "deepseek";
+let currentUserIsAdmin = false;
+let attCache = null;
 let aiSettingsPersist = false;
 const currentFilters = { q: "", status: "", priority: "", tag: "", due_after: "", due_before: "" };
 
@@ -91,6 +93,8 @@ function showApp() {
       badge.classList.remove("hidden");
       el("logout-link").classList.remove("hidden");
       renderGreeting(d.name || "");
+      currentUserIsAdmin = Boolean(d.is_admin);
+      loadAttendanceBar();
     }
   }).catch(() => {});
   if (Notification.permission === "default") Notification.requestPermission();
@@ -327,44 +331,307 @@ function renderGreeting(name) {
 
 const WEEK_DAY_NAMES = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
 
-function renderWeekStrip(tasks) {
-  const strip = el("week-strip");
-  if (!strip) return;
-  const now = new Date();
-  // Persian week starts on Saturday (JS getDay: 6 = Saturday)
-  const offsetToSaturday = (now.getDay() + 1) % 7;
-  const saturday = new Date(now);
-  saturday.setDate(now.getDate() - offsetToSaturday);
-  const counts = {};
-  (tasks || []).forEach(t => {
-    if (t.due_at) {
-      const d = t.due_at.slice(0, 10);
-      counts[d] = (counts[d] || 0) + 1;
-    }
-  });
-  const todayStr = now.toISOString().slice(0, 10);
-  let html = "";
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(saturday);
-    d.setDate(saturday.getDate() + i);
-    const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    const isToday = ds === todayStr;
-    const faNum = d.toLocaleDateString("fa-IR", { day: "numeric" });
-    const c = counts[ds] || 0;
-    html += `<button type="button" class="week-day${isToday ? " today" : ""}" onclick="filterByDay('${ds}')" title="نمایش تسک‌های ${WEEK_DAY_NAMES[i]}">
-      <span class="week-day-name">${WEEK_DAY_NAMES[i]}</span>
-      <span class="week-day-num">${faNum}</span>
-      <span class="week-day-count">${c ? c + " تسک" : "—"}</span>
-    </button>`;
-  }
-  strip.innerHTML = html;
+function attClock(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" });
+}
+function attSourceBadge(src) {
+  if (src === "manual") return `<span class="att-source-manual">دستی</span>`;
+  if (src === "live") return `<span class="att-source-live">زنده</span>`;
+  return "";
+}
+function attStatusFa(s) {
+  return {
+    present: "حاضر", open: "داخل شرکت", absent: "غایب", leave: "مرخصی",
+    weekend: "تعطیل", remote: "دورکاری",
+  }[s] || s;
 }
 
-function filterByDay(ds) {
-  el("filter-due-after").value = ds;
-  el("filter-due-before").value = ds;
-  currentView = "list";
-  applyFilters();
+function attLeaveTypeFa(t) {
+  return { daily: "روزانه", hourly: "ساعتی", sick: "استعلاجی", remote: "دورکاری" }[t] || t;
+}
+
+function attPolicyHint(p) {
+  if (!p) return "";
+  return "ورود ۸ تا ۹ جریمه ندارد. بعد از ۹، هر ۶۰ دقیقه تأخیر ۲۰ دقیقه کسر می‌شود (۱۵→۵، ۳۰→۱۰). خروج زودتر و ناهار/استراحت کسر نمی‌شود. اضافه‌کار نداریم؛ آخر ماه فقط ساعت خالص اعلام می‌شود. تعطیل: پنجشنبه و جمعه. دورکاری فقط با تأیید ادمین. اگر خروج دیروز جا ماند، تا ۱۲ ظهر فردا می‌توان زنده بست.";
+}
+
+async function loadAttendanceBar() {
+  const bar = el("attendance-bar");
+  if (!bar) return;
+  try {
+    const res = await fetch("/api/attendance/me");
+    if (res.status === 401) { bar.classList.add("hidden"); return; }
+    if (!res.ok) return;
+    attCache = await res.json();
+    currentUserIsAdmin = Boolean(attCache.is_admin);
+    const day = attCache.day;
+    let status = "هنوز ورود نزدی";
+    if (day?.check_in_at && !day.check_out_at) status = `وارد شدی ${attClock(day.check_in_at)} ${attSourceBadge(day.check_in_source)}`;
+    else if (day?.check_in_at && day.check_out_at) status = `خروج ${attClock(day.check_out_at)} · خالص ${day.net_label}`;
+    else if (attCache.on_remote) status = "امروز دورکاری تأییدشده";
+    else if (attCache.on_leave) status = "امروز مرخصی تأییدشده داری";
+    else if (attCache.weekend) status = "امروز تعطیل است (پنجشنبه / جمعه)";
+    const warn = attCache.open_yesterday
+      ? `<div style="color:var(--warning);font-size:12px;margin-top:4px">دیروز خروج نزدی${attCache.can_close_yesterday_live ? " — تا ۱۲ ظهر می‌توانی زنده ببندی" : " — فرصت زنده تمام شد؛ ثبت دستی بزن"}</div>`
+      : "";
+    const canIn = !day?.check_in_at;
+    const canOut = Boolean(day?.check_in_at && !day.check_out_at)
+      || Boolean(attCache.open_yesterday && attCache.can_close_yesterday_live);
+    bar.innerHTML = `
+      <div class="attendance-bar-meta">
+        <strong>حضور امروز</strong>
+        <span>${status}</span>${warn}
+      </div>
+      <div class="attendance-bar-actions">
+        <button class="btn btn-sm btn-primary" ${canIn ? "" : "disabled"} onclick="attendancePunch('in','live')">ورود</button>
+        <button class="btn btn-sm btn-outline" ${canOut ? "" : "disabled"} onclick="attendancePunch('out','live')">خروج</button>
+        <button class="btn btn-sm btn-ghost" onclick="switchView('attendance')">جزئیات</button>
+      </div>`;
+    bar.classList.remove("hidden");
+  } catch { /* silent */ }
+}
+
+async function attendancePunch(kind, source, extra = {}) {
+  const path = kind === "in" ? "/api/attendance/check-in" : "/api/attendance/check-out";
+  const res = await apiFetch(path, "POST", { source, ...extra });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    toast(d.detail || "ثبت نشد", "error");
+    return;
+  }
+  toast(kind === "in" ? "ورود ثبت شد" : "خروج ثبت شد");
+  await loadAttendanceBar();
+  if (currentView === "attendance") await renderAttendanceView();
+}
+
+async function attendanceManual(kind) {
+  const at = prompt(kind === "in" ? "ساعت ورود (مثلاً 2026-09-09T08:40)" : "ساعت خروج (مثلاً 2026-09-09T17:10)");
+  if (!at) return;
+  await attendancePunch(kind, "manual", { at });
+}
+
+async function attendanceDeduct() {
+  const minutes = parseInt(prompt("چند دقیقه از ساعت کاری کم شود؟") || "", 10);
+  if (!Number.isFinite(minutes) || minutes <= 0) return;
+  const reason = prompt("علت کسر (مثلاً بانک / کار شخصی)") || "";
+  if (reason.trim().length < 2) { toast("علت را بنویس", "error"); return; }
+  const res = await apiFetch("/api/attendance/deduct", "POST", { minutes, reason: reason.trim(), source: "live" });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    toast(d.detail || "ثبت نشد", "error");
+    return;
+  }
+  toast("کسر ساعت ثبت شد");
+  await loadAttendanceBar();
+  await renderAttendanceView();
+}
+
+async function attendanceLeave() {
+  const leave_type = prompt("نوع: daily / hourly / sick / remote", "daily") || "daily";
+  const start_date = prompt("از تاریخ (YYYY-MM-DD)") || "";
+  const end_date = prompt("تا تاریخ (YYYY-MM-DD)", start_date) || start_date;
+  if (!start_date) return;
+  let minutes = null;
+  if (leave_type === "hourly") {
+    minutes = parseInt(prompt("مدت به دقیقه؟ مثلاً 120") || "", 10);
+  }
+  const reason = prompt("توضیح (اختیاری)") || "";
+  const res = await apiFetch("/api/attendance/leave", "POST", {
+    leave_type, start_date, end_date, minutes: Number.isFinite(minutes) ? minutes : null, reason,
+  });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    toast(d.detail || "ثبت نشد", "error");
+    return;
+  }
+  toast(leave_type === "remote" ? "درخواست دورکاری ثبت شد — منتظر تأیید ادمین" : "درخواست مرخصی ثبت شد — منتظر تأیید ادمین");
+  await renderAttendanceView();
+}
+
+function renderMyAttendancePanel(data) {
+  const day = data.day;
+  const kpis = day ? `
+    <div class="att-kpis">
+      <div class="att-kpi"><b>${attClock(day.check_in_at)} ${attSourceBadge(day.check_in_source)}</b><small>ورود</small></div>
+      <div class="att-kpi"><b>${attClock(day.check_out_at)} ${attSourceBadge(day.check_out_source)}</b><small>خروج</small></div>
+      <div class="att-kpi"><b>${day.late_minutes || 0} د</b><small>تأخیر بعد ۹</small></div>
+      <div class="att-kpi"><b>${day.late_penalty_minutes || 0} د</b><small>کسر تأخیر</small></div>
+      <div class="att-kpi"><b>${day.extra_deduct_minutes || 0} د</b><small>کسر روزانه</small></div>
+      <div class="att-kpi"><b>${day.net_label || "0:00"}</b><small>خالص حضور</small></div>
+    </div>` : `<p class="empty-state">هنوز ورود امروز ثبت نشده.</p>`;
+  const deds = (day?.deductions || []).map(x =>
+    `<li>${x.minutes} دقیقه — ${escHtml(x.reason)} ${attSourceBadge(x.source)}
+      <button class="btn-icon" onclick="attendanceDeleteDeduct(${x.id})">✕</button></li>`
+  ).join("");
+  const hist = (data.history || []).map(h => `
+    <tr>
+      <td>${h.work_date}</td>
+      <td>${attClock(h.check_in_at)} ${attSourceBadge(h.check_in_source)}</td>
+      <td>${attClock(h.check_out_at)} ${attSourceBadge(h.check_out_source)}</td>
+      <td>${h.late_penalty_minutes || 0}</td>
+      <td>${h.net_label || "—"}</td>
+    </tr>`).join("");
+  const leaves = (data.leaves || []).map(l =>
+    `<li>${l.start_date} تا ${l.end_date} · ${attLeaveTypeFa(l.leave_type)} · ${l.status}</li>`
+  ).join("") || "<li>مرخصی ثبت‌شده‌ای نیست</li>";
+  const month = data.month;
+  const monthCard = month ? `
+    <div class="att-card">
+      <h3>جمع ساعت همین ماه</h3>
+      <div class="att-kpis">
+        <div class="att-kpi"><b>${month.net_label}</b><small>خالص ثبت‌شده</small></div>
+        <div class="att-kpi"><b>${month.expected_label}</b><small>موظف (${month.workdays} روز کاری)</small></div>
+        <div class="att-kpi"><b>${month.late_penalty_minutes} د</b><small>جمع کسر تأخیر</small></div>
+        <div class="att-kpi"><b>۰</b><small>اضافه‌کار نداریم</small></div>
+      </div>
+      <p style="font-size:12px;color:var(--text-muted)">خروج زودتر و ناهار کسر نمی‌شود. فقط ورود بعد از ۹ و کسرهای ثبت‌شده کم می‌شود.</p>
+    </div>` : "";
+  return `
+    ${monthCard}
+    <div class="att-card">
+      <h3>وضعیت من</h3>
+      ${kpis}
+      <div class="att-actions">
+        <button class="btn btn-primary" onclick="attendancePunch('in','live')">ورود زنده</button>
+        <button class="btn btn-outline" onclick="attendancePunch('out','live')">خروج زنده</button>
+        <button class="btn btn-ghost" onclick="attendanceManual('in')">ورود دستی</button>
+        <button class="btn btn-ghost" onclick="attendanceManual('out')">خروج دستی</button>
+        <button class="btn btn-outline" onclick="attendanceDeduct()">کسر از ساعت کاری</button>
+        <button class="btn btn-outline" onclick="attendanceLeave()">مرخصی / دورکاری</button>
+      </div>
+      ${deds ? `<p style="margin-top:12px;font-weight:700;font-size:12px">کسرهای امروز</p><ul>${deds}</ul>` : ""}
+    </div>
+    <div class="att-card">
+      <h3>۱۴ روز اخیر من</h3>
+      <div style="overflow-x:auto"><table class="att-table"><thead><tr>
+        <th>تاریخ</th><th>ورود</th><th>خروج</th><th>کسر تأخیر</th><th>خالص</th>
+      </tr></thead><tbody>${hist || '<tr><td colspan="5">خالی</td></tr>'}</tbody></table></div>
+    </div>
+    <div class="att-card">
+      <h3>مرخصی‌های من</h3>
+      <ul>${leaves}</ul>
+    </div>`;
+}
+
+async function attendanceDeleteDeduct(id) {
+  const res = await apiFetch(`/api/attendance/deduct/${id}`, "DELETE");
+  if (!res.ok) { toast("حذف نشد", "error"); return; }
+  toast("حذف شد");
+  await renderAttendanceView();
+}
+
+async function renderAttendanceView() {
+  const mine = el("att-my-panel");
+  const adminP = el("att-admin-panel");
+  const hint = el("att-policy-hint");
+  if (!mine) return;
+  const res = await fetch("/api/attendance/me");
+  if (!res.ok) {
+    mine.innerHTML = '<p class="empty-state">برای حضور و غیاب باید وارد حساب شوی.</p>';
+    adminP?.classList.add("hidden");
+    return;
+  }
+  const data = await res.json();
+  attCache = data;
+  currentUserIsAdmin = Boolean(data.is_admin);
+  if (hint) hint.textContent = attPolicyHint(data.policy);
+  mine.innerHTML = renderMyAttendancePanel(data);
+  if (!data.is_admin) {
+    adminP.classList.add("hidden");
+    adminP.innerHTML = "";
+    return;
+  }
+  adminP.classList.remove("hidden");
+  await renderAdminAttendance(adminP);
+}
+
+async function renderAdminAttendance(box, date) {
+  const ds = date || (attCache?.today) || new Date().toISOString().slice(0, 10);
+  const res = await fetch(`/api/attendance/admin/day?date=${encodeURIComponent(ds)}`);
+  if (!res.ok) {
+    box.innerHTML = '<p class="empty-state">دسترسی ادمین نیست.</p>';
+    return;
+  }
+  const d = await res.json();
+  const rows = (d.rows || []).map(r => {
+    const day = r.day || {};
+    return `<tr>
+      <td>${escHtml(r.name || "")}<div class="att-bar-meta">${escHtml(r.phone || r.identity || "")}</div></td>
+      <td class="att-status-${r.status}">${attStatusFa(r.status)}</td>
+      <td>${attClock(day.check_in_at)} ${attSourceBadge(day.check_in_source)}</td>
+      <td>${attClock(day.check_out_at)} ${attSourceBadge(day.check_out_source)}</td>
+      <td>${day.late_minutes || 0} / ${day.late_penalty_minutes || 0}</td>
+      <td>${day.extra_deduct_minutes || 0}</td>
+      <td>${day.net_label || "—"}</td>
+    </tr>`;
+  }).join("");
+  const pending = (d.pending_leaves || []).map(l => `
+    <div class="share-member-row">
+      <div><strong>${escHtml(l.name || l.user_identity)}</strong>
+        <div class="assignee-suggest-meta">${attLeaveTypeFa(l.leave_type)} · ${l.start_date} تا ${l.end_date} · ${escHtml(l.reason || "")}</div>
+      </div>
+      <div>
+        <button class="btn btn-sm btn-primary" onclick="attendanceLeaveStatus(${l.id},'approved')">تأیید</button>
+        <button class="btn btn-sm btn-ghost" onclick="attendanceLeaveStatus(${l.id},'rejected')">رد</button>
+      </div>
+    </div>`).join("") || '<p class="empty-state">درخواست معلقی نیست</p>';
+  box.innerHTML = `
+    <div class="att-card">
+      <h3>گزارش تیم (فقط ادمین)</h3>
+      <div class="att-admin-toolbar">
+        <input type="date" id="att-admin-date" value="${d.date}" onchange="renderAdminAttendance(el('att-admin-panel'), this.value)" />
+        <span class="chip">حاضر ${d.counts.present}</span>
+        <span class="chip chip-high">غایب ${d.counts.absent}</span>
+        <span class="chip">مرخصی ${d.counts.leave}</span>
+        <span class="chip">دورکاری ${d.counts.remote || 0}</span>
+        <span class="chip chip-medium">بدون خروج ${d.counts.open}</span>
+      </div>
+      <div style="overflow-x:auto"><table class="att-table">
+        <thead><tr><th>کارمند</th><th>وضعیت</th><th>ورود</th><th>خروج</th><th>تأخیر / کسر</th><th>کسر روزانه</th><th>خالص</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7">کارمندی نیست</td></tr>'}</tbody>
+      </table></div>
+    </div>
+    <div class="att-card" id="att-admin-month"></div>
+    <div class="att-card">
+      <h3>مرخصی‌های در انتظار تأیید</h3>
+      ${pending}
+    </div>`;
+  await renderAdminMonth(el("att-admin-month"));
+}
+
+async function renderAdminMonth(box) {
+  if (!box) return;
+  const res = await fetch("/api/attendance/admin/month");
+  if (!res.ok) {
+    box.innerHTML = "";
+    return;
+  }
+  const d = await res.json();
+  const rows = (d.rows || []).map(r => `
+    <tr>
+      <td>${escHtml(r.name || "")}<div class="att-bar-meta">${escHtml(r.phone || r.identity || "")}</div></td>
+      <td>${r.closed_days || 0} / ${r.workdays || 0}</td>
+      <td>${r.net_label || "0:00"}</td>
+      <td>${r.expected_label || "—"}</td>
+      <td>${r.late_penalty_minutes || 0}</td>
+      <td>۰</td>
+    </tr>`).join("");
+  box.innerHTML = `
+    <h3>جمع ساعت ماه ${d.year}/${String(d.month).padStart(2, "0")} (بدون اضافه‌کار)</h3>
+    <div style="overflow-x:auto"><table class="att-table">
+      <thead><tr><th>کارمند</th><th>روز بسته‌شده</th><th>خالص</th><th>موظف</th><th>کسر تأخیر</th><th>اضافه‌کار</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6">خالی</td></tr>'}</tbody>
+    </table></div>`;
+}
+
+async function attendanceLeaveStatus(id, status) {
+  const res = await apiFetch(`/api/attendance/leave/${id}/status`, "POST", { status });
+  if (!res.ok) { toast("انجام نشد", "error"); return; }
+  toast(status === "approved" ? "مرخصی تأیید شد" : "مرخصی رد شد");
+  await renderAttendanceView();
 }
 
 // ── Stats Widget ──────────────────────────────────────────────────────────────
@@ -392,7 +659,7 @@ const CP_COMMANDS = [
   { icon: "☀️", label: "امروز",               shortcut: "4",    action: () => switchView("today") },
   { icon: "📅", label: "آینده",               shortcut: "",     action: () => switchView("upcoming") },
   { icon: "👤", label: "وظایف من",             shortcut: "5",    action: () => switchView("mine") },
-  { icon: "📥", label: "ورودی",               shortcut: "",     action: () => switchView("inbox") },
+  { icon: "🕘", label: "حضور و غیاب", shortcut: "", action: () => switchView("attendance") },
   { icon: "🌙", label: "تغییر حالت روشن/تاریک", shortcut: "",     action: () => toggleDarkMode() },
   { icon: "🤖", label: "Agent را باز/بسته کن", shortcut: "",     action: () => toggleAgent() },
   { icon: "🔴", label: "فیلتر: اولویت بالا",   shortcut: "",     action: () => { el("filter-priority").value="high"; applyFilters(); } },
@@ -889,7 +1156,7 @@ function templateLabel(tpl) {
 // ── Views ─────────────────────────────────────────────────────────────────────
 const VIEW_TITLES = {
   board: "📋 برد", inbox: "📥 ورودی", today: "☀️ امروز", upcoming: "📅 آینده",
-  list: "📄 لیست", calendar: "🗓️ تقویم", mine: "👤 وظایف من",
+  list: "📄 لیست", calendar: "🗓️ تقویم", mine: "👤 وظایف من", attendance: "🕘 حضور",
 };
 
 async function switchView(view) {
@@ -908,6 +1175,7 @@ async function switchView(view) {
     tasks = await fetchBoardTasks();
     currentTasks = tasks;
     renderKanban(tasks);
+    loadAttendanceBar();
     return;
   }
   if (view === "calendar") {
@@ -915,6 +1183,11 @@ async function switchView(view) {
     tasks = await fetchFilteredTasks();
     currentTasks = tasks;
     renderCalendar(tasks);
+    return;
+  }
+  if (view === "attendance") {
+    el("view-attendance").classList.remove("hidden");
+    await renderAttendanceView();
     return;
   }
 
@@ -1038,7 +1311,6 @@ function renderKanban(tasks) {
     }));
   }
   setMobileKanbanTab(mobileKanbanTab || "todo");
-  renderWeekStrip(tasks);
 }
 
 function renderKanbanCard(t) {

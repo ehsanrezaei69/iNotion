@@ -101,3 +101,7 @@ def cors_allow_regex() -> str:
 
 def cookie_secure() -> bool:
     return os.environ.get("INOTION_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def attendance_admin_phones_raw() -> str:
+    return os.environ.get("INOTION_ADMIN_PHONES", "").strip()

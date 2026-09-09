@@ -130,6 +130,8 @@ def auth_me(request: Request) -> dict[str, Any]:
     phone = (u.get("phone") if u else None) or (owner if request.session.get("phone") else None)
     alt = (u.get("alt_email") if u else None) or None
     email = alt or (owner if (request.session.get("email") and "@" in owner) else None)
+    from inotion.web.attendance import identity_is_admin
+
     return {
         "auth": True,
         "logged_in": True,
@@ -140,6 +142,7 @@ def auth_me(request: Request) -> dict[str, Any]:
         "name": u.get("name") if u else None,
         "picture": u.get("picture") if u else None,
         "has_calendar": bool(u and u.get("calendar_credentials_json")),
+        "is_admin": identity_is_admin(owner, phone, settings_web.attendance_admin_phones_raw()),
     }
 
 

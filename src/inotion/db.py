@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 14
 
 
 def _now_iso() -> str:
@@ -343,8 +343,103 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         CREATE INDEX IF NOT EXISTS idx_task_time_logs_actor ON task_time_logs(actor_email);
         CREATE INDEX IF NOT EXISTS idx_agent_messages_board ON agent_messages(board_id, owner_email);
         CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id);
+
+        CREATE TABLE IF NOT EXISTS attendance_days (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_identity TEXT NOT NULL,
+            work_date TEXT NOT NULL,
+            check_in_at TEXT,
+            check_out_at TEXT,
+            check_in_source TEXT NOT NULL DEFAULT 'live'
+                CHECK (check_in_source IN ('live', 'manual')),
+            check_out_source TEXT CHECK (check_out_source IN ('live', 'manual')),
+            late_minutes INTEGER NOT NULL DEFAULT 0,
+            late_penalty_minutes INTEGER NOT NULL DEFAULT 0,
+            extra_deduct_minutes INTEGER NOT NULL DEFAULT 0,
+            work_mode TEXT NOT NULL DEFAULT 'office'
+                CHECK (work_mode IN ('office', 'remote')),
+            note TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(user_identity, work_date)
+        );
+        CREATE TABLE IF NOT EXISTS attendance_deductions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            day_id INTEGER NOT NULL REFERENCES attendance_days(id) ON DELETE CASCADE,
+            minutes INTEGER NOT NULL CHECK (minutes > 0 AND minutes <= 720),
+            reason TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'live' CHECK (source IN ('live', 'manual')),
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS leave_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_identity TEXT NOT NULL,
+            leave_type TEXT NOT NULL CHECK (leave_type IN ('daily', 'hourly', 'sick', 'remote')),
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            start_time TEXT,
+            end_time TEXT,
+            minutes INTEGER,
+            reason TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected')),
+            reviewer_identity TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attendance_days_user_date
+          ON attendance_days(user_identity, work_date);
+        CREATE INDEX IF NOT EXISTS idx_attendance_days_date ON attendance_days(work_date);
+        CREATE INDEX IF NOT EXISTS idx_attendance_deductions_day ON attendance_deductions(day_id);
+        CREATE INDEX IF NOT EXISTS idx_leave_user ON leave_requests(user_identity, start_date);
+        CREATE INDEX IF NOT EXISTS idx_leave_status ON leave_requests(status);
         """
     )
+
+    # attendance_days.work_mode — added after first attendance schema
+    try:
+        ad_cols = {r[1] for r in conn.execute("PRAGMA table_info(attendance_days)").fetchall()}
+        _add_col(conn, ad_cols, "attendance_days", "work_mode", "TEXT NOT NULL DEFAULT 'office'")
+    except sqlite3.OperationalError:
+        pass
+
+    # widen leave_type CHECK to include remote
+    row_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='leave_requests'"
+    ).fetchone()
+    ddl = (row_sql["sql"] or "") if row_sql else ""
+    if ddl and "remote" not in ddl:
+        conn.executescript(
+            """
+            ALTER TABLE leave_requests RENAME TO leave_requests_old;
+            CREATE TABLE leave_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_identity TEXT NOT NULL,
+                leave_type TEXT NOT NULL CHECK (leave_type IN ('daily', 'hourly', 'sick', 'remote')),
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                start_time TEXT,
+                end_time TEXT,
+                minutes INTEGER,
+                reason TEXT,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected')),
+                reviewer_identity TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO leave_requests(
+              id, user_identity, leave_type, start_date, end_date, start_time, end_time,
+              minutes, reason, status, reviewer_identity, created_at, updated_at
+            )
+            SELECT id, user_identity, leave_type, start_date, end_date, start_time, end_time,
+              minutes, reason, status, reviewer_identity, created_at, updated_at
+            FROM leave_requests_old;
+            DROP TABLE leave_requests_old;
+            CREATE INDEX IF NOT EXISTS idx_leave_user ON leave_requests(user_identity, start_date);
+            CREATE INDEX IF NOT EXISTS idx_leave_status ON leave_requests(status);
+            """
+        )
 
     now = _now_iso()
     if conn.execute("SELECT COUNT(*) AS c FROM boards").fetchone()["c"] == 0:

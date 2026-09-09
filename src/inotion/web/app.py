@@ -207,6 +207,9 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(auth_routes.router)
+    from inotion.web import attendance_routes
+
+    app.include_router(attendance_routes.router)
 
     # ── Health ────────────────────────────────────────────────────────────────
 
