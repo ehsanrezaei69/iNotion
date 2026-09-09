@@ -14,7 +14,7 @@ COPY pyproject.toml README.md /app/
 COPY src /app/src
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --upgrade pip && \
+    pip install --upgrade "pip<26" && \
     pip install ".[web]"
 
 EXPOSE 8765
