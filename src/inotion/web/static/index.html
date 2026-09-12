@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#6d5df6" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <link rel="stylesheet" href="/static/styles.css?v=20260909b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20260912a" />
   <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js" defer></script>
 </head>
 <body>
@@ -558,9 +558,52 @@
   <button type="button" class="bnav-btn" data-view="agent" onclick="toggleAgent()"><span>🤖</span><em>Agent</em></button>
 </nav>
 
+<div id="att-dt-modal" class="modal hidden" onclick="if(event.target===this)closeAttDateTimeModal()">
+  <div class="modal-box att-dt-box">
+    <div class="modal-header">
+      <h3 id="att-dt-title">ثبت ساعت</h3>
+      <button type="button" class="icon-btn" onclick="closeAttDateTimeModal()" aria-label="بستن">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="att-cal-pair">
+        <div>
+          <div class="att-cal-head">
+            <button type="button" class="btn btn-sm btn-ghost" onclick="attCalShift(-1)">→</button>
+            <strong id="att-cal-j-title"></strong>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="attCalShift(1)">←</button>
+          </div>
+          <div class="att-cal-week"><span>ش</span><span>ی</span><span>د</span><span>س</span><span>چ</span><span>پ</span><span>ج</span></div>
+          <div id="att-cal-jalali" class="att-cal-grid"></div>
+        </div>
+        <div>
+          <div class="att-cal-head">
+            <strong id="att-cal-g-title"></strong>
+          </div>
+          <div class="att-cal-week ltr"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
+          <div id="att-cal-greg" class="att-cal-grid"></div>
+        </div>
+      </div>
+      <div id="att-dt-time-row" class="att-time-row">
+        <label>ساعت</label>
+        <input id="att-dt-hour" type="number" min="0" max="23" inputmode="numeric" />
+        <span>:</span>
+        <input id="att-dt-minute" type="number" min="0" max="59" inputmode="numeric" />
+      </div>
+      <label class="att-dt-reason">توضیح برای ادمین (اگر اصلاح ورود قبلی است)
+        <input id="att-dt-reason" type="text" maxlength="400" placeholder="مثلاً ورود قبلی اشتباه زده شد" />
+      </label>
+      <p id="att-dt-selected" class="att-dt-selected"></p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" onclick="closeAttDateTimeModal()">انصراف</button>
+      <button type="button" class="btn btn-primary" onclick="submitAttDateTimeModal()">ثبت</button>
+    </div>
+  </div>
+</div>
+
 <!-- Toasts -->
 <div id="toast-container"></div>
 
-<script src="/static/app.js?v=20260909b"></script>
+<script src="/static/app.js?v=20260912a"></script>
 </body>
 </html>

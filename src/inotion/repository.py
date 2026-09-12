@@ -1709,6 +1709,154 @@ class Repository:
         self._conn.commit()
         return self.get_attendance_day(ident, work_date) or {}
 
+    def apply_punch_field(
+        self,
+        identity: str,
+        work_date: str,
+        *,
+        field: str,
+        at_iso: str,
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        src = "manual" if source == "manual" else "live"
+        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+
+        when = parse_iso(at_iso)
+        day = self._attendance_row(ident, work_date)
+        now = _utc_now_iso()
+        if field == "check_in":
+            if day and day.get("check_out_at") and when >= parse_iso(str(day["check_out_at"])):
+                raise ValueError("ساعت ورود باید قبل از خروج باشد")
+            late_m, penalty = late_penalty_minutes(when)
+            if day:
+                self._conn.execute(
+                    """
+                    UPDATE attendance_days
+                    SET check_in_at=?, check_in_source=?, late_minutes=?, late_penalty_minutes=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (at_iso, src, late_m, penalty, now, int(day["id"])),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO attendance_days(
+                      user_identity, work_date, check_in_at, check_in_source,
+                      late_minutes, late_penalty_minutes, extra_deduct_minutes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (ident, work_date, at_iso, src, late_m, penalty, now, now),
+                )
+        elif field == "check_out":
+            if not day or not day.get("check_in_at"):
+                raise ValueError("اول باید ورود ثبت شود")
+            if when <= parse_iso(str(day["check_in_at"])):
+                raise ValueError("ساعت خروج باید بعد از ورود باشد")
+            self._conn.execute(
+                """
+                UPDATE attendance_days SET check_out_at=?, check_out_source=?, updated_at=? WHERE id=?
+                """,
+                (at_iso, src, now, int(day["id"])),
+            )
+        else:
+            raise ValueError("فیلد نامعتبر است")
+        self._conn.commit()
+        return self.get_attendance_day(ident, work_date) or {}
+
+    def create_attendance_correction(
+        self,
+        identity: str,
+        *,
+        work_date: str,
+        field: str,
+        proposed_at: str,
+        reason: str | None,
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        day = self._attendance_row(ident, work_date)
+        current = None
+        if field == "check_in":
+            current = (day or {}).get("check_in_at")
+        elif field == "check_out":
+            current = (day or {}).get("check_out_at")
+        else:
+            raise ValueError("فیلد نامعتبر است")
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE attendance_corrections
+            SET status='rejected', updated_at=?
+            WHERE LOWER(user_identity)=? AND work_date=? AND field=? AND status='pending'
+            """,
+            (now, ident, work_date, field),
+        )
+        cur = self._conn.execute(
+            """
+            INSERT INTO attendance_corrections(
+              user_identity, work_date, field, proposed_at, current_at, reason, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (ident, work_date, field, proposed_at, current, (reason or "").strip() or None, now, now),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM attendance_corrections WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+        return dict(row) if row else {}
+
+    def list_attendance_corrections(
+        self,
+        *,
+        identity: str | None = None,
+        status: str | None = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM attendance_corrections WHERE 1=1"
+        args: list[Any] = []
+        if identity:
+            sql += " AND LOWER(user_identity)=?"
+            args.append(self._user_identity_key(identity))
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        args.append(max(1, min(200, int(limit))))
+        return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    def get_attendance_correction(self, corr_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM attendance_corrections WHERE id=?", (int(corr_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def set_attendance_correction_status(
+        self, corr_id: int, status: str, reviewer: str
+    ) -> dict[str, Any] | None:
+        if status not in ("approved", "rejected", "pending"):
+            raise ValueError("invalid correction status")
+        row = self.get_attendance_correction(corr_id)
+        if not row:
+            return None
+        if status == "approved":
+            self.apply_punch_field(
+                str(row["user_identity"]),
+                str(row["work_date"]),
+                field=str(row["field"]),
+                at_iso=str(row["proposed_at"]),
+                source="manual",
+            )
+        self._conn.execute(
+            """
+            UPDATE attendance_corrections
+            SET status=?, reviewer_identity=?, updated_at=?
+            WHERE id=?
+            """,
+            (status, self._user_identity_key(reviewer), _utc_now_iso(), int(corr_id)),
+        )
+        self._conn.commit()
+        return self.get_attendance_correction(corr_id)
+
     def admin_set_attendance(
         self,
         identity: str,

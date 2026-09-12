@@ -52,12 +52,50 @@ def test_early_leave_is_not_penalized() -> None:
 
 
 def test_weekend_is_thursday_and_friday() -> None:
-    from inotion.web.attendance import is_weekend, workdays_in_month
+    from inotion.web.attendance import is_weekend, month_expected, workdays_in_month
 
     assert is_weekend("2026-09-10") is True  # Thursday
     assert is_weekend("2026-09-11") is True  # Friday
     assert is_weekend("2026-09-09") is False  # Wednesday
     assert workdays_in_month(2026, 9) == 22
+    sh = month_expected(1405, 6, jalali=True)
+    assert sh["holiday_days"] >= 1  # 8 شهریور ولادت پیامبر
+    assert sh["workdays"] == 31 - sh["weekend_days"] - sh["holiday_days"]
+    assert sh["expected_minutes"] == sh["workdays"] * 8 * 60
+
+
+def test_manual_checkin_after_live_needs_admin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    admin = _authed(tmp_path, monkeypatch, "09125080014", "احسان")
+    emp_phone = "09121112233"
+    captured: dict[str, str] = {}
+
+    def fake_send(*, mobile: str, code: str, timeout: float = 25.0) -> tuple[bool, str]:
+        captured["code"] = code
+        return True, "ok"
+
+    from inotion.web import pishgam_otp
+    from inotion.web.app import create_app
+
+    monkeypatch.setattr(pishgam_otp, "send_otp_sms", fake_send)
+    emp = TestClient(create_app())
+    assert emp.post("/api/auth/sms/request", json={"phone": emp_phone}).status_code == 200
+    assert emp.post(
+        "/api/auth/sms/verify",
+        json={"phone": emp_phone, "code": captured["code"], "name": "کارمند"},
+    ).status_code == 200
+    assert emp.post("/api/attendance/check-in", json={"source": "live"}).status_code == 200
+    from inotion.web.attendance import now_local, work_date_of
+
+    today = work_date_of(now_local())
+    r = emp.post(
+        "/api/attendance/check-in",
+        json={"source": "manual", "at": f"{today}T08:40", "reason": "اشتباه زدم"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body.get("pending") is True
+    team = admin.get("/api/attendance/admin/day")
+    assert any(c.get("reason") == "اشتباه زدم" for c in team.json().get("pending_corrections") or [])
 
 
 def test_live_close_yesterday_until_noon() -> None:
@@ -145,6 +183,8 @@ def test_employee_punch_and_admin_sees_all(tmp_path: Path, monkeypatch: pytest.M
     rows = team.json()["rows"]
     phones = {x.get("phone") for x in rows}
     assert "09121112233" in phones or any("09121112233" in str(x) for x in rows)
+    assert "09125080014" not in phones
+    assert not any("09125080014" in str(x.get("identity") or "") for x in rows)
 
 
 def test_manual_source_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -178,11 +218,13 @@ def test_remote_leave_and_month_hours(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "month" in me
     assert me["month"]["overtime_minutes"] == 0
 
-    month = admin.get("/api/attendance/admin/month?year=2026&month=9")
+    month = admin.get("/api/attendance/admin/month?year=1405&month=6")
     assert month.status_code == 200, month.text
     body = month.json()
-    assert body["workdays"] == 22
+    assert "شهریور" in body["label"]
+    assert body["holiday_days"] >= 1
     assert all(row["overtime_minutes"] == 0 for row in body["rows"])
+    assert all((row.get("phone") or "") != "09125080014" for row in body["rows"])
 
 
 def test_live_checkout_yesterday_before_noon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

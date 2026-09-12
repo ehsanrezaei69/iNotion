@@ -330,6 +330,74 @@ function renderGreeting(name) {
 }
 
 const WEEK_DAY_NAMES = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
+const JALALI_MONTHS = ["فروردین","اردیبهشت","خرداد","تیر","مرداد","شهریور","مهر","آبان","آذر","دی","بهمن","اسفند"];
+const GREG_MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+let attDtState = { gy: 2026, gm: 9, gd: 12, hour: 8, minute: 30, timeOn: true, onSubmit: null };
+
+function gregorianToJalali(gy, gm, gd) {
+  const gdm = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  const gy2 = gm > 2 ? gy + 1 : gy;
+  let days = 355666 + 365 * gy + Math.floor((gy2 + 3) / 4) - Math.floor((gy2 + 99) / 100) + Math.floor((gy2 + 399) / 400) + gd + gdm[gm - 1];
+  let jy = -1595 + 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) { jy += Math.floor((days - 1) / 365); days = (days - 1) % 365; }
+  let jm, jd;
+  if (days < 186) { jm = 1 + Math.floor(days / 31); jd = 1 + (days % 31); }
+  else { jm = 7 + Math.floor((days - 186) / 30); jd = 1 + ((days - 186) % 30); }
+  return { jy, jm, jd };
+}
+function jalaliToGregorian(jy, jm, jd) {
+  const jy2 = jy + 1595;
+  let days = -355668 + (365 * jy2) + Math.floor(jy2 / 33) * 8 + Math.floor(((jy2 % 33) + 3) / 4) + jd;
+  days += jm < 7 ? (jm - 1) * 31 : ((jm - 7) * 30) + 186;
+  let gy = 400 * Math.floor(days / 146097);
+  days %= 146097;
+  if (days > 36524) {
+    gy += 100 * Math.floor((days - 1) / 36524);
+    days = (days - 1) % 36524;
+    if (days >= 365) days += 1;
+  }
+  gy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) { gy += Math.floor((days - 1) / 365); days = (days - 1) % 365; }
+  let gd = days + 1;
+  const leap = (gy % 4 === 0 && gy % 100 !== 0) || (gy % 400 === 0);
+  const sal = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let gm = 1;
+  for (let i = 1; i <= 12; i++) {
+    if (gd <= sal[i]) { gm = i; break; }
+    gd -= sal[i];
+  }
+  return { gy, gm, gd };
+}
+function jalaliMonthLength(jy, jm) {
+  if (jm <= 6) return 31;
+  if (jm <= 11) return 30;
+  const g = jalaliToGregorian(jy, 12, 30);
+  const n = gregorianToJalali(g.gy, g.gm, g.gd);
+  return n.jm === 12 ? 30 : 29;
+}
+function attYmd(gy, gm, gd) {
+  return `${gy}-${String(gm).padStart(2, "0")}-${String(gd).padStart(2, "0")}`;
+}
+function parseYmd(s) {
+  const [y, m, d] = (s || "").split("-").map(Number);
+  return { gy: y, gm: m, gd: d };
+}
+function attDateFa(isoDate) {
+  if (!isoDate) return "—";
+  const d = new Date(`${isoDate}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  return d.toLocaleDateString("fa-IR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+}
+function attDateShort(isoDate) {
+  if (!isoDate) return "—";
+  const d = new Date(`${isoDate}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  return d.toLocaleDateString("fa-IR", { day: "numeric", month: "short", year: "numeric" });
+}
 
 function attClock(iso) {
   if (!iso) return "—";
@@ -345,7 +413,7 @@ function attSourceBadge(src) {
 function attStatusFa(s) {
   return {
     present: "حاضر", open: "داخل شرکت", absent: "غایب", leave: "مرخصی",
-    weekend: "تعطیل", remote: "دورکاری",
+    weekend: "تعطیل", remote: "دورکاری", holiday: "تعطیل رسمی",
   }[s] || s;
 }
 
@@ -355,7 +423,7 @@ function attLeaveTypeFa(t) {
 
 function attPolicyHint(p) {
   if (!p) return "";
-  return "ورود ۸ تا ۹ جریمه ندارد. بعد از ۹، هر ۶۰ دقیقه تأخیر ۲۰ دقیقه کسر می‌شود (۱۵→۵، ۳۰→۱۰). خروج زودتر و ناهار/استراحت کسر نمی‌شود. اضافه‌کار نداریم؛ آخر ماه فقط ساعت خالص اعلام می‌شود. تعطیل: پنجشنبه و جمعه. دورکاری فقط با تأیید ادمین. اگر خروج دیروز جا ماند، تا ۱۲ ظهر فردا می‌توان زنده بست.";
+  return "ورود ۸ تا ۹ جریمه ندارد. بعد از ۹، هر ۶۰ دقیقه تأخیر ۲۰ دقیقه کسر می‌شود (۱۵→۵، ۳۰→۱۰). خروج زودتر و ناهار/استراحت کسر نمی‌شود. اضافه‌کار نداریم؛ آخر ماه فقط ساعت خالص اعلام می‌شود. تعطیل: پنجشنبه، جمعه و تعطیلات رسمی شمسی. دورکاری فقط با تأیید ادمین. اگر ورود اشتباه زده شد، ورود دستی بزن تا ادمین تأیید کند. اگر خروج دیروز جا ماند، تا ۱۲ ظهر فردا می‌توان زنده بست.";
 }
 
 async function loadAttendanceBar() {
@@ -373,7 +441,7 @@ async function loadAttendanceBar() {
     else if (day?.check_in_at && day.check_out_at) status = `خروج ${attClock(day.check_out_at)} · خالص ${day.net_label}`;
     else if (attCache.on_remote) status = "امروز دورکاری تأییدشده";
     else if (attCache.on_leave) status = "امروز مرخصی تأییدشده داری";
-    else if (attCache.weekend) status = "امروز تعطیل است (پنجشنبه / جمعه)";
+    else if (attCache.off_day) status = `امروز تعطیل است (${attCache.off_reason || "پنجشنبه / جمعه / رسمی"})`;
     const warn = attCache.open_yesterday
       ? `<div style="color:var(--warning);font-size:12px;margin-top:4px">دیروز خروج نزدی${attCache.can_close_yesterday_live ? " — تا ۱۲ ظهر می‌توانی زنده ببندی" : " — فرصت زنده تمام شد؛ ثبت دستی بزن"}</div>`
       : "";
@@ -397,20 +465,113 @@ async function loadAttendanceBar() {
 async function attendancePunch(kind, source, extra = {}) {
   const path = kind === "in" ? "/api/attendance/check-in" : "/api/attendance/check-out";
   const res = await apiFetch(path, "POST", { source, ...extra });
+  const d = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const d = await res.json().catch(() => ({}));
     toast(d.detail || "ثبت نشد", "error");
     return;
   }
-  toast(kind === "in" ? "ورود ثبت شد" : "خروج ثبت شد");
+  if (d.pending) toast("درخواست اصلاح ثبت شد — منتظر تأیید ادمین");
+  else toast(kind === "in" ? "ورود ثبت شد" : "خروج ثبت شد");
   await loadAttendanceBar();
   if (currentView === "attendance") await renderAttendanceView();
 }
 
-async function attendanceManual(kind) {
-  const at = prompt(kind === "in" ? "ساعت ورود (مثلاً 2026-09-09T08:40)" : "ساعت خروج (مثلاً 2026-09-09T17:10)");
-  if (!at) return;
-  await attendancePunch(kind, "manual", { at });
+function attendanceManual(kind, workDate) {
+  const today = attCache?.today || attYmd(new Date().getFullYear(), new Date().getMonth() + 1, new Date().getDate());
+  const wd = workDate || today;
+  const hist = (attCache?.history || []).find(h => h.work_date === wd);
+  const day = wd === attCache?.today ? attCache?.day : hist;
+  let hour = kind === "in" ? 8 : 17;
+  let minute = kind === "in" ? 30 : 0;
+  const iso = kind === "in" ? day?.check_in_at : day?.check_out_at;
+  if (iso) {
+    const dt = new Date(iso);
+    if (!Number.isNaN(dt.getTime())) { hour = dt.getHours(); minute = dt.getMinutes(); }
+  }
+  openAttDateTimeModal({
+    title: kind === "in" ? "ورود دستی / اصلاح ورود" : "خروج دستی / اصلاح خروج",
+    workDate: wd,
+    hour,
+    minute,
+    timeOn: true,
+    onSubmit: ({ at, reason }) => attendancePunch(kind, "manual", { at, work_date: wd, reason }),
+  });
+}
+
+function openAttDateTimeModal({ title, workDate, hour = 8, minute = 30, timeOn = true, onSubmit }) {
+  const { gy, gm, gd } = parseYmd(workDate);
+  attDtState = { gy, gm, gd, hour, minute, timeOn, onSubmit };
+  el("att-dt-title").textContent = title || "ثبت ساعت";
+  el("att-dt-hour").value = String(hour).padStart(2, "0");
+  el("att-dt-minute").value = String(minute).padStart(2, "0");
+  el("att-dt-reason").value = "";
+  el("att-dt-time-row").classList.toggle("hidden", !timeOn);
+  renderAttCalendars();
+  el("att-dt-modal").classList.remove("hidden");
+}
+function closeAttDateTimeModal() { el("att-dt-modal")?.classList.add("hidden"); }
+function attCalShift(dir) {
+  let { jy, jm } = gregorianToJalali(attDtState.gy, attDtState.gm, attDtState.gd);
+  jm += dir;
+  if (jm < 1) { jm = 12; jy -= 1; }
+  if (jm > 12) { jm = 1; jy += 1; }
+  const g = jalaliToGregorian(jy, jm, Math.min(attDtState.gd, 29));
+  attDtState.gy = g.gy; attDtState.gm = g.gm; attDtState.gd = g.gd;
+  renderAttCalendars();
+}
+function renderAttCalendars() {
+  const { gy, gm, gd } = attDtState;
+  const j = gregorianToJalali(gy, gm, gd);
+  el("att-cal-j-title").textContent = `${JALALI_MONTHS[j.jm - 1]} ${j.jy}`;
+  el("att-cal-g-title").textContent = `${GREG_MONTHS[gm - 1]} ${gy}`;
+  const jFirst = jalaliToGregorian(j.jy, j.jm, 1);
+  const jFirstDate = new Date(jFirst.gy, jFirst.gm - 1, jFirst.gd);
+  const jPad = (jFirstDate.getDay() + 1) % 7; // Sat=0
+  const jLen = jalaliMonthLength(j.jy, j.jm);
+  const jBox = el("att-cal-jalali");
+  const jCells = [];
+  for (let i = 0; i < jPad; i++) jCells.push("<span></span>");
+  for (let d = 1; d <= jLen; d++) {
+    const g = jalaliToGregorian(j.jy, j.jm, d);
+    const ymd = attYmd(g.gy, g.gm, g.gd);
+    const dt = new Date(g.gy, g.gm - 1, g.gd);
+    const off = dt.getDay() === 4 || dt.getDay() === 5;
+    const sel = g.gy === gy && g.gm === gm && g.gd === gd;
+    jCells.push(`<button type="button" class="${sel ? "selected" : ""} ${off ? "off" : ""}" onclick="attPickYmd('${ymd}')">${d}</button>`);
+  }
+  jBox.innerHTML = jCells.join("");
+  const gFirst = new Date(gy, gm - 1, 1);
+  const gPad = gFirst.getDay(); // Sun=0
+  const gLen = new Date(gy, gm, 0).getDate();
+  const gBox = el("att-cal-greg");
+  const gCells = [];
+  for (let i = 0; i < gPad; i++) gCells.push('<span></span>');
+  for (let d = 1; d <= gLen; d++) {
+    const dt = new Date(gy, gm - 1, d);
+    const ymd = attYmd(gy, gm, d);
+    const off = dt.getDay() === 4 || dt.getDay() === 5;
+    const sel = d === gd;
+    gCells.push(`<button type="button" class="${sel ? "selected" : ""} ${off ? "off" : ""}" onclick="attPickYmd('${ymd}')">${d}</button>`);
+  }
+  gBox.innerHTML = gCells.join("");
+  const hh = String(el("att-dt-hour").value || attDtState.hour).padStart(2, "0");
+  const mm = String(el("att-dt-minute").value || attDtState.minute).padStart(2, "0");
+  el("att-dt-selected").textContent = `${attDateFa(attYmd(gy, gm, gd))}  ·  میلادی ${attYmd(gy, gm, gd)}  ·  ${hh}:${mm}`;
+}
+function attPickYmd(ymd) {
+  const p = parseYmd(ymd);
+  attDtState.gy = p.gy; attDtState.gm = p.gm; attDtState.gd = p.gd;
+  renderAttCalendars();
+}
+async function submitAttDateTimeModal() {
+  const hour = Math.max(0, Math.min(23, parseInt(el("att-dt-hour").value, 10) || 0));
+  const minute = Math.max(0, Math.min(59, parseInt(el("att-dt-minute").value, 10) || 0));
+  const ymd = attYmd(attDtState.gy, attDtState.gm, attDtState.gd);
+  const at = `${ymd}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  const reason = (el("att-dt-reason").value || "").trim();
+  const fn = attDtState.onSubmit;
+  closeAttDateTimeModal();
+  if (fn) await fn({ at, ymd, reason });
 }
 
 async function attendanceDeduct() {
@@ -466,28 +627,33 @@ function renderMyAttendancePanel(data) {
     `<li>${x.minutes} دقیقه — ${escHtml(x.reason)} ${attSourceBadge(x.source)}
       <button class="btn-icon" onclick="attendanceDeleteDeduct(${x.id})">✕</button></li>`
   ).join("");
-  const hist = (data.history || []).map(h => `
+  const hist = (data.history || []).map(h => {
+    const pending = (data.pending_corrections || []).filter(c => c.work_date === h.work_date);
+    const pin = pending.find(c => c.field === "check_in");
+    const pout = pending.find(c => c.field === "check_out");
+    return `
     <tr>
-      <td>${h.work_date}</td>
-      <td>${attClock(h.check_in_at)} ${attSourceBadge(h.check_in_source)}</td>
-      <td>${attClock(h.check_out_at)} ${attSourceBadge(h.check_out_source)}</td>
+      <td>${h.date?.short || attDateShort(h.work_date)}</td>
+      <td class="att-edit-cell" onclick="attendanceManual('in','${h.work_date}')">${attClock(h.check_in_at)} ${attSourceBadge(h.check_in_source)}${pin ? '<div class="att-pending">اصلاح در انتظار</div>' : ""}</td>
+      <td class="att-edit-cell" onclick="attendanceManual('out','${h.work_date}')">${attClock(h.check_out_at)} ${attSourceBadge(h.check_out_source)}${pout ? '<div class="att-pending">اصلاح در انتظار</div>' : ""}</td>
       <td>${h.late_penalty_minutes || 0}</td>
       <td>${h.net_label || "—"}</td>
-    </tr>`).join("");
+    </tr>`;
+  }).join("");
   const leaves = (data.leaves || []).map(l =>
-    `<li>${l.start_date} تا ${l.end_date} · ${attLeaveTypeFa(l.leave_type)} · ${l.status}</li>`
+    `<li>${attDateShort(l.start_date)} تا ${attDateShort(l.end_date)} · ${attLeaveTypeFa(l.leave_type)} · ${l.status}</li>`
   ).join("") || "<li>مرخصی ثبت‌شده‌ای نیست</li>";
   const month = data.month;
   const monthCard = month ? `
     <div class="att-card">
-      <h3>جمع ساعت همین ماه</h3>
+      <h3>جمع ساعت ${month.label || "همین ماه"}</h3>
       <div class="att-kpis">
         <div class="att-kpi"><b>${month.net_label}</b><small>خالص ثبت‌شده</small></div>
-        <div class="att-kpi"><b>${month.expected_label}</b><small>موظف (${month.workdays} روز کاری)</small></div>
+        <div class="att-kpi"><b>${month.expected_label}</b><small>موظف (${month.workdays} روز × ۸ ساعت)</small></div>
         <div class="att-kpi"><b>${month.late_penalty_minutes} د</b><small>جمع کسر تأخیر</small></div>
         <div class="att-kpi"><b>۰</b><small>اضافه‌کار نداریم</small></div>
       </div>
-      <p style="font-size:12px;color:var(--text-muted)">خروج زودتر و ناهار کسر نمی‌شود. فقط ورود بعد از ۹ و کسرهای ثبت‌شده کم می‌شود.</p>
+      <p style="font-size:12px;color:var(--text-muted)">روز کاری ${month.workdays} · پنجشنبه/جمعه ${month.weekend_days || 0} · تعطیل رسمی ${month.holiday_days || 0}. خروج زودتر و ناهار کسر نمی‌شود.</p>
     </div>` : "";
   return `
     ${monthCard}
@@ -495,7 +661,7 @@ function renderMyAttendancePanel(data) {
       <h3>وضعیت من</h3>
       ${kpis}
       <div class="att-actions">
-        <button class="btn btn-primary" onclick="attendancePunch('in','live')">ورود زنده</button>
+        <button class="btn btn-primary" ${day?.check_in_at ? "disabled" : ""} onclick="attendancePunch('in','live')">ورود زنده</button>
         <button class="btn btn-outline" onclick="attendancePunch('out','live')">خروج زنده</button>
         <button class="btn btn-ghost" onclick="attendanceManual('in')">ورود دستی</button>
         <button class="btn btn-ghost" onclick="attendanceManual('out')">خروج دستی</button>
@@ -540,7 +706,7 @@ async function renderAttendanceView() {
   if (hint) hint.textContent = attPolicyHint(data.policy);
   mine.innerHTML = renderMyAttendancePanel(data);
   if (!data.is_admin) {
-    adminP.classList.add("hidden");
+    adminP?.classList.add("hidden");
     adminP.innerHTML = "";
     return;
   }
@@ -571,18 +737,28 @@ async function renderAdminAttendance(box, date) {
   const pending = (d.pending_leaves || []).map(l => `
     <div class="share-member-row">
       <div><strong>${escHtml(l.name || l.user_identity)}</strong>
-        <div class="assignee-suggest-meta">${attLeaveTypeFa(l.leave_type)} · ${l.start_date} تا ${l.end_date} · ${escHtml(l.reason || "")}</div>
+        <div class="assignee-suggest-meta">${attLeaveTypeFa(l.leave_type)} · ${attDateShort(l.start_date)} تا ${attDateShort(l.end_date)} · ${escHtml(l.reason || "")}</div>
       </div>
       <div>
         <button class="btn btn-sm btn-primary" onclick="attendanceLeaveStatus(${l.id},'approved')">تأیید</button>
         <button class="btn btn-sm btn-ghost" onclick="attendanceLeaveStatus(${l.id},'rejected')">رد</button>
       </div>
     </div>`).join("") || '<p class="empty-state">درخواست معلقی نیست</p>';
+  const pendingCorr = (d.pending_corrections || []).map(c => `
+    <div class="share-member-row">
+      <div><strong>${escHtml(c.name || c.user_identity)}</strong>
+        <div class="assignee-suggest-meta">${c.field === "check_in" ? "ورود" : "خروج"} · ${attDateShort(c.work_date)} · ${attClock(c.proposed_at)} ${escHtml(c.reason || "")}</div>
+      </div>
+      <div>
+        <button class="btn btn-sm btn-primary" onclick="attendanceCorrectionStatus(${c.id},'approved')">تأیید</button>
+        <button class="btn btn-sm btn-ghost" onclick="attendanceCorrectionStatus(${c.id},'rejected')">رد</button>
+      </div>
+    </div>`).join("") || '<p class="empty-state">اصلاح معلقی نیست</p>';
   box.innerHTML = `
     <div class="att-card">
       <h3>گزارش تیم (فقط ادمین)</h3>
       <div class="att-admin-toolbar">
-        <input type="date" id="att-admin-date" value="${d.date}" onchange="renderAdminAttendance(el('att-admin-panel'), this.value)" />
+        <button class="btn btn-sm btn-outline" onclick="openAttAdminDate('${d.date}')">${d.date_info?.label || attDateFa(d.date)}</button>
         <span class="chip">حاضر ${d.counts.present}</span>
         <span class="chip chip-high">غایب ${d.counts.absent}</span>
         <span class="chip">مرخصی ${d.counts.leave}</span>
@@ -596,10 +772,30 @@ async function renderAdminAttendance(box, date) {
     </div>
     <div class="att-card" id="att-admin-month"></div>
     <div class="att-card">
+      <h3>اصلاح ورود/خروج در انتظار تأیید</h3>
+      ${pendingCorr}
+    </div>
+    <div class="att-card">
       <h3>مرخصی‌های در انتظار تأیید</h3>
       ${pending}
     </div>`;
   await renderAdminMonth(el("att-admin-month"));
+}
+
+function openAttAdminDate(current) {
+  openAttDateTimeModal({
+    title: "تاریخ گزارش تیم",
+    workDate: current,
+    timeOn: false,
+    onSubmit: ({ ymd }) => renderAdminAttendance(el("att-admin-panel"), ymd),
+  });
+}
+
+async function attendanceCorrectionStatus(id, status) {
+  const res = await apiFetch(`/api/attendance/correct/${id}/status`, "POST", { status });
+  if (!res.ok) { toast("انجام نشد", "error"); return; }
+  toast(status === "approved" ? "اصلاح تأیید شد" : "اصلاح رد شد");
+  await renderAttendanceView();
 }
 
 async function renderAdminMonth(box) {
@@ -620,7 +816,7 @@ async function renderAdminMonth(box) {
       <td>۰</td>
     </tr>`).join("");
   box.innerHTML = `
-    <h3>جمع ساعت ماه ${d.year}/${String(d.month).padStart(2, "0")} (بدون اضافه‌کار)</h3>
+    <h3>جمع ساعت ${d.label || `${d.year}/${d.month}`} (بدون اضافه‌کار)</h3>
     <div style="overflow-x:auto"><table class="att-table">
       <thead><tr><th>کارمند</th><th>روز بسته‌شده</th><th>خالص</th><th>موظف</th><th>کسر تأخیر</th><th>اضافه‌کار</th></tr></thead>
       <tbody>${rows || '<tr><td colspan="6">خالی</td></tr>'}</tbody>

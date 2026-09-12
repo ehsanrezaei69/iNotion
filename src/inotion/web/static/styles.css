@@ -558,7 +558,32 @@ input, select, textarea { font-family: var(--font); font-size: inherit; directio
 .att-status-absent { color: var(--danger); font-weight: 700; }
 .att-status-leave { color: var(--primary); font-weight: 700; }
 .att-status-weekend { color: var(--text-muted); }
+.att-status-holiday { color: var(--danger); font-weight: 700; }
 .att-status-remote { color: var(--accent, #7c5cbf); font-weight: 700; }
+.att-edit-cell { cursor: pointer; border-radius: 8px; }
+.att-edit-cell:hover { background: var(--bg-hover, rgba(125,108,247,.08)); }
+.att-pending { font-size: 11px; color: var(--warning); font-weight: 700; }
+.att-dt-box { max-width: 720px; width: min(720px, 96vw); }
+.att-cal-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.att-cal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.att-cal-week, .att-cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; text-align: center; }
+.att-cal-week { font-size: 11px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; }
+.att-cal-week.ltr { direction: ltr; }
+.att-cal-grid button {
+  border: 0; background: transparent; border-radius: 8px; padding: 7px 0; cursor: pointer;
+  font-size: 12px; color: inherit;
+}
+.att-cal-grid button:hover { background: var(--bg-hover, rgba(0,0,0,.06)); }
+.att-cal-grid button.selected { background: var(--primary); color: #fff; font-weight: 800; }
+.att-cal-grid button.off { color: var(--danger); }
+.att-cal-grid button.mute { opacity: .35; }
+.att-time-row { display: flex; align-items: center; gap: 8px; }
+.att-time-row input { width: 72px; text-align: center; font-size: 18px; font-weight: 800; padding: 8px; }
+.att-dt-reason { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.att-dt-selected { font-size: 13px; font-weight: 700; margin: 0; }
+@media (max-width: 720px) {
+  .att-cal-pair { grid-template-columns: 1fr; }
+}
 .att-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
 .att-admin-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
 

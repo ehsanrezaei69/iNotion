@@ -6,18 +6,21 @@ Company policy
   (15→5, 30→10, 60→20).
 - Early checkout is NOT penalized. Lunch/rest is NOT deducted.
 - No overtime. Month-end report is actual net hours only.
-- Weekend: Thursday + Friday.
+- Weekend: Thursday + Friday, plus official Shamsi holidays.
+- Expected hours use the current Jalali month (workdays × 8h).
 - Remote work only with admin approval.
 - Forgotten yesterday checkout can be closed live until 12:00 next day.
+- Wrong punch can be resubmitted as manual correction pending admin approval.
 """
 
 from __future__ import annotations
 
 from calendar import monthrange
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from inotion.paths import default_timezone
+from inotion.web import jalali as jal
 from inotion.web.ir_phone import normalize_ir_mobile
 
 TZ_NAME = "Asia/Tehran"
@@ -82,6 +85,21 @@ def work_date_of(dt: datetime) -> str:
 def is_weekend(work_date: str) -> bool:
     y, m, d = (int(x) for x in work_date.split("-"))
     return datetime(y, m, d, tzinfo=tz()).weekday() in WEEKEND_WEEKDAYS
+
+
+def is_public_holiday(work_date: str) -> bool:
+    return jal.is_public_holiday(work_date)
+
+
+def is_off_day(work_date: str) -> bool:
+    return is_weekend(work_date) or is_public_holiday(work_date)
+
+
+def off_reason(work_date: str) -> str | None:
+    if is_weekend(work_date):
+        wd = datetime.fromisoformat(work_date).weekday()
+        return "پنجشنبه" if wd == 3 else "جمعه"
+    return jal.holiday_title(work_date)
 
 
 def late_penalty_minutes(check_in: datetime) -> tuple[int, int]:
@@ -184,14 +202,67 @@ def yesterday_date(now: datetime | None = None) -> str:
 
 
 def month_bounds(year: int, month: int) -> tuple[str, str]:
+    """Gregorian month bounds (legacy). Prefer jalali_month_bounds for payroll."""
     last = monthrange(year, month)[1]
     return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last:02d}"
 
 
-def workdays_in_month(year: int, month: int) -> int:
-    last = monthrange(year, month)[1]
+def workdays_in_range(start: str, end: str) -> int:
     n = 0
-    for d in range(1, last + 1):
-        if date(year, month, d).weekday() not in WEEKEND_WEEKDAYS:
+    for d in jal.iter_dates(start, end):
+        if not is_off_day(d):
             n += 1
     return n
+
+
+def workdays_in_month(year: int, month: int) -> int:
+    start, end = month_bounds(year, month)
+    return workdays_in_range(start, end)
+
+
+def jalali_month_of(dt: datetime | None = None) -> tuple[int, int]:
+    local = to_local(dt or now_local()).date()
+    jy, jm, _ = jal.gregorian_to_jalali(local.year, local.month, local.day)
+    return jy, jm
+
+
+def current_month_bounds(dt: datetime | None = None) -> tuple[str, str, int, int]:
+    jy, jm = jalali_month_of(dt)
+    start, end = jal.jalali_month_bounds(jy, jm)
+    return start, end, jy, jm
+
+
+def month_expected(year: int, month: int, *, jalali: bool = True) -> dict:
+    if jalali or year < 1600:
+        start, end = jal.jalali_month_bounds(year, month)
+        jy, jm = year, month
+    else:
+        start, end = month_bounds(year, month)
+        jy, jm, _ = jal.gregorian_to_jalali(year, month, 1)
+    weekends = holidays = 0
+    work = 0
+    holiday_items = []
+    for d in jal.iter_dates(start, end):
+        if is_weekend(d):
+            weekends += 1
+        elif is_public_holiday(d):
+            holidays += 1
+            holiday_items.append({"date": d, **jal.date_info(d)})
+        else:
+            work += 1
+    expected = work * EXPECTED_NET_MINUTES
+    return {
+        "year": jy,
+        "month": jm,
+        "jalali": True,
+        "label": f"{jal.JALALI_MONTHS[jm - 1]} {jal.fa_digits(jy)}",
+        "start": start,
+        "end": end,
+        "workdays": work,
+        "weekend_days": weekends,
+        "holiday_days": holidays,
+        "holidays": holiday_items,
+        "expected_minutes": expected,
+        "expected_label": fmt_hhmm(expected),
+        "hours_per_day": EXPECTED_NET_MINUTES // 60,
+    }

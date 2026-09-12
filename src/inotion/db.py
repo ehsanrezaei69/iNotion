@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 def _now_iso() -> str:
@@ -393,6 +393,22 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         CREATE INDEX IF NOT EXISTS idx_attendance_deductions_day ON attendance_deductions(day_id);
         CREATE INDEX IF NOT EXISTS idx_leave_user ON leave_requests(user_identity, start_date);
         CREATE INDEX IF NOT EXISTS idx_leave_status ON leave_requests(status);
+        CREATE TABLE IF NOT EXISTS attendance_corrections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_identity TEXT NOT NULL,
+            work_date TEXT NOT NULL,
+            field TEXT NOT NULL CHECK (field IN ('check_in', 'check_out')),
+            proposed_at TEXT NOT NULL,
+            current_at TEXT,
+            reason TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected')),
+            reviewer_identity TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_att_corr_user ON attendance_corrections(user_identity, work_date);
+        CREATE INDEX IF NOT EXISTS idx_att_corr_status ON attendance_corrections(status);
         """
     )
 
