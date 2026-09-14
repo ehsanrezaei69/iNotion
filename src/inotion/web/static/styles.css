@@ -581,8 +581,30 @@ input, select, textarea { font-family: var(--font); font-size: inherit; directio
 .att-time-row input { width: 72px; text-align: center; font-size: 18px; font-weight: 800; padding: 8px; }
 .att-dt-reason { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-muted); }
 .att-dt-selected { font-size: 13px; font-weight: 700; margin: 0; }
+.att-leave-box { max-width: 560px; width: min(560px, 96vw); }
+.att-leave-types { display: flex; gap: 8px; flex-wrap: wrap; }
+.att-type-chip {
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2);
+  border-radius: 999px; padding: 8px 14px; font-size: 13px; font-weight: 700; cursor: pointer;
+  transition: all var(--transition);
+}
+.att-type-chip.active {
+  background: var(--grad); border-color: transparent; color: #fff;
+  box-shadow: var(--primary-glow);
+}
+.att-cal-grid button.in-range { background: var(--primary-bg); color: var(--primary); font-weight: 700; }
+.att-time-row select {
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+  color: var(--text); padding: 8px 10px; font-size: 14px; font-family: inherit;
+}
 @media (max-width: 720px) {
   .att-cal-pair { grid-template-columns: 1fr; }
+  .att-leave-types { display: grid; grid-template-columns: 1fr 1fr; }
+  .att-type-chip { text-align: center; }
+  .att-cal-grid button { padding: 10px 0; font-size: 13px; }
+  .att-time-row { flex-wrap: wrap; }
+  .att-time-row input { flex: 1; min-width: 64px; }
+  .att-kpi { flex: 1 1 40%; }
 }
 .att-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
 .att-admin-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }

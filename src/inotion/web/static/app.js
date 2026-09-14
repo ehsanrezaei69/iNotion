@@ -420,6 +420,9 @@ function attStatusFa(s) {
 function attLeaveTypeFa(t) {
   return { daily: "روزانه", hourly: "ساعتی", sick: "استعلاجی", remote: "دورکاری" }[t] || t;
 }
+function attLeaveStatusFa(s) {
+  return { pending: "در انتظار تأیید", approved: "تأیید شد", rejected: "رد شد" }[s] || s;
+}
 
 function attPolicyHint(p) {
   if (!p) return "";
@@ -575,40 +578,116 @@ async function submitAttDateTimeModal() {
 }
 
 async function attendanceDeduct() {
-  const minutes = parseInt(prompt("چند دقیقه از ساعت کاری کم شود؟") || "", 10);
-  if (!Number.isFinite(minutes) || minutes <= 0) return;
-  const reason = prompt("علت کسر (مثلاً بانک / کار شخصی)") || "";
-  if (reason.trim().length < 2) { toast("علت را بنویس", "error"); return; }
-  const res = await apiFetch("/api/attendance/deduct", "POST", { minutes, reason: reason.trim(), source: "live" });
+  el("att-deduct-reason").value = "";
+  el("att-deduct-modal").classList.remove("hidden");
+}
+function closeAttDeductModal() { el("att-deduct-modal")?.classList.add("hidden"); }
+async function submitAttDeduct() {
+  const minutes = parseInt(el("att-deduct-minutes").value, 10);
+  const reason = (el("att-deduct-reason").value || "").trim();
+  if (reason.length < 2) { toast("علت را بنویس", "error"); return; }
+  const res = await apiFetch("/api/attendance/deduct", "POST", { minutes, reason, source: "live" });
   if (!res.ok) {
     const d = await res.json().catch(() => ({}));
     toast(d.detail || "ثبت نشد", "error");
     return;
   }
+  closeAttDeductModal();
   toast("کسر ساعت ثبت شد");
   await loadAttendanceBar();
   await renderAttendanceView();
 }
 
-async function attendanceLeave() {
-  const leave_type = prompt("نوع: daily / hourly / sick / remote", "daily") || "daily";
-  const start_date = prompt("از تاریخ (YYYY-MM-DD)") || "";
-  const end_date = prompt("تا تاریخ (YYYY-MM-DD)", start_date) || start_date;
-  if (!start_date) return;
-  let minutes = null;
-  if (leave_type === "hourly") {
-    minutes = parseInt(prompt("مدت به دقیقه؟ مثلاً 120") || "", 10);
+// ── Leave modal (Jalali range picker) ─────────────────────────────────────
+let attLeaveState = { jy: 1405, jm: 6, type: "daily", start: null, end: null };
+
+function attendanceLeave() {
+  const today = attCache?.today || attYmd(new Date().getFullYear(), new Date().getMonth() + 1, new Date().getDate());
+  const j = gregorianToJalali(...Object.values(parseYmd(today)));
+  attLeaveState = { jy: j.jy, jm: j.jm, type: "daily", start: today, end: today };
+  el("att-leave-reason").value = "";
+  el("att-leave-hourly").classList.add("hidden");
+  document.querySelectorAll("#att-leave-types .att-type-chip").forEach(b =>
+    b.classList.toggle("active", b.dataset.type === "daily"));
+  renderAttLeaveCal();
+  el("att-leave-modal").classList.remove("hidden");
+}
+function closeAttLeaveModal() { el("att-leave-modal")?.classList.add("hidden"); }
+function setAttLeaveType(t) {
+  attLeaveState.type = t;
+  document.querySelectorAll("#att-leave-types .att-type-chip").forEach(b =>
+    b.classList.toggle("active", b.dataset.type === t));
+  el("att-leave-hourly").classList.toggle("hidden", t !== "hourly");
+  renderAttLeaveRange();
+}
+function attLeaveShift(dir) {
+  let { jy, jm } = attLeaveState;
+  jm += dir;
+  if (jm < 1) { jm = 12; jy -= 1; }
+  if (jm > 12) { jm = 1; jy += 1; }
+  attLeaveState.jy = jy; attLeaveState.jm = jm;
+  renderAttLeaveCal();
+}
+function attLeavePick(ymd) {
+  const s = attLeaveState;
+  if (!s.start || (s.start && s.end)) { s.start = ymd; s.end = null; }
+  else if (ymd < s.start) { s.end = s.start; s.start = ymd; }
+  else { s.end = ymd; }
+  if (s.type === "hourly") s.end = s.start;
+  renderAttLeaveCal();
+}
+function renderAttLeaveCal() {
+  const { jy, jm, start, end, type } = attLeaveState;
+  el("att-leave-cal-title").textContent = `${JALALI_MONTHS[jm - 1]} ${jy}`;
+  const first = jalaliToGregorian(jy, jm, 1);
+  const pad = (new Date(first.gy, first.gm - 1, first.gd).getDay() + 1) % 7;
+  const len = jalaliMonthLength(jy, jm);
+  const cells = [];
+  for (let i = 0; i < pad; i++) cells.push("<span></span>");
+  for (let d = 1; d <= len; d++) {
+    const g = jalaliToGregorian(jy, jm, d);
+    const ymd = attYmd(g.gy, g.gm, g.gd);
+    const dt = new Date(g.gy, g.gm - 1, g.gd);
+    const off = dt.getDay() === 4 || dt.getDay() === 5;
+    const isStart = ymd === start, isEnd = ymd === (end || start);
+    const inRange = start && end && ymd > start && ymd < end;
+    cells.push(`<button type="button" class="${isStart || isEnd ? "selected" : ""} ${inRange ? "in-range" : ""} ${off ? "off" : ""}" onclick="attLeavePick('${ymd}')">${d}</button>`);
   }
-  const reason = prompt("توضیح (اختیاری)") || "";
-  const res = await apiFetch("/api/attendance/leave", "POST", {
-    leave_type, start_date, end_date, minutes: Number.isFinite(minutes) ? minutes : null, reason,
-  });
+  el("att-leave-cal").innerHTML = cells.join("");
+  renderAttLeaveRange();
+}
+function renderAttLeaveRange() {
+  const s = attLeaveState;
+  const end = s.end || s.start;
+  const rangeTxt = s.start
+    ? (s.end && s.end !== s.start ? `${attDateFa(s.start)} تا ${attDateFa(s.end)}` : attDateFa(s.start))
+    : "روی تقویم، روز شروع و پایان را انتخاب کن";
+  el("att-leave-range").textContent = rangeTxt;
+}
+async function submitAttLeave() {
+  const s = attLeaveState;
+  if (!s.start) { toast("اول تاریخ را از تقویم انتخاب کن", "error"); return; }
+  const payload = {
+    leave_type: s.type,
+    start_date: s.start,
+    end_date: s.end || s.start,
+    reason: (el("att-leave-reason").value || "").trim(),
+  };
+  if (s.type === "hourly") {
+    const hh = Math.max(0, Math.min(23, parseInt(el("att-leave-hour").value, 10) || 0));
+    const mm = Math.max(0, Math.min(59, parseInt(el("att-leave-minute").value, 10) || 0));
+    payload.minutes = parseInt(el("att-leave-dur").value, 10);
+    payload.start_time = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+    payload.end_date = payload.start_date;
+  }
+  const res = await apiFetch("/api/attendance/leave", "POST", payload);
   if (!res.ok) {
     const d = await res.json().catch(() => ({}));
     toast(d.detail || "ثبت نشد", "error");
     return;
   }
-  toast(leave_type === "remote" ? "درخواست دورکاری ثبت شد — منتظر تأیید ادمین" : "درخواست مرخصی ثبت شد — منتظر تأیید ادمین");
+  closeAttLeaveModal();
+  toast(s.type === "remote" ? "درخواست دورکاری ثبت شد — منتظر تأیید ادمین" : "درخواست مرخصی ثبت شد — منتظر تأیید ادمین");
   await renderAttendanceView();
 }
 
@@ -641,7 +720,7 @@ function renderMyAttendancePanel(data) {
     </tr>`;
   }).join("");
   const leaves = (data.leaves || []).map(l =>
-    `<li>${attDateShort(l.start_date)} تا ${attDateShort(l.end_date)} · ${attLeaveTypeFa(l.leave_type)} · ${l.status}</li>`
+    `<li>${attDateShort(l.start_date)} تا ${attDateShort(l.end_date)} · ${attLeaveTypeFa(l.leave_type)} · ${attLeaveStatusFa(l.status)}</li>`
   ).join("") || "<li>مرخصی ثبت‌شده‌ای نیست</li>";
   const month = data.month;
   const monthCard = month ? `

@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#6d5df6" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <link rel="stylesheet" href="/static/styles.css?v=20260912a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20260914a" />
   <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js" defer></script>
 </head>
 <body>
@@ -601,9 +601,84 @@
   </div>
 </div>
 
+<div id="att-leave-modal" class="modal hidden" onclick="if(event.target===this)closeAttLeaveModal()">
+  <div class="modal-box att-leave-box">
+    <div class="modal-header">
+      <h3>درخواست مرخصی / دورکاری</h3>
+      <button type="button" class="icon-btn" onclick="closeAttLeaveModal()" aria-label="بستن">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="att-leave-types" id="att-leave-types">
+        <button type="button" class="att-type-chip active" data-type="daily" onclick="setAttLeaveType('daily')">🌴 روزانه</button>
+        <button type="button" class="att-type-chip" data-type="hourly" onclick="setAttLeaveType('hourly')">⏰ ساعتی</button>
+        <button type="button" class="att-type-chip" data-type="sick" onclick="setAttLeaveType('sick')">🤒 استعلاجی</button>
+        <button type="button" class="att-type-chip" data-type="remote" onclick="setAttLeaveType('remote')">🏠 دورکاری</button>
+      </div>
+      <div class="att-cal-head">
+        <button type="button" class="btn btn-sm btn-ghost" onclick="attLeaveShift(-1)">→</button>
+        <strong id="att-leave-cal-title"></strong>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="attLeaveShift(1)">←</button>
+      </div>
+      <div class="att-cal-week"><span>ش</span><span>ی</span><span>د</span><span>س</span><span>چ</span><span>پ</span><span>ج</span></div>
+      <div id="att-leave-cal" class="att-cal-grid"></div>
+      <p id="att-leave-range" class="att-dt-selected"></p>
+      <div id="att-leave-hourly" class="att-time-row hidden">
+        <label>از ساعت</label>
+        <input id="att-leave-hour" type="number" min="0" max="23" inputmode="numeric" value="10" />
+        <span>:</span>
+        <input id="att-leave-minute" type="number" min="0" max="59" inputmode="numeric" value="00" />
+        <label>مدت</label>
+        <select id="att-leave-dur">
+          <option value="30">۳۰ دقیقه</option>
+          <option value="60">۱ ساعت</option>
+          <option value="90">۱٫۵ ساعت</option>
+          <option value="120" selected>۲ ساعت</option>
+          <option value="180">۳ ساعت</option>
+          <option value="240">۴ ساعت</option>
+        </select>
+      </div>
+      <label class="att-dt-reason">توضیح (اختیاری)
+        <input id="att-leave-reason" type="text" maxlength="400" placeholder="مثلاً کار شخصی / پزشکی" />
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" onclick="closeAttLeaveModal()">انصراف</button>
+      <button type="button" class="btn btn-primary" onclick="submitAttLeave()">ثبت درخواست</button>
+    </div>
+  </div>
+</div>
+
+<div id="att-deduct-modal" class="modal hidden" onclick="if(event.target===this)closeAttDeductModal()">
+  <div class="modal-box modal-sm">
+    <div class="modal-header">
+      <h3>کسر از ساعت کاری</h3>
+      <button type="button" class="icon-btn" onclick="closeAttDeductModal()" aria-label="بستن">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="att-time-row">
+        <label>مدت</label>
+        <select id="att-deduct-minutes">
+          <option value="15">۱۵ دقیقه</option>
+          <option value="30" selected>۳۰ دقیقه</option>
+          <option value="60">۱ ساعت</option>
+          <option value="90">۱٫۵ ساعت</option>
+          <option value="120">۲ ساعت</option>
+        </select>
+      </div>
+      <label class="att-dt-reason">علت کسر
+        <input id="att-deduct-reason" type="text" maxlength="240" placeholder="مثلاً بانک / کار شخصی" />
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" onclick="closeAttDeductModal()">انصراف</button>
+      <button type="button" class="btn btn-primary" onclick="submitAttDeduct()">ثبت کسر</button>
+    </div>
+  </div>
+</div>
+
 <!-- Toasts -->
 <div id="toast-container"></div>
 
-<script src="/static/app.js?v=20260912a"></script>
+<script src="/static/app.js?v=20260914a"></script>
 </body>
 </html>
