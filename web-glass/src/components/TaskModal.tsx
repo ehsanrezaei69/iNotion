@@ -552,7 +552,7 @@ export function TaskModal() {
                   onKeyDown={(e) => e.key === "Enter" && addComment()}
                 />
                 <button className="btn btn-primary btn-sm" onClick={addComment}>
-                  <Icon name="send" size={14} flip />
+                  <Icon name="send" size={14} />
                 </button>
               </div>
             </div>

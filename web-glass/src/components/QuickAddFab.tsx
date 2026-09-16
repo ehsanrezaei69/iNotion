@@ -105,7 +105,7 @@ export function QuickAddFab() {
           aria-label={open ? "ثبت تسک" : "افزودن سریع تسک"}
           aria-expanded={open}
         >
-          <Icon name={open ? "send" : "plus"} size={open ? 18 : 22} flip={open} />
+          <Icon name={open ? "send" : "plus"} size={open ? 18 : 22} />
         </button>
       </div>
     </div>

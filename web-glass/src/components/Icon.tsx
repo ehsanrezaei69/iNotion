@@ -118,8 +118,8 @@ const PATHS: Record<string, JSX.Element> = {
   ),
   send: (
     <>
-      <path d="m22 2-7 20-4-9-9-4Z" />
-      <path d="M22 2 11 13" />
+      <path d="M19 12H5" />
+      <path d="m12 5-7 7 7 7" />
     </>
   ),
   x: (

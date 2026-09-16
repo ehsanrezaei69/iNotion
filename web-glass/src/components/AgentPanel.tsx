@@ -280,7 +280,7 @@ export function AgentPanel() {
             disabled={!input.trim() || busy}
             aria-label="ارسال"
           >
-            <Icon name="send" size={16} flip />
+            <Icon name="send" size={16} />
           </button>
         </div>
       </div>

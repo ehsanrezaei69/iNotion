@@ -1436,9 +1436,11 @@ body.is-dnd .content { overscroll-behavior: none; }
   display: flex; align-items: center;
   overflow: hidden;
   background: var(--grad); color: #fff;
-  border: 1px solid transparent;
-  box-shadow: 0 12px 30px -6px rgba(59, 110, 240, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  border: none;
+  box-shadow: 0 10px 26px -8px rgba(29, 78, 216, 0.5);
   pointer-events: auto;
+  isolation: isolate;
+  transform: translateZ(0);
   transition:
     width 0.52s var(--spring),
     height 0.42s var(--spring),
@@ -1450,8 +1452,8 @@ body.is-dnd .content { overscroll-behavior: none; }
 }
 .fab.open .fab-surface {
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0.18));
-  border-color: rgba(255, 255, 255, 0.55);
-  box-shadow: 0 10px 40px -16px rgba(20, 27, 51, 0.28), var(--glass-hi);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 10px 40px -16px rgba(20, 27, 51, 0.28);
   backdrop-filter: blur(22px) saturate(180%);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
 }
@@ -1472,7 +1474,7 @@ body.is-dnd .content { overscroll-behavior: none; }
 .fab.open .fab-btn {
   width: 48px; height: 48px; margin: 8px;
   background: var(--grad); color: #fff;
-  box-shadow: 0 8px 18px -6px rgba(59, 110, 240, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  box-shadow: 0 8px 18px -6px rgba(29, 78, 216, 0.5);
 }
 .fab-input {
   flex: 1; min-width: 0; border: none; background: transparent; outline: none;
