@@ -1,0 +1,28 @@
+{
+  "name": "آینوشن — فضای کاری هوشمند",
+  "short_name": "آینوشن",
+  "description": "مدیریت وظایف هوشمند با دستیار هوش مصنوعی",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "lang": "fa",
+  "dir": "rtl",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "categories": ["productivity", "utilities"],
+  "shortcuts": [
+    {
+      "name": "تسک جدید",
+      "url": "/?action=new-task",
+      "description": "ایجاد تسک جدید"
+    }
+  ]
+}

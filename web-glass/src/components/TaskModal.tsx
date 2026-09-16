@@ -1,0 +1,652 @@
+/** مودال تسک — جزئیات کامل: زیرتسک، پیوست، گفتگو، تاریخچه، زمان */
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, uploadAttachment } from "../api";
+import { useApp } from "../store";
+import { Icon } from "./Icon";
+import { JalaliDateInput } from "./JalaliDateInput";
+import {
+  enNum, faDateTime, faNum, fmtMinutesFa, PRIORITY_FA, RECURRENCE_FA, STATUS_FA,
+} from "../utils/fa";
+import type {
+  ActivityItem, Attachment, Comment, Priority, Recurrence, Subtask,
+  TaskStatus, TimeLog, TimeLogSummary, UserSearchResult,
+} from "../types";
+
+type Tab = "details" | "subtasks" | "comments" | "activity" | "time";
+
+export function TaskModal() {
+  const { taskModal, closeTaskModal, currentBoardId, tasks, toast, refresh, loadStats, loadInbox } =
+    useApp();
+  const isNew = taskModal?.mode === "new";
+  const boardId = taskModal?.boardId || currentBoardId;
+
+  const [tab, setTab] = useState<Tab>("details");
+  const [title, setTitle] = useState("");
+  const [status, setStatus] = useState<TaskStatus>("todo");
+  const [priority, setPriority] = useState<Priority>("medium");
+  const [due, setDue] = useState("");
+  const [recurrence, setRecurrence] = useState<Recurrence | "">("");
+  const [tagsStr, setTagsStr] = useState("");
+  const [body, setBody] = useState("");
+  const [reminderAt, setReminderAt] = useState("");
+  const [assigneeId, setAssigneeId] = useState("");
+  const [assigneeLabel, setAssigneeLabel] = useState("");
+  const [suggest, setSuggest] = useState<UserSearchResult[]>([]);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestIdx, setSuggestIdx] = useState(-1);
+  const suggestTimer = useRef<number | null>(null);
+
+  const [subtasks, setSubtasks] = useState<Subtask[]>([]);
+  const [newSub, setNewSub] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [newComment, setNewComment] = useState("");
+  const [activity, setActivity] = useState<ActivityItem[]>([]);
+  const [timeLogs, setTimeLogs] = useState<TimeLog[]>([]);
+  const [timeSummary, setTimeSummary] = useState<TimeLogSummary | null>(null);
+  const [logMin, setLogMin] = useState("");
+  const [logNote, setLogNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const taskId = taskModal?.taskId;
+
+  /* ── بارگذاری ── */
+  const loadSub = useCallback(async () => {
+    if (!boardId || !taskId) return;
+    try {
+      setSubtasks(await api.subtasks(boardId, taskId));
+    } catch { /* silent */ }
+  }, [boardId, taskId]);
+  const loadAtt = useCallback(async () => {
+    if (!boardId || !taskId) return;
+    try {
+      setAttachments(await api.attachments(boardId, taskId));
+    } catch { /* silent */ }
+  }, [boardId, taskId]);
+  const loadComments = useCallback(async () => {
+    if (!boardId || !taskId) return;
+    try {
+      setComments(await api.comments(boardId, taskId));
+    } catch { /* silent */ }
+  }, [boardId, taskId]);
+  const loadActivity = useCallback(async () => {
+    if (!boardId || !taskId) return;
+    try {
+      setActivity(await api.activity(boardId, taskId));
+    } catch { /* silent */ }
+  }, [boardId, taskId]);
+  const loadTime = useCallback(async () => {
+    if (!boardId || !taskId) return;
+    try {
+      const d = await api.timeLogs(boardId, taskId);
+      setTimeLogs(d.items || []);
+      setTimeSummary(d.summary || null);
+    } catch { /* silent */ }
+  }, [boardId, taskId]);
+
+  useEffect(() => {
+    if (!taskModal) return;
+    setTab("details");
+    setSuggestOpen(false);
+    if (taskModal.mode === "new") {
+      setTitle(""); setStatus("todo"); setPriority("medium"); setDue("");
+      setRecurrence(""); setTagsStr(""); setBody(""); setReminderAt("");
+      setAssigneeId(""); setAssigneeLabel("");
+      setSubtasks([]); setAttachments([]); setComments([]); setActivity([]);
+      setTimeLogs([]); setTimeSummary(null);
+      return;
+    }
+    if (!boardId || !taskId) return;
+    (async () => {
+      try {
+        const t = await api.getTask(boardId, taskId);
+        setTitle(t.title || "");
+        setStatus(t.status || "todo");
+        setPriority(t.priority || "medium");
+        setDue(t.due_at ? t.due_at.slice(0, 10) : "");
+        setTagsStr(t.tags || "");
+        setBody(t.body || "");
+        setRecurrence(t.recurrence || "");
+        const id = (t.assignee_email || "").trim();
+        if (id) {
+          try {
+            const users = await api.searchUsers(id, 20);
+            const match = users.find((u) => (u.identity || u.email || u.phone) === id);
+            setAssigneeId(id);
+            setAssigneeLabel(match?.name ? `${match.name} · ${id}` : id);
+          } catch {
+            setAssigneeId(id);
+            setAssigneeLabel(id);
+          }
+        } else {
+          setAssigneeId(""); setAssigneeLabel("");
+        }
+      } catch {
+        toast("تسک پیدا نشد", "error");
+        closeTaskModal();
+      }
+      void loadSub(); void loadAtt(); void loadComments(); void loadActivity(); void loadTime();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskModal]);
+
+  /* ── پیشنهاد مسئول ── */
+  const searchUsers = (q: string) => {
+    setAssigneeLabel(q);
+    if (!q.trim()) setAssigneeId("");
+    else if (assigneeId && !q.includes(assigneeId)) setAssigneeId("");
+    if (suggestTimer.current) window.clearTimeout(suggestTimer.current);
+    suggestTimer.current = window.setTimeout(async () => {
+      try {
+        const users = await api.searchUsers(q.trim(), 20);
+        setSuggest(users);
+        setSuggestOpen(true);
+        setSuggestIdx(-1);
+      } catch { /* silent */ }
+    }, 180);
+  };
+
+  const pickUser = (u: UserSearchResult) => {
+    const identity = u.identity || u.email || u.phone || "";
+    if (!(u.name || "").trim()) {
+      toast("این کاربر نام ندارد؛ اول برایش نام تعریف کنید", "error");
+      return;
+    }
+    setAssigneeId(identity);
+    setAssigneeLabel(`${u.name} · ${identity}`);
+    setSuggestOpen(false);
+  };
+
+  /* ── ذخیره ── */
+  const save = async () => {
+    if (!title.trim()) {
+      toast("عنوان تسک نمی‌تواند خالی باشد", "error");
+      return;
+    }
+    if (assigneeLabel.trim() && !assigneeId) {
+      toast("مسئول را از فهرست پیشنهادها انتخاب کنید", "error");
+      return;
+    }
+    const payload = {
+      title: title.trim(),
+      body,
+      status,
+      priority,
+      due_at: due || null,
+      tags: tagsStr.split(",").map((t) => t.trim()).filter(Boolean),
+      assignee_email: assigneeId || null,
+      recurrence: (recurrence || null) as Recurrence,
+    };
+    setBusy(true);
+    try {
+      if (isNew) {
+        await api.createTask(currentBoardId!, payload);
+        toast("تسک ساخته شد");
+      } else {
+        await api.patchTask(boardId!, taskId!, payload);
+        toast("تسک به‌روزرسانی شد");
+      }
+      closeTaskModal();
+      await refresh();
+      void loadStats(); void loadInbox();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "ذخیره نشد", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!taskId || !boardId || !window.confirm("این تسک برای همیشه حذف شود؟")) return;
+    try {
+      await api.deleteTask(boardId, taskId);
+      toast("تسک حذف شد", "info");
+      closeTaskModal();
+      await refresh();
+      void loadStats(); void loadInbox();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "حذف نشد", "error");
+    }
+  };
+
+  const saveReminder = async () => {
+    if (!taskId || !boardId || !reminderAt) return;
+    try {
+      await api.addReminder(boardId, taskId, reminderAt);
+      toast("یادآور ثبت شد");
+      setReminderAt("");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "ثبت نشد", "error");
+    }
+  };
+
+  const addSubtask = async () => {
+    if (!taskId || !boardId || !newSub.trim()) return;
+    try {
+      await api.createTask(boardId, {
+        title: newSub.trim(), parent_id: taskId, status: "todo", priority: "medium",
+      });
+      setNewSub("");
+      void loadSub();
+    } catch { toast("زیرتسک ساخته نشد", "error"); }
+  };
+
+  const toggleSub = async (id: number, done: boolean) => {
+    if (!boardId) return;
+    await api.patchTask(boardId, id, { status: done ? "done" : "todo" }).catch(() => {});
+    void loadSub();
+    void refresh();
+  };
+
+  const deleteSub = async (id: number) => {
+    if (!boardId) return;
+    await api.deleteTask(boardId, id).catch(() => {});
+    void loadSub();
+  };
+
+  const onUpload = async (file?: File | null) => {
+    if (!file || !boardId || !taskId) return;
+    try {
+      await uploadAttachment(boardId, taskId, file);
+      toast("فایل پیوست شد");
+      void loadAtt();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "آپلود نشد", "error");
+    }
+  };
+
+  const addComment = async () => {
+    if (!taskId || !boardId || !newComment.trim()) return;
+    try {
+      await api.addComment(boardId, taskId, newComment.trim());
+      setNewComment("");
+      void loadComments();
+    } catch { toast("نظر ثبت نشد", "error"); }
+  };
+
+  const addLog = async () => {
+    const mins = parseInt(enNum(logMin), 10);
+    if (!taskId || !boardId || !Number.isFinite(mins) || mins <= 0) {
+      toast("دقیقه معتبر وارد کنید", "error");
+      return;
+    }
+    try {
+      await api.addTimeLog(boardId, taskId, mins, logNote.trim() || null);
+      setLogMin(""); setLogNote("");
+      toast("زمان ثبت شد");
+      void loadTime(); void loadActivity();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "ثبت نشد", "error");
+    }
+  };
+
+  if (!taskModal) return null;
+
+  const TABS: { id: Tab; label: string; icon: Parameters<typeof Icon>[0]["name"] }[] = [
+    { id: "details", label: "جزئیات", icon: "pencil" },
+    { id: "subtasks", label: "زیرتسک‌ها", icon: "list" },
+    { id: "comments", label: "گفتگو", icon: "message" },
+    { id: "activity", label: "تاریخچه", icon: "history" },
+    { id: "time", label: "زمان", icon: "timer" },
+  ];
+
+  return (
+    <div className="modal-veil" onClick={(e) => e.target === e.currentTarget && closeTaskModal()}>
+      <div className="modal glass-strong task-modal" role="dialog" aria-modal="true">
+        <div className="modal-head">
+          <h3>{isNew ? "تسک جدید" : "ویرایش تسک"}</h3>
+          <button className="icon-btn" onClick={closeTaskModal} aria-label="بستن">
+            <Icon name="x" size={17} />
+          </button>
+        </div>
+
+        {!isNew && (
+          <div className="seg-tabs" role="tablist">
+            {TABS.map((t) => (
+              <button
+                key={t.id}
+                role="tab"
+                aria-selected={tab === t.id}
+                className={`seg-tab ${tab === t.id ? "active" : ""}`}
+                onClick={() => setTab(t.id)}
+              >
+                <Icon name={t.icon} size={14} />
+                {t.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="modal-body">
+          {(isNew || tab === "details") && (
+            <div className="form">
+              <input
+                className="input input-title"
+                type="text"
+                placeholder="عنوان تسک…"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                autoFocus={isNew}
+                onKeyDown={(e) => e.key === "Enter" && isNew && save()}
+              />
+              <div className="form-grid">
+                <label className="field">
+                  <span className="field-label">وضعیت</span>
+                  <select className="input select" value={status} onChange={(e) => setStatus(e.target.value as TaskStatus)}>
+                    <option value="todo">{STATUS_FA.todo}</option>
+                    <option value="doing">{STATUS_FA.doing}</option>
+                    <option value="done">{STATUS_FA.done}</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span className="field-label">اولویت</span>
+                  <select className="input select" value={priority} onChange={(e) => setPriority(e.target.value as Priority)}>
+                    <option value="high">{PRIORITY_FA.high}</option>
+                    <option value="medium">{PRIORITY_FA.medium}</option>
+                    <option value="low">{PRIORITY_FA.low}</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span className="field-label">سررسید</span>
+                  <JalaliDateInput value={due} onChange={setDue} placeholder="بدون سررسید" />
+                </label>
+                <label className="field">
+                  <span className="field-label">تکرار</span>
+                  <select className="input select" value={recurrence ?? ""} onChange={(e) => setRecurrence(e.target.value as Recurrence | "")}>
+                    <option value="">یک‌بار</option>
+                    <option value="daily">{RECURRENCE_FA.daily}</option>
+                    <option value="weekly">{RECURRENCE_FA.weekly}</option>
+                    <option value="monthly">{RECURRENCE_FA.monthly}</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="field">
+                <span className="field-label">مسئول انجام</span>
+                <div className="assignee">
+                  <input
+                    className="input"
+                    type="text"
+                    placeholder="جستجو با نام، ایمیل یا موبایل…"
+                    value={assigneeLabel}
+                    autoComplete="off"
+                    onFocus={() => searchUsers(assigneeLabel)}
+                    onChange={(e) => searchUsers(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (!suggestOpen || !suggest.length) return;
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setSuggestIdx((i) => Math.min(suggest.length - 1, i + 1));
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setSuggestIdx((i) => Math.max(0, i - 1));
+                      } else if (e.key === "Enter" && suggestIdx >= 0) {
+                        e.preventDefault();
+                        pickUser(suggest[suggestIdx]);
+                      } else if (e.key === "Escape") {
+                        setSuggestOpen(false);
+                      }
+                    }}
+                    onBlur={() => window.setTimeout(() => setSuggestOpen(false), 180)}
+                  />
+                  {suggestOpen && (
+                    <div className="suggest glass-strong">
+                      {suggest.length === 0 && (
+                        <div className="suggest-empty">کاربری پیدا نشد</div>
+                      )}
+                      {suggest.map((u, i) => (
+                        <button
+                          key={(u.identity || u.email || u.phone || "") + i}
+                          type="button"
+                          className={`suggest-item ${i === suggestIdx ? "active" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            pickUser(u);
+                          }}
+                        >
+                          <span className="avatar xs">{(u.name || "؟").charAt(0)}</span>
+                          <span className="suggest-name">{u.name || "بدون نام"}</span>
+                          <span className="suggest-meta" dir="ltr">
+                            {u.identity || u.email || u.phone}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </label>
+
+              <label className="field">
+                <span className="field-label">برچسب‌ها (با ویرگول)</span>
+                <input
+                  className="input"
+                  type="text"
+                  placeholder="مثلاً: کار، فنی، مهم"
+                  value={tagsStr}
+                  onChange={(e) => setTagsStr(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">توضیحات</span>
+                <textarea
+                  className="input textarea"
+                  rows={4}
+                  placeholder="توضیحات تسک…"
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                />
+              </label>
+
+              {!isNew && (
+                <>
+                  <div className="field-row">
+                    <label className="field grow">
+                      <span className="field-label">یادآور</span>
+                      <JalaliDateInput value={reminderAt} onChange={setReminderAt} withTime placeholder="انتخاب زمان یادآور…" />
+                    </label>
+                    <button className="btn btn-glass btn-sm field-btn" onClick={saveReminder} disabled={!reminderAt}>
+                      <Icon name="bell" size={14} />
+                      ثبت یادآور
+                    </button>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">پیوست‌ها</span>
+                    <div className="att-list">
+                      {attachments.map((a) => (
+                        <div key={a.id} className="att-item">
+                          <Icon name="paperclip" size={14} />
+                          <span className="att-name">{a.filename}</span>
+                          <button
+                            className="icon-btn sm danger"
+                            onClick={async () => {
+                              await api.deleteAttachment(a.id).catch(() => {});
+                              void loadAtt();
+                            }}
+                            aria-label="حذف پیوست"
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        </div>
+                      ))}
+                      <label className="att-add">
+                        <Icon name="plus" size={14} />
+                        افزودن فایل
+                        <input type="file" hidden onChange={(e) => { void onUpload(e.target.files?.[0]); e.target.value = ""; }} />
+                      </label>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {!isNew && tab === "subtasks" && (
+            <div className="pane">
+              <div className="sub-list">
+                {subtasks.map((s) => (
+                  <div key={s.id} className={`sub-item ${s.status === "done" ? "done" : ""}`}>
+                    <button
+                      className={`check ${s.status === "done" ? "on" : ""}`}
+                      onClick={() => toggleSub(s.id, s.status !== "done")}
+                      aria-label="تغییر وضعیت"
+                    >
+                      {s.status === "done" && <Icon name="check" size={12} />}
+                    </button>
+                    <span className="sub-title">{s.title}</span>
+                    <button className="icon-btn sm danger" onClick={() => deleteSub(s.id)} aria-label="حذف">
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </div>
+                ))}
+                {subtasks.length === 0 && <p className="pane-empty">زیرتسکی نیست</p>}
+              </div>
+              <div className="inline-add">
+                <input
+                  className="input"
+                  placeholder="زیرتسک جدید…"
+                  value={newSub}
+                  onChange={(e) => setNewSub(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && addSubtask()}
+                />
+                <button className="btn btn-glass btn-sm" onClick={addSubtask}>
+                  <Icon name="plus" size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!isNew && tab === "comments" && (
+            <div className="pane">
+              <div className="comment-list">
+                {comments.map((c) => (
+                  <div key={c.id} className="comment">
+                    <span className="avatar xs">{c.author_email.charAt(0).toUpperCase()}</span>
+                    <div className="comment-body">
+                      <div className="comment-head">
+                        <b>{c.author_email}</b>
+                        <span>{faDateTime(c.created_at)}</span>
+                      </div>
+                      <p>{c.body}</p>
+                    </div>
+                    <button
+                      className="icon-btn sm danger"
+                      onClick={async () => {
+                        await api.deleteComment(c.id).catch(() => {});
+                        void loadComments();
+                      }}
+                      aria-label="حذف نظر"
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </div>
+                ))}
+                {comments.length === 0 && <p className="pane-empty">هنوز گفتگویی نیست</p>}
+              </div>
+              <div className="inline-add">
+                <input
+                  className="input"
+                  placeholder="نظر شما…"
+                  value={newComment}
+                  onChange={(e) => setNewComment(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && addComment()}
+                />
+                <button className="btn btn-primary btn-sm" onClick={addComment}>
+                  <Icon name="send" size={14} flip />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!isNew && tab === "activity" && (
+            <div className="pane">
+              {activity.length === 0 && <p className="pane-empty">فعالیتی ثبت نشده است</p>}
+              <div className="timeline">
+                {activity.map((a) => (
+                  <div key={a.id} className="timeline-item">
+                    <span className="timeline-dot" />
+                    <div>
+                      <b>{a.action}</b>
+                      {a.detail && <span className="timeline-detail">{a.detail}</span>}
+                      <span className="timeline-date">{faDateTime(a.created_at)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!isNew && tab === "time" && (
+            <div className="pane">
+              <div className="time-summary glass">
+                <Icon name="timer" size={18} />
+                <div>
+                  <b>{fmtMinutesFa(timeSummary?.total_minutes)}</b>
+                  <span>مجموع زمان ثبت‌شده</span>
+                </div>
+              </div>
+              {!!timeSummary?.by_user?.length && (
+                <div className="time-users">
+                  {timeSummary.by_user.map((u) => (
+                    <span key={u.actor_email} className="chip">
+                      {u.actor_email || "ناشناس"}: {fmtMinutesFa(u.total_minutes)}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="comment-list">
+                {timeLogs.map((l) => (
+                  <div key={l.id} className="comment">
+                    <span className="avatar xs">{(l.actor_email || "؟").charAt(0).toUpperCase()}</span>
+                    <div className="comment-body">
+                      <div className="comment-head">
+                        <b>{l.actor_email || "ناشناس"}</b>
+                        <span>{faDateTime(l.created_at)}</span>
+                      </div>
+                      <p>
+                        {fmtMinutesFa(l.minutes_spent)}
+                        {l.note ? ` — ${l.note}` : ""}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+                {timeLogs.length === 0 && <p className="pane-empty">زمانی ثبت نشده است</p>}
+              </div>
+              <div className="inline-add">
+                <input
+                  className="input time-min"
+                  inputMode="numeric"
+                  placeholder="دقیقه"
+                  value={logMin}
+                  onChange={(e) => setLogMin(e.target.value.replace(/[^۰-۹0-9]/g, ""))}
+                />
+                <input
+                  className="input"
+                  placeholder="توضیح (اختیاری)"
+                  value={logNote}
+                  onChange={(e) => setLogNote(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && addLog()}
+                />
+                <button className="btn btn-glass btn-sm" onClick={addLog}>ثبت</button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="modal-foot">
+          <button className="btn btn-primary" onClick={save} disabled={busy}>
+            <Icon name="check" size={16} />
+            {isNew ? "ساخت تسک" : "ذخیره تغییرات"}
+          </button>
+          {!isNew && (
+            <button className="btn btn-danger-ghost" onClick={remove}>
+              <Icon name="trash" size={15} />
+              حذف
+            </button>
+          )}
+          <button className="btn btn-ghost" onClick={closeTaskModal}>انصراف</button>
+        </div>
+      </div>
+    </div>
+  );
+}

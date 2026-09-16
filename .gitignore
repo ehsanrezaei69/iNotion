@@ -12,3 +12,12 @@ build/
 client_secret*.json
 credentials.json
 token.json
+node_modules/
+.pw-deps/
+backups/
+web-next/dist-new/
+web-next/dist-new2/
+web-next/Fonts/
+web-next/o/
+web-next/*.jpg
+web-next/ivan-pardis*.png
