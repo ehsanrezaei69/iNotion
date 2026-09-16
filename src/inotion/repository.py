@@ -59,9 +59,11 @@ class Repository:
         return self._owner or ""
 
     def _accessible_board_ids(self) -> list[int]:
-        """Boards that current user can access (owned + shared)."""
+        """Boards that current user can access (owned + explicitly shared)."""
         if not self._owner:
-            rows = self._conn.execute("SELECT id FROM boards ORDER BY id ASC").fetchall()
+            rows = self._conn.execute(
+                "SELECT id FROM boards WHERE IFNULL(owner_email, '') = '' ORDER BY id ASC"
+            ).fetchall()
             return [int(r["id"]) for r in rows]
         rows = self._conn.execute(
             """
@@ -225,7 +227,8 @@ class Repository:
                   (SELECT COUNT(*) FROM tasks t WHERE t.board_id = b.id) AS task_count
                 FROM boards b
                 {owner_join_sql}
-                ORDER BY b.owner_email COLLATE NOCASE, b.position ASC, b.id ASC
+                WHERE IFNULL(b.owner_email, '') = ''
+                ORDER BY b.position ASC, b.id ASC
                 """
             ).fetchall()
         return [dict(r) for r in rows]
@@ -324,8 +327,6 @@ class Repository:
             )
         self._conn.commit()
         self.add_activity(tid, actor_email or owner, "created", f"تسک «{title}» ایجاد شد")
-        if assignee_email:
-            self.ensure_board_member(bid, assignee_email.strip().lower(), role="editor")
         return tid
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
@@ -430,6 +431,8 @@ class Repository:
             params.append(self._owner)
         eff_board = board_id if board_id is not None else self._board_id
         if eff_board is not None:
+            if self._owner and not self.board_owned(int(eff_board)):
+                return []
             where.append("t.board_id = ?")
             params.append(eff_board)
         if not include_subtasks:
@@ -723,14 +726,6 @@ class Repository:
         if ok and changes:
             actor = actor_email or self._owner or ""
             self.add_activity(task_id, actor, "updated", " | ".join(changes))
-
-        # Assignee must see the board where the task lives.
-        if ok and assignee_email is not None:
-            normalized_assignee = assignee_email.strip().lower() if assignee_email else None
-            if normalized_assignee and old:
-                bid = int(old["board_id"]) if old.get("board_id") else None
-                if bid:
-                    self.ensure_board_member(bid, normalized_assignee, role="editor")
         return ok
 
     def _spawn_recurrence(self, task: dict[str, Any]) -> None:
@@ -989,15 +984,20 @@ class Repository:
     def list_due_reminders(self) -> list[dict[str, Any]]:
         """Reminders whose remind_at has passed and haven't been sent yet."""
         now = _utc_now_iso()
+        owner_sql = ""
+        params: list[Any] = [now]
+        if self._owner:
+            owner_sql = " AND t.owner_email = ?"
+            params.append(self._owner)
         rows = self._conn.execute(
-            """
+            f"""
             SELECT r.*, t.title AS task_title, t.owner_email
             FROM reminders r
             JOIN tasks t ON t.id = r.task_id
-            WHERE r.sent = 0 AND r.remind_at <= ?
+            WHERE r.sent = 0 AND r.remind_at <= ?{owner_sql}
             ORDER BY r.remind_at ASC
             """,
-            (now,),
+            params,
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1433,7 +1433,7 @@ class Repository:
         return out
 
     def ensure_board_member(self, board_id: int, user_email: str, role: str = "editor") -> None:
-        """Grant board access (used when assigning a task so assignee can open it)."""
+        """Grant board access. Only call from explicit share, never from task assign."""
         bid = int(board_id)
         target = (user_email or "").strip().lower()
         if not target or role not in ("viewer", "editor"):
@@ -1482,6 +1482,26 @@ class Repository:
         if target == owner:
             return
         self.ensure_board_member(bid, target, role=role)
+
+    def unshare_board(self, board_id: int, user_email: str) -> bool:
+        if not self._owner:
+            raise ValueError("no user context")
+        bid = int(board_id)
+        target = user_email.strip().lower()
+        row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (bid,)).fetchone()
+        if not row:
+            raise ValueError("board not found")
+        owner = str(row["owner_email"] or "").strip().lower()
+        if owner != self._owner:
+            raise ValueError("only board owner can unshare")
+        if target == owner:
+            raise ValueError("cannot remove board owner")
+        cur = self._conn.execute(
+            "DELETE FROM board_members WHERE board_id = ? AND user_email = ?",
+            (bid, target),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def list_board_members(self, board_id: int) -> list[dict[str, Any]]:
         bid = int(board_id)

@@ -1298,7 +1298,10 @@ async function refreshShareMembers() {
     const role = m.role === "owner" ? "مالک" : (m.role === "editor" ? "ویرایشگر" : "بیننده");
     return `<div class="share-member-row">
       <div><strong>${escHtml(name)}</strong><div class="assignee-suggest-meta">${escHtml(id)}</div></div>
-      <span class="status-badge status-todo">${escHtml(role)}</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="status-badge status-todo">${escHtml(role)}</span>
+        ${m.role === "owner" ? "" : `<button type="button" class="btn btn-sm btn-ghost" onclick="unshareBoardUser('${escHtml(id)}')">حذف</button>`}
+      </div>
     </div>`;
   }).join("");
 }
@@ -1356,6 +1359,20 @@ async function shareCurrentBoard() {
   toast("عضو به برد اضافه شد");
   el("share-user-identity").value = "";
   el("share-user-display").value = "";
+  await refreshShareMembers();
+  await loadBoards();
+}
+
+async function unshareBoardUser(user) {
+  if (!user) return;
+  if (!confirm("این عضو از برد حذف شود؟ تسک‌های اختصاص‌داده‌شده در «وظایف من» می‌مانند ولی کل برد را نمی‌بیند.")) return;
+  const res = await apiFetch(`/api/task-boards/${currentBoardId}/share?user=${encodeURIComponent(user)}`, "DELETE");
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    toast(err.detail || "حذف نشد", "error");
+    return;
+  }
+  toast("دسترسی برد برداشته شد");
   await refreshShareMembers();
   await loadBoards();
 }

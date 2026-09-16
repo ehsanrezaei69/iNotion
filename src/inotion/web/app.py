@@ -143,8 +143,7 @@ def get_repo_board(board_id: int, request: Request) -> Iterator[Repository]:
             probe.close()
             raise HTTPException(status_code=404, detail="board not found")
         probe.close()
-        # Board-scoped repository intentionally skips owner filter to support shared boards.
-        r = Repository(board_id=board_id)
+        r = Repository(owner_email=owner, board_id=board_id)
         if not r.board_exists(board_id):
             r.close()
             raise HTTPException(status_code=404, detail="board not found")
@@ -272,6 +271,19 @@ def create_app() -> FastAPI:
             r.share_board(board_id, identity, payload.role)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"ok": True}
+
+    @app.delete("/api/task-boards/{board_id}/share")
+    def unshare_board(board_id: int, r: RepoDash, user: str = "") -> dict[str, bool]:
+        target = user.strip().lower()
+        if not target:
+            raise HTTPException(status_code=400, detail="user required")
+        try:
+            ok = r.unshare_board(board_id, target)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        if not ok:
+            raise HTTPException(status_code=404, detail="member not found")
         return {"ok": True}
 
     @app.get("/api/users/search")
