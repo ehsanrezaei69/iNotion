@@ -1,6 +1,7 @@
 /** مودال‌های حضور: انتخاب تاریخ و ساعت (شمسی + میلادی)، مرخصی، کسر ساعت */
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import type { AttMonth, AttMonthDay } from "../types";
 import { useApp } from "../store";
 import { Icon } from "./Icon";
 import {
@@ -11,7 +12,7 @@ import {
 
 /* ── تقویم شمسی کوچک ── */
 export function MiniJalaliCal({
-  jy, jm, selected, rangeEnd, onPick, onShift,
+  jy, jm, selected, rangeEnd, onPick, onShift, marks,
 }: {
   jy: number;
   jm: number;
@@ -19,6 +20,7 @@ export function MiniJalaliCal({
   rangeEnd?: string | null;
   onPick: (gYmd: string) => void;
   onShift: (dir: number) => void;
+  marks?: Record<string, { kind: string; label: string }>;
 }) {
   const first = jalaliToGregorian(jy, jm, 1);
   const pad = (new Date(first.gy, first.gm - 1, first.gd).getDay() + 1) % 7;
@@ -58,10 +60,11 @@ export function MiniJalaliCal({
               type="button"
               className={`mini-cal-day ${c.g === selected || c.g === rangeEnd ? "selected" : ""} ${
                 selected && rangeEnd && c.g > selected && c.g < rangeEnd ? "in-range" : ""
-              } ${c.off ? "off" : ""}`}
+              } ${c.off ? "off" : ""} ${marks?.[c.g] ? `mark mark-${marks[c.g].kind}` : ""}`}
               onClick={() => onPick(c.g)}
             >
-              {faNum(c.d)}
+              <span>{faNum(c.d)}</span>
+              {marks?.[c.g] && <em>{marks[c.g].label}</em>}
             </button>
           ),
         )}
@@ -174,6 +177,11 @@ export function AttDateTimeModal({
             {faDateFull(ymd(g.gy, g.gm, g.gd))}
             {timeOn && ` · ساعت ${faNum(String(hh).padStart(2, "0"))}:${faNum(String(mm).padStart(2, "0"))}`}
           </p>
+          {ymd(g.gy, g.gm, g.gd) > todayYmd() && (
+            <p className="modal-hint center">
+              برای روزهای آینده به‌صورت درخواست ثبت می‌شود و پس از تأیید مدیر اعمال می‌گردد.
+            </p>
+          )}
         </div>
         <div className="modal-foot">
           <button className="btn btn-primary" onClick={submit}>
@@ -222,6 +230,11 @@ export function AttLeaveModal({
   if (!open) return null;
 
   const pick = (gy: string) => {
+    if (type === "hourly") {
+      setStart(gy);
+      setEnd(null);
+      return;
+    }
     if (!start || (start && end)) {
       setStart(gy);
       setEnd(null);
@@ -231,7 +244,6 @@ export function AttLeaveModal({
     } else {
       setEnd(gy);
     }
-    if (type === "hourly") setEnd(null);
   };
 
   const shift = (dir: number) => {
@@ -361,6 +373,46 @@ export function AttLeaveModal({
   );
 }
 
+function hoursToMinutes(raw: string): number | null {
+  const text = enNum(raw).trim().replace("٫", ".").replace(",", ".").replace(/\s/g, "");
+  if (!text || text === "." || text === ":") return null;
+  let minutes = 0;
+  if (text.includes(":")) {
+    const [hRaw, mRaw = "0"] = text.split(":");
+    if (!/^\d{1,2}$/.test(hRaw) || !/^\d{1,2}$/.test(mRaw)) return null;
+    minutes = Number(hRaw) * 60 + Number(mRaw);
+  } else {
+    if (!/^\d{1,2}(\.\d{1,2})?$/.test(text)) return null;
+    minutes = Math.round(Number(text) * 60);
+  }
+  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 12 * 60) return null;
+  return minutes;
+}
+
+function HourAmountField({
+  value, onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="field">
+      <span className="field-label">مدت به ساعت</span>
+      <input
+        className="input hour-amount"
+        type="text"
+        inputMode="decimal"
+        enterKeyHint="done"
+        dir="ltr"
+        autoComplete="off"
+        placeholder="مثلاً ۲ یا ۱٫۵"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
 /* ── مودال کسر ساعت ── */
 export function AttDeductModal({
   open, onClose, onDone,
@@ -370,12 +422,12 @@ export function AttDeductModal({
   onDone: () => Promise<void>;
 }) {
   const { toast } = useApp();
-  const [minutes, setMinutes] = useState(30);
+  const [hours, setHours] = useState("");
   const [reason, setReason] = useState("");
 
   useEffect(() => {
     if (open) {
-      setMinutes(30);
+      setHours("");
       setReason("");
     }
   }, [open]);
@@ -383,6 +435,11 @@ export function AttDeductModal({
   if (!open) return null;
 
   const submit = async () => {
+    const minutes = hoursToMinutes(hours);
+    if (minutes == null) {
+      toast("مدت را به ساعت بنویسید، مثلاً ۲", "error");
+      return;
+    }
     if (reason.trim().length < 2) {
       toast("علت کسر را بنویسید", "error");
       return;
@@ -407,16 +464,7 @@ export function AttDeductModal({
           </button>
         </div>
         <div className="modal-body">
-          <label className="field">
-            <span className="field-label">مدت</span>
-            <select className="input select" value={minutes} onChange={(e) => setMinutes(Number(e.target.value))}>
-              <option value={15}>۱۵ دقیقه</option>
-              <option value={30}>۳۰ دقیقه</option>
-              <option value={60}>۱ ساعت</option>
-              <option value={90}>۱٫۵ ساعت</option>
-              <option value={120}>۲ ساعت</option>
-            </select>
-          </label>
+          <HourAmountField value={hours} onChange={setHours} />
           <label className="field">
             <span className="field-label">علت کسر</span>
             <input
@@ -434,6 +482,163 @@ export function AttDeductModal({
             ثبت کسر
           </button>
           <button className="btn btn-ghost" onClick={onClose}>انصراف</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AttOvertimeModal({
+  open, onClose, onDone,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onDone: () => Promise<void>;
+}) {
+  const { toast } = useApp();
+  const [hours, setHours] = useState("");
+  const [reason, setReason] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setHours("");
+      setReason("");
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const submit = async () => {
+    const minutes = hoursToMinutes(hours);
+    if (minutes == null) {
+      toast("مدت را به ساعت بنویسید، مثلاً ۲", "error");
+      return;
+    }
+    if (reason.trim().length < 2) {
+      toast("علت افزایش را بنویسید", "error");
+      return;
+    }
+    try {
+      await api.overtime(minutes, reason.trim());
+      toast("افزایش ساعت ثبت شد");
+      onClose();
+      await onDone();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "ثبت نشد", "error");
+    }
+  };
+
+  return (
+    <div className="modal-veil" onClick={onClose}>
+      <div className="modal glass" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="افزایش ساعت">
+        <div className="modal-head">
+          <h3>افزایش ساعت</h3>
+          <button className="icon-btn" onClick={onClose} aria-label="بستن"><Icon name="x" size={16} /></button>
+        </div>
+        <div className="modal-body">
+          <HourAmountField value={hours} onChange={setHours} />
+          <label className="field">
+            <span className="field-label">علت</span>
+            <input
+              className="input"
+              maxLength={240}
+              placeholder="مثلاً جلسه بعد از ساعت کاری"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+            />
+          </label>
+        </div>
+        <div className="modal-foot">
+          <button className="btn btn-primary" onClick={submit}>
+            <Icon name="check" size={15} />
+            ثبت افزایش
+          </button>
+          <button className="btn btn-ghost" onClick={onClose}>انصراف</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function dayTone(d: AttMonthDay): string {
+  if (d.holiday || d.weekend || d.off_reason) return "off";
+  if (d.check_in) return "worked";
+  return "";
+}
+
+export function AttMonthModal({
+  open, month, onClose, onShift,
+}: {
+  open: boolean;
+  month: AttMonth | null | undefined;
+  onClose: () => void;
+  onShift: (dir: number) => void;
+}) {
+  const [picked, setPicked] = useState<string | null>(null);
+  useEffect(() => {
+    setPicked(null);
+  }, [open, month?.year, month?.month]);
+
+  if (!open || !month) return null;
+  const days = month.days || [];
+  const first = days[0]?.date;
+  const pad = first
+    ? (new Date(`${first}T12:00:00`).getDay() + 1) % 7
+    : 0;
+  const selected = days.find((d) => d.date === picked) || null;
+
+  return (
+    <div className="modal-veil" onClick={onClose}>
+      <div className="modal glass month-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="جزئیات ماه">
+        <div className="modal-head">
+          <button type="button" className="icon-btn" aria-label="ماه قبل" onClick={() => onShift(-1)}>
+            <Icon name="chevron-right" size={16} />
+          </button>
+          <h3>جزئیات {month.label || "ماه"}</h3>
+          <button type="button" className="icon-btn" aria-label="ماه بعد" onClick={() => onShift(1)}>
+            <Icon name="chevron-left" size={16} />
+          </button>
+          <button className="icon-btn" onClick={onClose} aria-label="بستن"><Icon name="x" size={16} /></button>
+        </div>
+        <div className="modal-body">
+          <div className="md-week">
+            {WEEK_DAYS_SHORT.map((d) => <span key={d}>{d}</span>)}
+          </div>
+          <div className="md-grid">
+            {Array.from({ length: pad }).map((_, i) => <span key={`e${i}`} className="md-cell empty" />)}
+            {days.map((d) => {
+              const jd = Number((d.jalali || "").slice(-2)) || 0;
+              return (
+                <button
+                  key={d.date}
+                  type="button"
+                  className={`md-cell ${dayTone(d)} ${picked === d.date ? "on" : ""}`}
+                  onClick={() => setPicked(d.date)}
+                >
+                  <b>{faNum(jd)}</b>
+                  {d.check_in && <i className="md-dot" />}
+                </button>
+              );
+            })}
+          </div>
+          <div className="md-detail">
+            {!selected && <p>یک روز را انتخاب کنید.</p>}
+            {selected && (
+              <>
+                <b>{selected.weekday} {selected.label || faDateFull(selected.date)}</b>
+                {selected.off_reason && <p>{selected.off_reason}</p>}
+                {selected.holiday && <p>تعطیل رسمی: {selected.holiday}</p>}
+                <p>ورود: {selected.check_in ? faNum(selected.check_in) : "—"} · خروج: {selected.check_out ? faNum(selected.check_out) : "—"}</p>
+                <p>
+                  کسر: {faNum(selected.extra_deduct_minutes || 0)} دقیقه
+                  {" · "}
+                  افزایش: {faNum(selected.overtime_minutes || 0)} دقیقه
+                  {selected.late_penalty_minutes ? ` · تأخیر: ${faNum(selected.late_penalty_minutes)}` : ""}
+                </p>
+                {selected.net_label && <p>خالص: {faNum(selected.net_label)}</p>}
+              </>
+            )}
+          </div>
         </div>
       </div>
     </div>

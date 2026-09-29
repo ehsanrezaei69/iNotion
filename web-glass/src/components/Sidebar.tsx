@@ -1,6 +1,6 @@
 /** نوار کناری اصلی — شیشه‌ای، شناور، راست‌چین */
 import { useApp } from "../store";
-import { Icon, type IconName } from "./Icon";
+import { AgentMark, Icon, type IconName } from "./Icon";
 import { Logo } from "./Logo";
 import { faNum } from "../utils/fa";
 import type { ViewId } from "../types";
@@ -13,7 +13,7 @@ const NAV: { id: ViewId; label: string; icon: IconName }[] = [
   { id: "upcoming", label: "آینده", icon: "upcoming" },
   { id: "list", label: "لیست", icon: "list" },
   { id: "calendar", label: "تقویم", icon: "calendar" },
-  { id: "mine", label: "وظایف من", icon: "user" },
+  { id: "mine", label: "وظایف سپرده شده", icon: "user" },
 ];
 
 export function boardDisplayName(b: {
@@ -154,7 +154,7 @@ export function Sidebar() {
             title="دستیار هوشمند"
             aria-label="دستیار هوشمند"
           >
-            <Icon name="sparkles" size={17} />
+            <AgentMark size={18} />
           </button>
           <button className="icon-btn" onClick={() => setSettingsOpen(true)} title="تنظیمات" aria-label="تنظیمات">
             <Icon name="settings" size={17} />

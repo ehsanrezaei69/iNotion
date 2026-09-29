@@ -2,7 +2,7 @@
   "name": "iNotion — مدیریت وظایف",
   "short_name": "iNotion",
   "description": "مدیریت وظایف هوشمند با Agent هوش مصنوعی",
-  "start_url": "/",
+  "start_url": "/old/",
   "display": "standalone",
   "background_color": "#f4f4f8",
   "theme_color": "#5b51e8",
@@ -22,7 +22,7 @@
   "shortcuts": [
     {
       "name": "تسک جدید",
-      "url": "/?action=new-task",
+      "url": "/old/?action=new-task",
       "description": "ایجاد تسک جدید"
     }
   ]

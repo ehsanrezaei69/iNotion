@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from datetime import datetime, time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from inotion.paths import default_timezone
@@ -63,6 +64,25 @@ def parse_iso(raw: str) -> datetime:
     return dt
 
 
+def punch_order_error(day: dict | None, field: str, when: datetime) -> str | None:
+    """اگر ساعت پیشنهادی با ورود/خروج موجود جور نباشد، متن خطا را برمی‌گرداند.
+
+    این بررسی موقع ثبت است تا درخواست نامعتبر به صف مدیر نرسد.
+    """
+    row = day or {}
+    if field == "check_out":
+        cin = row.get("check_in_at")
+        if not cin:
+            return "اول باید ورود ثبت شود"
+        if when <= parse_iso(str(cin)):
+            return "ساعت خروج باید بعد از ورود باشد"
+    elif field == "check_in":
+        cout = row.get("check_out_at")
+        if cout and when >= parse_iso(str(cout)):
+            return "ساعت ورود باید قبل از خروج باشد"
+    return None
+
+
 def parse_local_wall(raw: str) -> datetime:
     """Parse HTML datetime-local (YYYY-MM-DDTHH:MM) as Tehran wall time."""
     s = (raw or "").strip().replace(" ", "T")
@@ -102,14 +122,42 @@ def off_reason(work_date: str) -> str | None:
     return jal.holiday_title(work_date)
 
 
-def late_penalty_minutes(check_in: datetime) -> tuple[int, int]:
-    """Return (delay_minutes, penalty_minutes) vs 09:00 local."""
+def late_penalty_minutes(
+    check_in: datetime, *, excused_until: datetime | None = None
+) -> tuple[int, int]:
+    """Return (delay_minutes, penalty_minutes) vs 09:00 local.
+
+    excused_until is a local time covered by approved hourly leave, so lateness
+    up to that moment is not deducted.
+    """
     local = to_local(check_in)
     grace = local.replace(hour=GRACE_END.hour, minute=GRACE_END.minute, second=0, microsecond=0)
-    if local <= grace:
+    begin = grace
+    if excused_until is not None:
+        until = to_local(excused_until)
+        if until > begin:
+            begin = until
+    if local <= begin:
         return 0, 0
-    delay = int((local - grace).total_seconds() // 60)
+    delay = int((local - begin).total_seconds() // 60)
     return delay, delay // 3
+
+
+def hourly_excuse_until(leave: dict[str, Any] | None, work_date: str) -> datetime | None:
+    """End of an approved hourly leave on this date, if it can cover lateness."""
+    if not leave or str(leave.get("leave_type") or "") != "hourly":
+        return None
+    if str(leave.get("status") or "approved") != "approved":
+        return None
+    if str(leave.get("start_date") or "") > work_date or str(leave.get("end_date") or "") < work_date:
+        return None
+    end = str(leave.get("end_time") or "").strip()
+    if not end or ":" not in end:
+        return None
+    parts = end.split(":")
+    hour, minute = int(parts[0]), int(parts[1])
+    y, m, d = (int(x) for x in work_date.split("-"))
+    return datetime(y, m, d, hour, minute, tzinfo=tz())
 
 
 def fmt_hhmm(minutes: int) -> str:
@@ -123,7 +171,9 @@ def summarize_day(
     check_in_at: str | None,
     check_out_at: str | None,
     extra_deduct_minutes: int = 0,
+    overtime_minutes: int = 0,
     now: datetime | None = None,
+    excused_until: datetime | None = None,
 ) -> dict:
     late_m = 0
     penalty = 0
@@ -131,15 +181,15 @@ def summarize_day(
     open_shift = False
     if check_in_at:
         cin = parse_iso(check_in_at)
-        late_m, penalty = late_penalty_minutes(cin)
+        late_m, penalty = late_penalty_minutes(cin, excused_until=excused_until)
         end = parse_iso(check_out_at) if check_out_at else (now or now_local())
         if not check_out_at:
             open_shift = True
         delta = to_local(end) - to_local(cin)
         presence = max(0, int(delta.total_seconds() // 60))
     extra = max(0, int(extra_deduct_minutes or 0))
-    # Early leave is not penalized; net is just presence minus late penalty and explicit deducts.
-    net = max(0, presence - extra - penalty)
+    ot = max(0, int(overtime_minutes or 0))
+    net = max(0, presence - extra - penalty + ot)
     return {
         "late_minutes": late_m,
         "late_penalty_minutes": penalty,
@@ -150,8 +200,18 @@ def summarize_day(
         "open_shift": open_shift,
         "net_label": fmt_hhmm(net),
         "presence_label": fmt_hhmm(presence),
-        "overtime_minutes": 0,
+        "overtime_minutes": ot,
     }
+
+
+def worked_minutes_without_late(stats: dict) -> int:
+    """ساعت نهایی ماه، بدون کسر تأخیر. کسر دستی و افزایش ساعت سر جایشان می‌مانند."""
+    return max(
+        0,
+        int(stats.get("presence_minutes") or 0)
+        - int(stats.get("extra_deduct_minutes") or 0)
+        + int(stats.get("overtime_minutes") or 0),
+    )
 
 
 def admin_phones_from_env(raw: str | None) -> set[str]:
@@ -265,4 +325,311 @@ def month_expected(year: int, month: int, *, jalali: bool = True) -> dict:
         "expected_minutes": expected,
         "expected_label": fmt_hhmm(expected),
         "hours_per_day": EXPECTED_NET_MINUTES // 60,
+    }
+
+
+def local_hhmm(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    return to_local(parse_iso(str(raw))).strftime("%H:%M")
+
+
+def normalize_work_date(raw: str) -> str:
+    s = (raw or "").strip()[:10]
+    y, m, d = (int(x) for x in s.split("-"))
+    if y < 1700:
+        from inotion.web import jalali as jal  # noqa: PLC0415
+
+        gy, gm, gd = jal.jalali_to_gregorian(y, m, d)
+        return f"{gy:04d}-{gm:02d}-{gd:02d}"
+    return f"{y:04d}-{m:02d}-{d:02d}"
+
+
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def normalize_hhmm(raw: str) -> str:
+    text = (raw or "").strip().translate(_FA_DIGITS).replace(".", ":")
+    parts = text.split(":")
+    h = int(parts[0])
+    m = int(parts[1]) if len(parts) > 1 and parts[1] != "" else 0
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"ساعت نامعتبر: {raw}")
+    return f"{h:02d}:{m:02d}"
+
+
+def infer_work_clock(start: str, end: str) -> tuple[str, str]:
+    """ساعت شروع و پایان را بدون AM/PM به بازهٔ کاری منطقی تبدیل می‌کند.
+
+    اگر پایان قبل از شروع باشد، پایان بعدازظهر است.
+    اگر شروع خیلی صبح باشد و پایان هم هنوز صبح و بعد از شروع، هر دو بعدازظهرند
+    (مثل ۴:۲۰ تا ۷ که ۱۶:۲۰ تا ۱۹ است). ساعت‌هایی که از قبل ۲۴ساعته‌اند دست نمی‌خورند.
+    """
+    s = normalize_hhmm(start)
+    e = normalize_hhmm(end)
+    sh, sm = (int(x) for x in s.split(":"))
+    eh, em = (int(x) for x in e.split(":"))
+    if sh >= 13 or eh >= 13:
+        if (eh, em) <= (sh, sm):
+            raise ValueError("ساعت پایان باید بعد از شروع باشد")
+        return s, e
+    if (eh, em) <= (sh, sm) and eh < 12:
+        eh += 12
+    elif sh < 8 and eh < 12 and (eh, em) > (sh, sm):
+        sh += 12
+        eh += 12
+    if (eh, em) <= (sh, sm):
+        raise ValueError("ساعت پایان باید بعد از شروع باشد")
+    return f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}"
+
+
+_BLANK_CLOCKS = {
+    "", "0", "00", "0:0", "0:00", "00:00", "00:0",
+    ".", "-", "?", "ـ", "ندارم", "خالی", "none", "null",
+}
+
+
+def _clock_blank(raw: Any) -> bool:
+    text = ("" if raw is None else str(raw)).strip().translate(_FA_DIGITS)
+    text = text.replace(" ", "").replace("٫", ":")
+    if text.endswith("."):
+        text = text[:-1]
+    return text.lower() in _BLANK_CLOCKS
+
+
+def _month_number(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    from inotion.web import jalali as jal  # noqa: PLC0415
+
+    text = str(raw).strip().translate(_FA_DIGITS).replace("‌", "")
+    if text.isdigit():
+        n = int(text)
+        return n if 1 <= n <= 12 else None
+    for i, name in enumerate(jal.JALALI_MONTHS, start=1):
+        if name in text:
+            return i
+    return None
+
+
+def _current_jalali_year() -> int:
+    return jalali_month_of(now_local())[0]
+
+
+def _work_date_of_item(raw: dict[str, Any], *, year: int | None, month: int | None) -> str:
+    day = raw.get("day")
+    if day not in (None, ""):
+        if month is None:
+            raise ValueError("ماه را هم بفرست؛ روزِ تنها کافی نیست")
+        y = int(year) if year else _current_jalali_year()
+        d = int(str(day).translate(_FA_DIGITS))
+        from inotion.web import jalali as jal  # noqa: PLC0415
+
+        gy, gm, gd = jal.jalali_to_gregorian(y, int(month), d)
+        return f"{gy:04d}-{gm:02d}-{gd:02d}"
+    if raw.get("date"):
+        return normalize_work_date(str(raw["date"]))
+    raise ValueError("برای هر روز date یا day لازم است")
+
+
+def _guard_jalali_year(work_date: str, *, year: int | None) -> tuple[int, int, int]:
+    gy, gm, gd = (int(x) for x in work_date.split("-"))
+    from inotion.web import jalali as jal  # noqa: PLC0415
+
+    jy, jm, jd = jal.gregorian_to_jalali(gy, gm, gd)
+    current = _current_jalali_year()
+    allowed = int(year) if year else current
+    if jy != allowed or not (current - 1 <= jy <= current):
+        raise ValueError(
+            f"هیچ روزی ثبت نشد. تاریخ {jy:04d}-{jm:02d}-{jd:02d} مال سال {jy} است "
+            f"و سال جاری {current} است. اگر کاربر سال را ننوشته، شهریور یعنی {current}-06. "
+            f"سال را حدس نزن و ۱۴۰۲ نفرست."
+        )
+    return jy, jm, jd
+
+
+def _queue_punch(repo: Any, identity: str, work_date: str, field: str, desired: str) -> None:
+    when = parse_local_wall(f"{work_date}T{desired}")
+    repo.create_attendance_correction(
+        identity,
+        work_date=work_date,
+        field=field,
+        proposed_at=to_utc_iso(when),
+        reason="ثبت ماهانه",
+    )
+
+
+def queue_declared_days(
+    repo: Any,
+    identity: str,
+    items: list[dict[str, Any]],
+    *,
+    year: int | None = None,
+    month: int | str | None = None,
+) -> dict[str, Any]:
+    """ثبت یکجای روزهای ماه.
+
+    اول همهٔ تاریخ‌ها بررسی می‌شود و اگر سال با سال جاری نخواند هیچ چیز نوشته نمی‌شود.
+    روز ۰، نقطه یا بدون ساعت رد می‌شود.
+    فیلد خالی همان لحظه ثبت می‌شود. اگر از قبل مقدار دیگری داشته باشد فقط درخواست می‌ماند.
+    """
+    month_no = _month_number(month)
+    if month not in (None, "") and month_no is None:
+        raise ValueError("نام ماه شناخته نشد")
+    prepared: list[dict[str, Any]] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            raise ValueError("هر روز باید یک شیء باشد")
+        work_date = _work_date_of_item(raw, year=year, month=month_no)
+        jy, jm, jd = _guard_jalali_year(work_date, year=year)
+        if _clock_blank(raw.get("start")) or _clock_blank(raw.get("end")):
+            prepared.append({
+                "skip": True,
+                "date": work_date,
+                "jy": jy,
+                "jm": jm,
+                "jd": jd,
+            })
+            continue
+        try:
+            start, end = infer_work_clock(str(raw["start"]), str(raw["end"]))
+        except ValueError as e:
+            raise ValueError(f"{e} ({jy:04d}-{jm:02d}-{jd:02d})") from e
+        minutes = int(round(float(raw.get("adjust_hours") or 0) * 60))
+        if minutes < -12 * 60 or minutes > 12 * 60:
+            raise ValueError("کسر یا اضافه‌کار هر روز حداکثر ۱۲ ساعت است و هیچ روزی ثبت نشد")
+        prepared.append({
+            "skip": False,
+            "raw": raw,
+            "date": work_date,
+            "start": start,
+            "end": end,
+            "jy": jy,
+            "jm": jm,
+            "jd": jd,
+        })
+
+    rows: list[dict[str, Any]] = []
+    applied = queued = unchanged = skipped = 0
+    for item in prepared:
+        work_date = item["date"]
+        if item["skip"]:
+            skipped += 1
+            rows.append({
+                "date": work_date,
+                "jalali_day": item["jd"],
+                "skipped": True,
+                "reason": "روز صفر یا خالی ثبت نمی‌شود",
+            })
+            continue
+        raw = item["raw"]
+        start, end = item["start"], item["end"]
+        minutes = int(round(float(raw.get("adjust_hours") or 0) * 60))
+        target_deduct = abs(minutes) if minutes < 0 else 0
+        target_ot = minutes if minutes > 0 else 0
+        day = repo.get_attendance_day(identity, work_date) or {}
+        have_in = local_hhmm(day.get("check_in_at"))
+        have_out = local_hhmm(day.get("check_out_at"))
+        have_deduct = int(day.get("extra_deduct_minutes") or 0)
+        have_ot = int(day.get("overtime_minutes") or 0)
+        day_actions: list[str] = []
+
+        for field, desired, have in (
+            ("check_in", start, have_in),
+            ("check_out", end, have_out),
+        ):
+            pending = repo.pending_correction_for(identity, work_date, field)
+            proposed = local_hhmm((pending or {}).get("proposed_at"))
+            if have == desired:
+                if pending and proposed != desired:
+                    repo.delete_pending_correction(int(pending["id"]), identity)
+                    day_actions.append(f"{field}:dropped_stale")
+                else:
+                    day_actions.append(f"{field}:unchanged")
+                continue
+            if not have:
+                try:
+                    repo.apply_punch_field(
+                        identity,
+                        work_date,
+                        field=field,
+                        at_iso=to_utc_iso(parse_local_wall(f"{work_date}T{desired}")),
+                        source="manual",
+                    )
+                    if pending:
+                        repo.delete_pending_correction(int(pending["id"]), identity)
+                    day_actions.append(f"{field}:applied")
+                except ValueError:
+                    if pending and proposed == desired:
+                        day_actions.append(f"{field}:already_pending")
+                    else:
+                        _queue_punch(repo, identity, work_date, field, desired)
+                        day_actions.append(f"{field}:queued")
+                continue
+            if pending and proposed == desired:
+                day_actions.append(f"{field}:already_pending")
+                continue
+            _queue_punch(repo, identity, work_date, field, desired)
+            day_actions.append(f"{field}:queued")
+
+        hour_pending = repo.pending_hour_request_for(identity, work_date)
+        hours_match = have_deduct == target_deduct and have_ot == target_ot
+        if hours_match:
+            if hour_pending and int(hour_pending.get("minutes") or 0) != minutes:
+                repo.delete_pending_hour_request(int(hour_pending["id"]), identity)
+                day_actions.append("adjust:dropped_stale")
+            else:
+                day_actions.append("adjust:unchanged")
+        elif have_deduct == 0 and have_ot == 0:
+            if minutes:
+                repo.apply_signed_hours(identity, work_date, minutes)
+            if hour_pending:
+                repo.delete_pending_hour_request(int(hour_pending["id"]), identity)
+            day_actions.append("adjust:applied" if minutes else "adjust:unchanged")
+        elif hour_pending and int(hour_pending.get("minutes") or 0) == minutes:
+            day_actions.append("adjust:already_pending")
+        else:
+            repo.upsert_pending_hour_request(
+                identity, work_date=work_date, minutes=minutes, reason="ثبت ماهانه"
+            )
+            day_actions.append("adjust:queued")
+
+        if any(a.endswith(":queued") for a in day_actions):
+            queued += 1
+        elif any(a.endswith(":applied") for a in day_actions):
+            applied += 1
+        else:
+            unchanged += 1
+        rows.append({
+            "date": work_date,
+            "jalali_day": item["jd"],
+            "start": start,
+            "end": end,
+            "adjust_minutes": minutes,
+            "actions": day_actions,
+        })
+    from inotion.web import jalali as jal  # noqa: PLC0415
+
+    label = "این ماه"
+    if prepared:
+        label = f"{jal.JALALI_MONTHS[prepared[0]['jm'] - 1]} {prepared[0]['jy']}"
+    skipped_days = [str(r["jalali_day"]) for r in rows if r.get("skipped")]
+    message = (
+        f"نتیجه قطعی {label}: {applied} روز همین حالا ثبت شد. "
+        f"{queued} روز چون از قبل ساعت داشت فقط درخواست تأیید مدیر شد. "
+        f"{unchanged} روز از قبل همین مقدار را داشت و دست نخورد. "
+        f"{skipped} روز چون ۰ یا نقطه یا خالی بود ثبت نشد"
+        + (f" (روزهای {', '.join(skipped_days)})" if skipped_days else "")
+        + f". جزئیات را در حضور، روی ماه {label} ببین؛ اگر الان ماه دیگری باز است با فلش به {label} برو."
+    )
+    return {
+        "ok": True,
+        "pending": queued > 0,
+        "days": applied + queued + unchanged,
+        "applied_days": applied,
+        "changed_days": queued,
+        "unchanged_days": unchanged,
+        "skipped_days": skipped,
+        "items": rows,
+        "message": message,
     }

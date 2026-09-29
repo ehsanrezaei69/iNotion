@@ -8,7 +8,7 @@ import type {
   AiProvider, AttendanceMe, Board, DailyStats, Filters, InboxData, MeResponse,
   Tag, Task, ViewId,
 } from "./types";
-import { faNum } from "./utils/fa";
+import { faDateTime } from "./utils/fa";
 
 export interface Toast {
   id: number;
@@ -80,6 +80,7 @@ interface AppActions {
   setTasks: (t: Task[]) => void;
   loadInbox: () => Promise<void>;
   loadStats: () => Promise<void>;
+  reloadSettings: () => Promise<void>;
   afterLogin: () => Promise<void>;
 }
 
@@ -270,23 +271,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [fetchTasks]);
 
   /* ── ورود ── */
-  const afterLogin = useCallback(async () => {
-    setLoggedIn(true);
-    try {
-      const d = await api.me();
-      setMe(d);
-      setIsAdmin(Boolean(d.is_admin));
-    } catch {
-      /* silent */
-    }
-    await refreshBoards();
-    void loadInbox();
-    void loadStats();
+  const reloadSettings = useCallback(async () => {
     try {
       const s = await api.userSettings();
       setAiPersist(Boolean(s.persist_available));
       if (s.persist_available) {
         setAiProvider(s.ai_provider === "openai" ? "openai" : "deepseek");
+        if (s.theme === "light" || s.theme === "dark") setTheme(s.theme);
+        if (s.accent) setAccentState(s.accent);
+        if (s.density === "comfortable" || s.density === "compact") setDensity(s.density);
+        if (s.bg) {
+          setBgState(s.bg);
+          localStorage.setItem("inotion-bg", s.bg);
+        }
       } else {
         const ls = localStorage.getItem("inotion-ai-provider");
         setAiProvider(
@@ -300,6 +297,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch {
       /* silent */
     }
+  }, []);
+
+  const afterLogin = useCallback(async () => {
+    setLoggedIn(true);
+    try {
+      const d = await api.me();
+      setMe(d);
+      setIsAdmin(Boolean(d.is_admin));
+    } catch {
+      /* silent */
+    }
+    await refreshBoards();
+    void loadInbox();
+    void loadStats();
+    await reloadSettings();
     try {
       setAttCache(await api.attendanceMe());
     } catch {
@@ -308,7 +320,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
       void Notification.requestPermission();
     }
-  }, [refreshBoards, loadInbox, loadStats]);
+  }, [refreshBoards, loadInbox, loadStats, reloadSettings]);
 
   /* ── بوت ── */
   useEffect(() => {
@@ -337,27 +349,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
   /* ── پولینگ یادآورها و اعلان‌ها ── */
   useEffect(() => {
     if (!loggedIn) return;
+    const seen = new Set<number>();
+    const fire = (r: { id: number; task_title: string; remind_at: string }) => {
+      if (seen.has(r.id)) return;
+      seen.add(r.id);
+      const when = faDateTime(r.remind_at);
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          new Notification(`آینوشن — یادآور: ${r.task_title}`, {
+            body: when,
+            tag: `inotion-reminder-${r.id}`,
+            lang: "fa",
+            requireInteraction: true,
+          });
+        } catch {
+          /* برخی مرورگرها Notification را در iframe محدود می‌کنند */
+        }
+      }
+      toast(`یادآور: ${r.task_title} — ${when}`, "info", 10000);
+    };
     const pollReminders = async () => {
       try {
         const due = await api.dueReminders();
-        due.forEach((r) => {
-          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-            new Notification(`آینوشن — یادآور: ${r.task_title}`, {
-              body: `موعد: ${faNum(r.remind_at)}`,
-            });
-          }
-          toast(`یادآور: ${r.task_title}`, "info", 8000);
-        });
+        due.forEach(fire);
       } catch {
         /* silent */
       }
     };
     void pollReminders();
-    const t1 = window.setInterval(pollReminders, 60000);
+    const t1 = window.setInterval(pollReminders, 20000);
     const t2 = window.setInterval(() => void loadInbox(), 120000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void pollReminders();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", pollReminders);
     return () => {
       window.clearInterval(t1);
       window.clearInterval(t2);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", pollReminders);
     };
   }, [loggedIn, loadInbox, toast]);
 
@@ -403,7 +434,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toggleTheme, toggleDensity, setBg, setAccent, setAgentOpen, setAiProvider, setAiPersist,
       openTask, openNewTask, closeTaskModal, setNewBoardOpen, setShareOpen,
       setSettingsOpen, setPaletteOpen, setMobileBoardsOpen, setAttCache, setIsAdmin,
-      loadInbox, loadStats, afterLogin, setTasks,
+      loadInbox, loadStats, reloadSettings, afterLogin, setTasks,
     }),
     [
       booted, loggedIn, me, isAdmin, boards, currentBoardId, view, tasks, filters, tags,
@@ -411,7 +442,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       taskModal, newBoardOpen, shareOpen, settingsOpen, paletteOpen, mobileBoardsOpen, toasts,
       toast, setView, setBoard, setFilters, clearFilters, refresh, refreshBoards,
       toggleTheme, toggleDensity, setBg, setAccent, setAgentOpen, openTask, openNewTask, closeTaskModal,
-      loadInbox, loadStats, afterLogin,
+      loadInbox, loadStats, reloadSettings, afterLogin,
     ],
   );
 

@@ -1,6 +1,6 @@
 /** ناوبری پایین موبایل + برگه انتخاب برد */
 import { useApp } from "../store";
-import { Icon, type IconName } from "./Icon";
+import { AgentMark, Icon, type IconName } from "./Icon";
 import { faNum } from "../utils/fa";
 import { boardDisplayName } from "./Sidebar";
 import type { ViewId } from "../types";
@@ -9,7 +9,7 @@ const ITEMS: { id: ViewId | "agent"; label: string; icon: IconName }[] = [
   { id: "board", label: "برد", icon: "kanban" },
   { id: "attendance", label: "حضور", icon: "attendance" },
   { id: "today", label: "امروز", icon: "sun" },
-  { id: "mine", label: "من", icon: "user" },
+  { id: "calendar", label: "تقویم", icon: "calendar" },
   { id: "agent", label: "دستیار", icon: "sparkles" },
 ];
 
@@ -35,7 +35,7 @@ export function BottomNav() {
             aria-current={active ? "page" : undefined}
             title={it.label}
           >
-            <Icon name={it.icon} size={22} />
+            {it.id === "agent" ? <AgentMark size={22} /> : <Icon name={it.icon} size={22} />}
           </button>
         );
       })}

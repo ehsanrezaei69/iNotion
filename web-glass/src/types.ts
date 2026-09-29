@@ -14,6 +14,13 @@ export interface Task {
   status: TaskStatus;
   priority: Priority;
   due_at?: string | null;
+  reminder_at?: string | null;
+  subtask_count?: number;
+  subtask_lines?: string | null;
+  assignee_name?: string | null;
+  assigned_by?: string | null;
+  assigned_by_name?: string | null;
+  mirror_status?: string | null;
   tags?: string | null;
   tag_colors?: string | null;
   position: number;
@@ -89,6 +96,7 @@ export interface TimeLogSummary {
 export interface Tag {
   name: string;
   color: string;
+  task_count?: number;
 }
 
 export interface InboxData {
@@ -121,6 +129,10 @@ export interface MeResponse {
 export interface UserSettings {
   ai_provider: AiProvider;
   persist_available: boolean;
+  theme?: "light" | "dark" | null;
+  accent?: string | null;
+  density?: "comfortable" | "compact" | null;
+  bg?: string | null;
 }
 
 export interface AgentMessage {
@@ -166,6 +178,15 @@ export interface AttLeave {
   name?: string;
 }
 
+export interface AttHourRequest {
+  id: number;
+  user_identity: string;
+  name?: string;
+  work_date: string;
+  minutes: number;
+  reason?: string;
+}
+
 export interface AttCorrection {
   id: number;
   user_identity: string;
@@ -184,6 +205,26 @@ export interface AttMonth {
   weekend_days?: number;
   holiday_days?: number;
   late_penalty_minutes: number;
+  overtime_minutes?: number;
+  year?: number;
+  month?: number;
+  days?: AttMonthDay[];
+}
+
+export interface AttMonthDay {
+  date: string;
+  jalali?: string;
+  weekday?: string;
+  label?: string;
+  holiday?: string | null;
+  weekend?: boolean;
+  off_reason?: string | null;
+  check_in?: string | null;
+  check_out?: string | null;
+  extra_deduct_minutes?: number;
+  overtime_minutes?: number;
+  late_penalty_minutes?: number;
+  net_label?: string | null;
 }
 
 export interface AttendanceMe {
@@ -212,6 +253,7 @@ export interface AttendanceMe {
   open_yesterday?: boolean;
   can_close_yesterday_live?: boolean;
   pending_corrections?: AttCorrection[];
+  pending_hour_requests?: AttHourRequest[];
 }
 
 export interface AttAdminDayRow {
@@ -229,6 +271,7 @@ export interface AttAdminDay {
   rows: AttAdminDayRow[];
   pending_leaves: AttLeave[];
   pending_corrections: AttCorrection[];
+  pending_hour_requests?: AttHourRequest[];
 }
 
 export interface AttAdminMonthRow {
@@ -240,6 +283,7 @@ export interface AttAdminMonthRow {
   net_label?: string;
   expected_label?: string;
   late_penalty_minutes?: number;
+  overtime_minutes?: number;
 }
 
 export interface AttAdminMonth {

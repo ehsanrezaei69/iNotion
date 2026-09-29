@@ -127,6 +127,8 @@ export const api = {
     }),
   addReminder: (boardId: number, taskId: number, remindAt: string) =>
     req(`/api/task-boards/${boardId}/tasks/${taskId}/reminders`, "POST", { remind_at: remindAt }),
+  clearReminders: (boardId: number, taskId: number) =>
+    req(`/api/task-boards/${boardId}/tasks/${taskId}/reminders`, "DELETE"),
   dueReminders: () =>
     req<{ id: number; task_id: number; task_title: string; remind_at: string }[]>(
       "/api/reminders/due",
@@ -138,23 +140,38 @@ export const api = {
 
   /* ── تنظیمات کاربر ── */
   userSettings: () => req<UserSettings>("/api/user/settings"),
-  patchUserSettings: (provider: AiProvider) =>
-    req<UserSettings>("/api/user/settings", "PATCH", { ai_provider: provider }),
+  patchUserSettings: (payload: {
+    ai_provider?: AiProvider;
+    theme?: "light" | "dark";
+    accent?: string;
+    density?: "comfortable" | "compact";
+    bg?: string;
+  }) => req<UserSettings>("/api/user/settings", "PATCH", payload),
 
   /* ── حضور و غیاب ── */
-  attendanceMe: () => req<AttendanceMe>("/api/attendance/me"),
+  attendanceMe: (jy?: number, jm?: number) =>
+    req<AttendanceMe>(
+      `/api/attendance/me${jy && jm ? `?jy=${jy}&jm=${jm}` : ""}`,
+    ),
   checkIn: (payload: Record<string, unknown>) =>
-    req<{ pending?: boolean }>("/api/attendance/check-in", "POST", payload),
+    req<{ pending?: boolean; message?: string }>("/api/attendance/check-in", "POST", payload),
   checkOut: (payload: Record<string, unknown>) =>
-    req<{ pending?: boolean }>("/api/attendance/check-out", "POST", payload),
+    req<{ pending?: boolean; message?: string }>("/api/attendance/check-out", "POST", payload),
   deduct: (minutes: number, reason: string) =>
     req("/api/attendance/deduct", "POST", { minutes, reason, source: "live" }),
+  overtime: (minutes: number, reason: string) =>
+    req("/api/attendance/overtime", "POST", { minutes, reason, source: "live" }),
   deleteDeduct: (id: number) => req(`/api/attendance/deduct/${id}`, "DELETE"),
   leave: (payload: Record<string, unknown>) => req("/api/attendance/leave", "POST", payload),
   leaveStatus: (id: number, status: string) =>
     req(`/api/attendance/leave/${id}/status`, "POST", { status }),
+  cancelLeave: (id: number) => req(`/api/attendance/leave/${id}/cancel`, "POST", {}),
   correctionStatus: (id: number, status: string) =>
     req(`/api/attendance/correct/${id}/status`, "POST", { status }),
+  cancelCorrection: (id: number) => req(`/api/attendance/correct/${id}/cancel`, "POST", {}),
+  cancelHour: (id: number) => req(`/api/attendance/hours/${id}/cancel`, "POST", {}),
+  hourStatus: (id: number, status: string) =>
+    req(`/api/attendance/hours/${id}/status`, "POST", { status }),
   adminDay: (date: string) =>
     req<AttAdminDay>(`/api/attendance/admin/day?date=${encodeURIComponent(date)}`),
   adminMonth: () => req<AttAdminMonth>("/api/attendance/admin/month"),
@@ -163,6 +180,11 @@ export const api = {
   agentHistory: (boardId?: number | null) =>
     req<{ role: string; text?: string; content?: string }[]>(
       `/api/agent/history${boardId ? `?board_id=${boardId}` : ""}`,
+    ),
+  clearAgentHistory: (boardId?: number | null) =>
+    req<{ ok: boolean }>(
+      `/api/agent/history${boardId ? `?board_id=${boardId}` : ""}`,
+      "DELETE",
     ),
   dailyDigest: () => req<{ digest: string; sms_sent: boolean }>("/api/agent/daily-digest", "POST", {}),
 };
@@ -185,8 +207,10 @@ export async function uploadAttachment(
 
 /** تبدیل صدا به متن */
 export async function transcribeAudio(blob: Blob): Promise<string> {
+  const type = blob.type || "audio/webm";
+  const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
   const fd = new FormData();
-  fd.append("audio", blob, "voice.webm");
+  fd.append("audio", blob, `voice.${ext}`);
   const res = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
   if (!res.ok) {
     let detail = "خطای سرور";

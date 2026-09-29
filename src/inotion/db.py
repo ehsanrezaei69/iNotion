@@ -85,6 +85,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             parent_id INTEGER,
             assignee_email TEXT,
             recurrence TEXT,
+            assigned_by TEXT,
+            mirror_id INTEGER,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -194,6 +196,8 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     _add_col(conn, t_cols, "tasks", "parent_id",      "INTEGER")
     _add_col(conn, t_cols, "tasks", "assignee_email", "TEXT")
     _add_col(conn, t_cols, "tasks", "recurrence",     "TEXT")
+    _add_col(conn, t_cols, "tasks", "assigned_by",    "TEXT")
+    _add_col(conn, t_cols, "tasks", "mirror_id",      "INTEGER")
 
     tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(tags)").fetchall()}
     _add_col(conn, tag_cols, "tags", "color", "TEXT NOT NULL DEFAULT '#6366f1'")
@@ -314,6 +318,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     _add_col(conn, u_cols, "users", "phone", "TEXT")
     _add_col(conn, u_cols, "users", "password_hash", "TEXT")
     _add_col(conn, u_cols, "users", "alt_email", "TEXT")
+    _add_col(conn, u_cols, "users", "ui_prefs", "TEXT")
     conn.execute(
         "UPDATE users SET ai_provider = 'deepseek' "
         "WHERE ai_provider IS NULL OR trim(ai_provider) = '' "
@@ -416,8 +421,32 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     try:
         ad_cols = {r[1] for r in conn.execute("PRAGMA table_info(attendance_days)").fetchall()}
         _add_col(conn, ad_cols, "attendance_days", "work_mode", "TEXT NOT NULL DEFAULT 'office'")
+        _add_col(conn, ad_cols, "attendance_days", "overtime_minutes", "INTEGER NOT NULL DEFAULT 0")
     except sqlite3.OperationalError:
         pass
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS attendance_hour_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_identity TEXT NOT NULL,
+            work_date TEXT NOT NULL,
+            minutes INTEGER NOT NULL,
+            reason TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected')),
+            reviewer_identity TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_att_hour_user
+          ON attendance_hour_requests(user_identity, work_date, status)
+        """
+    )
 
     # widen leave_type CHECK to include remote
     row_sql = conn.execute(

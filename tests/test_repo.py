@@ -23,6 +23,36 @@ def test_add_list_filter_tags(tmp_path: Path) -> None:
         r.close()
 
 
+def test_checking_subtask_keeps_its_place(tmp_path: Path) -> None:
+    db = tmp_path / "suborder.db"
+    r = Repository(db)
+    try:
+        parent = r.add_task("اصلی")
+        a = r.add_task("اول", parent_id=parent)
+        b = r.add_task("دوم", parent_id=parent)
+        before = [x["id"] for x in r.list_subtasks(parent)]
+        assert before == [a, b]
+        pos = r.get_task(a)["position"]
+        assert r.update_task(a, status="done")
+        assert r.get_task(a)["position"] == pos
+        assert [x["id"] for x in r.list_subtasks(parent)] == [a, b]
+    finally:
+        r.close()
+
+
+def test_parent_task_reports_subtask_count(tmp_path: Path) -> None:
+    db = tmp_path / "subs.db"
+    r = Repository(db)
+    try:
+        parent = r.add_task("اصلی")
+        r.add_task("زیر", parent_id=parent)
+        rows = r.list_tasks()
+        assert len(rows) == 1
+        assert rows[0]["subtask_count"] == 1
+    finally:
+        r.close()
+
+
 def test_apply_board_reorders(tmp_path: Path) -> None:
     db = tmp_path / "board.db"
     r = Repository(db)
@@ -32,6 +62,32 @@ def test_apply_board_reorders(tmp_path: Path) -> None:
         r.apply_board({"todo": [b, a], "doing": [], "done": []})
         rows = r.list_tasks()
         assert [x["id"] for x in rows if x["status"] == "todo"] == [b, a]
+    finally:
+        r.close()
+
+
+def test_new_task_and_status_change_go_to_top(tmp_path: Path) -> None:
+    db = tmp_path / "top.db"
+    r = Repository(db)
+    try:
+        first = r.add_task("قدیمی")
+        second = r.add_task("جدید")
+        todo = [x for x in r.list_tasks() if x["status"] == "todo"]
+        todo.sort(key=lambda x: x["position"])
+        assert [x["id"] for x in todo] == [second, first]
+        r.update_task(first, status="doing")
+        doing = [x for x in r.list_tasks() if x["status"] == "doing"]
+        doing.sort(key=lambda x: x["position"])
+        assert doing[0]["id"] == first
+        older_doing = r.add_task("انجام‌قدیمی", status="doing")
+        # wait prepend so older_doing added after first should be on top
+        doing2 = [x for x in r.list_tasks() if x["status"] == "doing"]
+        doing2.sort(key=lambda x: x["position"])
+        assert doing2[0]["id"] == older_doing
+        r.apply_board({"todo": [second], "doing": [first, older_doing], "done": []})
+        doing3 = [x for x in r.list_tasks() if x["status"] == "doing"]
+        doing3.sort(key=lambda x: x["position"])
+        assert [x["id"] for x in doing3] == [first, older_doing]
     finally:
         r.close()
 
@@ -67,3 +123,35 @@ def test_task_time_logs_and_summary(tmp_path: Path) -> None:
         assert by_user["sara@example.com"] == 20
     finally:
         r.close()
+
+
+def test_assigned_copy_keeps_status_apart(tmp_path: Path) -> None:
+    db = tmp_path / "asg.db"
+    owner = Repository(db, owner_email="09120000001")
+    other = Repository(db, owner_email="09120000002")
+    try:
+        tid = owner.add_task("گزارش", assignee_email="09120000002")
+        src = owner.get_task(tid)
+        assert src and src["mirror_id"]
+        copy_id = int(src["mirror_id"])
+        copy = other.get_task(copy_id)
+        assert copy and copy["status"] == "todo" and copy["assigned_by"] == "09120000001"
+        assert other.update_task(copy_id, title="گزارش تازه")
+        assert owner.get_task(tid)["title"] == "گزارش تازه"
+        assert owner.update_task(tid, status="doing")
+        assert other.get_task(copy_id)["status"] == "todo"
+        assert owner.get_task(tid)["status"] == "doing"
+        assert other.update_task(copy_id, status="done")
+        assert owner.get_task(tid)["status"] == "done"
+        mine_ids = [int(t["id"]) for t in other.list_mine()]
+        assert copy_id in mine_ids
+        assert tid not in mine_ids
+        assert other.delete_task(copy_id)
+        left = owner.get_task(tid)
+        assert left and left.get("assignee_email") in (None, "") and not left.get("mirror_id")
+        assert owner.update_task(tid, assignee_email="", clear_due=True, title="گزارش")
+        cleared = owner.get_task(tid)
+        assert cleared and cleared.get("due_at") in (None, "")
+    finally:
+        other.close()
+        owner.close()

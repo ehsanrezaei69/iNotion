@@ -4,7 +4,7 @@ import { api, ApiError } from "../api";
 import { useApp } from "../store";
 import { Icon } from "./Icon";
 import { Logo } from "./Logo";
-import { faNum } from "../utils/fa";
+import { enNum, faNum } from "../utils/fa";
 
 type Method = "sms" | "email" | "password" | "google";
 
@@ -54,14 +54,14 @@ export function AuthGate() {
 
   const sendOtp = () =>
     run(async () => {
-      await api.smsRequest(phone.trim());
+      await api.smsRequest(enNum(phone.trim()));
       setOtpSent(true);
       toast("کد ورود پیامک شد", "info");
     });
 
   const verifyOtp = () =>
     run(async () => {
-      await api.smsVerify(phone.trim(), otp.trim(), name.trim() || null);
+      await api.smsVerify(enNum(phone.trim()), enNum(otp.trim()), name.trim() || null);
       await afterLogin();
     });
 

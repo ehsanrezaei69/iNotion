@@ -26,3 +26,19 @@ def parse_local_datetime(raw: str, tz_name: str) -> datetime:
 
 def to_utc_iso(dt: datetime) -> str:
     return dt.astimezone(ZoneInfo("UTC")).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def normalize_to_utc_iso(raw: str, tz_name: str) -> str:
+    """Convert local wall time or an already-aware ISO string to UTC Zulu."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("زمان خالی است")
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo(tz_name))
+        return to_utc_iso(dt)
+    except ValueError:
+        return to_utc_iso(parse_local_datetime(raw, tz_name))

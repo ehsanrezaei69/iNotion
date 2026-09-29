@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mimetypes
 import os
 import traceback
 from collections.abc import AsyncIterator, Iterator
@@ -9,7 +10,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
@@ -17,9 +18,12 @@ from starlette.middleware.sessions import SessionMiddleware
 from inotion.paths import data_dir, default_timezone
 from inotion.repository import Repository
 from inotion.util_dt import parse_local_datetime
-from inotion.web import auth_routes, settings_web
+from inotion.web import attendance as att, auth_routes, settings_web
 from inotion.web.agent_runner import stream_agent
 from inotion.web.voice_transcribe import transcribe_audio
+
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/woff", ".woff")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ATTACHMENTS_DIR = data_dir() / "attachments"
@@ -73,10 +77,18 @@ class AgentStreamPayload(BaseModel):
 class UserSettingsOut(BaseModel):
     ai_provider: Literal["openai", "deepseek"]
     persist_available: bool
+    theme: Literal["light", "dark"] | None = None
+    accent: str | None = None
+    density: Literal["comfortable", "compact"] | None = None
+    bg: str | None = None
 
 
 class UserSettingsPatch(BaseModel):
-    ai_provider: Literal["openai", "deepseek"]
+    ai_provider: Literal["openai", "deepseek"] | None = None
+    theme: Literal["light", "dark"] | None = None
+    accent: str | None = None
+    density: Literal["comfortable", "compact"] | None = None
+    bg: str | None = None
 
 
 class BoardSharePayload(BaseModel):
@@ -108,6 +120,30 @@ def _session_owner(request: Request) -> str | None:
     if settings_web.auth_enabled():
         return auth_routes.session_owner_id(request)
     return None
+
+
+def _settings_out(r: Repository) -> UserSettingsOut:
+    p = r.get_ai_provider()
+    if p not in ("openai", "deepseek"):
+        p = "deepseek"
+    prefs = r.get_ui_prefs()
+    accent = prefs.get("accent")
+    dens = prefs.get("density")
+    theme = prefs.get("theme")
+    return UserSettingsOut(
+        ai_provider=p,  # type: ignore[arg-type]
+        persist_available=bool(settings_web.auth_enabled()),
+        theme=theme if theme in ("light", "dark") else None,
+        accent=str(accent) if accent else None,
+        density=dens if dens in ("comfortable", "compact") else None,
+        bg=str(prefs["bg"]) if prefs.get("bg") else None,
+    )
+
+
+def _agent_is_admin(r: Repository, identity: str) -> bool:
+    u = r.get_user_by_login(identity) or r.get_user_by_email(identity) or {}
+    phone = u.get("phone") or (identity if str(identity).startswith("09") else None)
+    return att.identity_is_admin(identity, phone, settings_web.attendance_admin_phones_raw())
 
 
 def _resolve_agent_ai_provider(r: Repository, payload_ai: str | None) -> str:
@@ -204,6 +240,17 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def font_content_type(request: Request, call_next):  # type: ignore[no-untyped-def]
+        response = await call_next(request)
+        path = request.url.path.lower()
+        if path.endswith(".woff2"):
+            response.headers["content-type"] = "font/woff2"
+            response.headers.setdefault("access-control-allow-origin", "*")
+        elif path.endswith(".woff"):
+            response.headers["content-type"] = "font/woff"
+        return response
 
     app.include_router(auth_routes.router)
     from inotion.web import attendance_routes
@@ -361,12 +408,18 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         clear_due = payload.clear_due
         due_norm: str | None = None
-        if payload.due_at is not None:
+        fields_set = getattr(payload, "model_fields_set", set())
+        if "due_at" in fields_set and not (payload.due_at or "").strip():
+            clear_due = True
+        elif payload.due_at is not None:
             raw = str(payload.due_at).strip()
             if raw == "":
                 clear_due = True
             else:
                 due_norm = _parse_due(raw)
+        assignee_arg: str | None = None
+        if "assignee_email" in fields_set:
+            assignee_arg = (payload.assignee_email or "").strip()
         owner = _session_owner(request) or r.owner_email or ""
         ok = r.update_task(
             task_id,
@@ -377,7 +430,7 @@ def create_app() -> FastAPI:
             clear_due=clear_due,
             position=payload.position,
             priority=payload.priority,
-            assignee_email=payload.assignee_email,
+            assignee_email=assignee_arg,
             recurrence=payload.recurrence,
             actor_email=owner,
         )
@@ -525,12 +578,27 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         if not r.get_task(task_id):
             raise HTTPException(status_code=404, detail="task not found")
-        rid = r.add_reminder(task_id, payload.remind_at)
-        return {"id": rid, "task_id": task_id, "remind_at": payload.remind_at}
+        try:
+            rid = r.add_reminder(task_id, payload.remind_at)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        row = r.get_task(task_id) or {}
+        return {
+            "id": rid,
+            "task_id": task_id,
+            "remind_at": row.get("reminder_at") or payload.remind_at,
+        }
+
+    @app.delete("/api/task-boards/{board_id}/tasks/{task_id}/reminders")
+    def clear_reminders(board_id: int, task_id: int, r: RepoBoard) -> dict[str, Any]:
+        if not r.get_task(task_id):
+            raise HTTPException(status_code=404, detail="task not found")
+        n = r.clear_unsent_reminders(task_id)
+        return {"ok": True, "cleared": n}
 
     @app.get("/api/reminders/due")
     def due_reminders(r: RepoDash) -> list[dict[str, Any]]:
-        """Polled by frontend every 60s for browser notifications."""
+        """Polled by frontend for browser notifications; marked sent after delivery."""
         due = r.list_due_reminders()
         for rem in due:
             r.mark_reminder_sent(rem["id"])
@@ -639,10 +707,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/user/settings", response_model=UserSettingsOut)
     def user_settings_get(r: RepoDash) -> UserSettingsOut:
-        p = r.get_ai_provider()
-        if p not in ("openai", "deepseek"):
-            p = "deepseek"
-        return UserSettingsOut(ai_provider=p, persist_available=bool(settings_web.auth_enabled()))
+        return _settings_out(r)
 
     @app.patch("/api/user/settings")
     def user_settings_patch(body: UserSettingsPatch, r: RepoDash) -> UserSettingsOut:
@@ -651,14 +716,24 @@ def create_app() -> FastAPI:
                 status_code=400,
                 detail="saving LLM choice requires sign-in; use client override when auth is disabled",
             )
-        try:
-            r.set_ai_provider(body.ai_provider)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        return UserSettingsOut(
-            ai_provider=r.get_ai_provider(),  # type: ignore[arg-type]
-            persist_available=True,
-        )
+        if body.ai_provider:
+            try:
+                r.set_ai_provider(body.ai_provider)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        prefs = {
+            k: v
+            for k, v in {
+                "theme": body.theme,
+                "accent": body.accent,
+                "density": body.density,
+                "bg": body.bg,
+            }.items()
+            if v
+        }
+        if prefs:
+            r.set_ui_prefs(prefs)
+        return _settings_out(r)
 
     # ── Agent — streaming SSE ─────────────────────────────────────────────────
 
@@ -670,7 +745,14 @@ def create_app() -> FastAPI:
 
         def generate():
             try:
-                yield from stream_agent(payload.message.strip(), r, bid, owner, ai_provider=prov)
+                yield from stream_agent(
+                    payload.message.strip(),
+                    r,
+                    bid,
+                    owner,
+                    ai_provider=prov,
+                    is_admin=_agent_is_admin(r, owner) if owner else False,
+                )
             except Exception as exc:  # noqa: BLE001
                 err = str(exc).replace("\n", " ")
                 yield f"data: [ERROR] {err}\n\n"
@@ -714,6 +796,12 @@ def create_app() -> FastAPI:
         owner = r.owner_email or ""
         return r.load_agent_messages(board_id, owner, limit=60)
 
+    @app.delete("/api/agent/history")
+    def clear_agent_history(r: RepoDash, board_id: int | None = None) -> dict[str, Any]:
+        owner = r.owner_email or ""
+        removed = r.clear_agent_messages(board_id, owner)
+        return {"ok": True, "removed": removed}
+
     # ── Voice — Whisper ───────────────────────────────────────────────────────
 
     @app.post("/api/voice/transcribe")
@@ -746,7 +834,10 @@ def create_app() -> FastAPI:
         prov = _resolve_agent_ai_provider(r, p_ai)
         try:
             chunks: list[str] = []
-            for line in stream_agent(instruction, r, board_id, owner, ai_provider=prov):
+            for line in stream_agent(
+                instruction, r, board_id, owner, ai_provider=prov,
+                is_admin=_agent_is_admin(r, owner) if owner else False,
+            ):
                 # strip SSE framing ("data: ...\n\n") to collect plain text
                 if line.startswith("data: "):
                     text = line[6:].rstrip("\n")
@@ -773,6 +864,54 @@ def create_app() -> FastAPI:
     @app.get("/view/{view_name}")
     def view_spa(view_name: str) -> FileResponse:
         return _spa_file()
+
+    @app.get("/old")
+    @app.get("/old/")
+    def old_index() -> FileResponse:
+        p = Path(os.environ.get("INOTION_OLD_INDEX", "/opt/inotion/dist-old/index.html"))
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="old UI missing")
+        return FileResponse(
+            p,
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+            },
+        )
+
+    @app.get("/new")
+    @app.get("/new/")
+    def new_to_root() -> RedirectResponse:
+        return RedirectResponse(url="/", status_code=301)
+
+    @app.api_route("/manifest.json", methods=["GET", "HEAD"])
+    def web_manifest() -> FileResponse:
+        p = STATIC_DIR / "manifest.json"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="manifest missing")
+        return FileResponse(
+            p,
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.api_route("/sw.js", methods=["GET", "HEAD"])
+    def service_worker() -> FileResponse:
+        p = STATIC_DIR / "sw.js"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="service worker missing")
+        return FileResponse(
+            p,
+            media_type="application/javascript",
+            headers={
+                "Cache-Control": "no-cache",
+                "Service-Worker-Allowed": "/",
+            },
+        )
+
+    old_static = Path(os.environ.get("INOTION_OLD_STATIC", "/opt/inotion/old-static"))
+    if old_static.is_dir():
+        app.mount("/old/static", StaticFiles(directory=str(old_static)), name="old_static")
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app

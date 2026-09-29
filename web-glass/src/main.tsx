@@ -5,9 +5,16 @@ import { AppProvider } from "./store";
 import "./styles.css";
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker
-    .register(`${import.meta.env.BASE_URL}sw.js`)
-    .catch(() => {});
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.getRegistrations().then((regs) => {
+      regs.forEach((reg) => {
+        const script = reg.active?.scriptURL || reg.installing?.scriptURL || reg.waiting?.scriptURL || "";
+        if (script.includes("/static/sw.js")) reg.unregister();
+      });
+    }).finally(() => {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+    });
+  });
 }
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

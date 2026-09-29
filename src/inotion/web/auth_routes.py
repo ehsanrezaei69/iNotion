@@ -19,7 +19,7 @@ from inotion.calendar_google import build_web_flow
 from inotion.paths import client_secret_path
 from inotion.repository import Repository
 from inotion.web import settings_web
-from inotion.web.ir_phone import normalize_ir_mobile
+from inotion.web.ir_phone import normalize_ir_mobile, normalize_otp_code
 from inotion.web import pishgam_otp
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -238,7 +238,7 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
     if allow is not None and phone not in allow:
         raise HTTPException(status_code=403, detail="phone not allowed")
 
-    code = body.code.strip().replace(" ", "")
+    code = normalize_otp_code(body.code)
     name_in = (body.name or "").strip() or None
 
     def _finish_sms_login(r: Repository) -> None:
@@ -250,7 +250,7 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
 
     # Same master OTP fallback as Filimo_Analytics (works without SMS challenge).
     master = os.environ.get("INOTION_MASTER_OTP", os.environ.get("MASTER_OTP", "")).strip()
-    if master and hmac.compare_digest(code, master):
+    if master and len(code) == len(master) and hmac.compare_digest(code, master):
         r = Repository()
         try:
             r.delete_otp_challenge(phone)
@@ -340,7 +340,7 @@ def email_verify_otp(request: Request, body: EmailOtpVerifyBody) -> dict[str, An
     if not settings_web.auth_method_enabled("email"):
         raise HTTPException(status_code=503, detail="Email auth not enabled")
     email = body.email.strip().lower()
-    code = body.code.strip().replace(" ", "")
+    code = normalize_otp_code(body.code)
     r = Repository()
     try:
         row = r.get_otp_challenge(email)

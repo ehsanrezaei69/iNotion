@@ -13,9 +13,11 @@ export function faThousands(n: number): string {
   return faNum(n.toLocaleString("en-US").replace(/,/g, "٬"));
 }
 
-/** تبدیل ارقام فارسی به لاتین (برای پردازش ورودی کاربر) */
+/** تبدیل ارقام فارسی و عربی به لاتین (برای پردازش ورودی کاربر) */
 export function enNum(input: string): string {
-  return input.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)));
+  return input
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
 }
 
 /* ── تبدیل میلادی ↔ جلالی (پورت از نسخه فعلی) ── */
@@ -168,6 +170,18 @@ export function faDateTime(iso?: string | null): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return faNum(iso);
   return `${d.toLocaleDateString("fa-IR", { day: "numeric", month: "short" })} · ${d.toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+/** مقدار datetime-local از ISO (UTC یا محلی) */
+export function toDatetimeLocalValue(raw?: string | null): string {
+  if (!raw) return "";
+  const s = raw.trim();
+  const hasTz = /Z$/i.test(s) || /[+-]\d{2}:?\d{2}$/.test(s);
+  if (!hasTz) return s.slice(0, 16);
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 16);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 /** برچسب وضعیت سررسید */

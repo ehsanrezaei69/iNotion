@@ -116,6 +116,7 @@ const PATHS: Record<string, JSX.Element> = {
       <line x1="12" x2="12" y1="19" y2="22" />
     </>
   ),
+  stop: <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" />,
   send: (
     <>
       <path d="M19 12H5" />
@@ -351,5 +352,24 @@ export function Icon({
     >
       {PATHS[name]}
     </svg>
+  );
+}
+
+/** نشان دایره‌ای دستیار — همان آرم گرادیان پنل، بدون ستاره */
+export function AgentMark({
+  size = 22,
+  className = "",
+}: {
+  size?: number;
+  className?: string;
+}) {
+  return (
+    <span
+      className={`agent-orb mark ${className}`}
+      style={{ width: size, height: size }}
+      aria-hidden="true"
+    >
+      <span className="agent-orb-core" />
+    </span>
   );
 }

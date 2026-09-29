@@ -14,282 +14,9 @@ import os
 from typing import Any, Generator
 
 from inotion.repository import Repository
+from inotion.web.agent_tools import TOOLS, AgentCtx, execute_tool
 
 _PROVIDER_TIMEOUT = 90.0  # seconds — applied to both connect and read
-
-
-TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "create_task",
-            "description": "یک تسک جدید ایجاد می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "عنوان تسک"},
-                    "body": {"type": "string", "description": "توضیحات تسک (اختیاری)"},
-                    "status": {"type": "string", "enum": ["todo", "doing", "done"]},
-                    "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "due_at": {"type": "string", "description": "تاریخ سررسید به فرمت YYYY-MM-DD (اختیاری)"},
-                    "tags": {"type": "array", "items": {"type": "string"}, "description": "برچسب‌ها"},
-                    "assignee_email": {"type": "string", "description": "ایمیل مسئول (اختیاری)"},
-                    "recurrence": {"type": "string", "enum": ["daily", "weekly", "monthly"], "description": "تکرار (اختیاری)"},
-                },
-                "required": ["title"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "bulk_create_tasks",
-            "description": "چند تسک را یک‌باره ایجاد می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "title": {"type": "string"},
-                                "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-                                "due_at": {"type": "string"},
-                                "tags": {"type": "array", "items": {"type": "string"}},
-                            },
-                            "required": ["title"],
-                        },
-                        "description": "لیست تسک‌ها",
-                    }
-                },
-                "required": ["items"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "update_task",
-            "description": "یک تسک موجود را به‌روزرسانی می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "status": {"type": "string", "enum": ["todo", "doing", "done"]},
-                    "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "due_at": {"type": "string", "description": "YYYY-MM-DD"},
-                    "body": {"type": "string"},
-                    "assignee_email": {"type": "string"},
-                    "recurrence": {"type": "string", "enum": ["daily", "weekly", "monthly", "none"]},
-                },
-                "required": ["task_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "complete_task",
-            "description": "وضعیت تسک را به 'done' تغییر می‌دهد.",
-            "parameters": {
-                "type": "object",
-                "properties": {"task_id": {"type": "integer"}},
-                "required": ["task_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_task",
-            "description": "یک تسک را حذف می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {"task_id": {"type": "integer"}},
-                "required": ["task_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_subtasks",
-            "description": "چند زیرتسک زیر یک تسک اصلی ایجاد می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "parent_id": {"type": "integer", "description": "شناسه تسک اصلی"},
-                    "titles": {"type": "array", "items": {"type": "string"}, "description": "عنوان زیرتسک‌ها"},
-                },
-                "required": ["parent_id", "titles"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "filter_tasks",
-            "description": "تسک‌ها را با فیلترهای ترکیبی جستجو می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "status": {"type": "string", "enum": ["todo", "doing", "done", "all"]},
-                    "priority": {"type": "string", "enum": ["high", "medium", "low", "all"]},
-                    "tag": {"type": "string", "description": "نام برچسب"},
-                    "assignee_email": {"type": "string"},
-                    "due_before": {"type": "string", "description": "YYYY-MM-DD"},
-                    "due_after": {"type": "string", "description": "YYYY-MM-DD"},
-                    "q": {"type": "string", "description": "جستجوی متن آزاد"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "reprioritize_all",
-            "description": "اولویت همه تسک‌ها را بر اساس موعد سررسید مرتب می‌کند.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "summarize_progress",
-            "description": "خلاصه‌ای از وضعیت تمام تسک‌ها برمی‌گرداند.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "set_reminder",
-            "description": "یادآور برای یک تسک تنظیم می‌کند.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "integer"},
-                    "remind_at": {"type": "string", "description": "ISO datetime مثلاً 2026-04-25T09:00:00"},
-                },
-                "required": ["task_id", "remind_at"],
-            },
-        },
-    },
-]
-
-
-def _execute_tool(name: str, args: dict[str, Any], repo: Repository) -> str:
-    """Execute a tool call and return a JSON-serializable result string."""
-    try:
-        if name == "create_task":
-            tid = repo.add_task(
-                args["title"],
-                body=args.get("body"),
-                status=args.get("status", "todo"),
-                priority=args.get("priority", "medium"),
-                due_at=args.get("due_at"),
-                tags=args.get("tags", []),
-                assignee_email=args.get("assignee_email"),
-                recurrence=args.get("recurrence"),
-                actor_email="agent",
-            )
-            return json.dumps({"ok": True, "id": tid, "title": args["title"]}, ensure_ascii=False)
-
-        elif name == "bulk_create_tasks":
-            ids = []
-            for it in args.get("items", []):
-                tid = repo.add_task(
-                    it["title"],
-                    priority=it.get("priority", "medium"),
-                    due_at=it.get("due_at"),
-                    tags=it.get("tags", []),
-                    actor_email="agent",
-                )
-                ids.append(tid)
-            return json.dumps({"ok": True, "created": len(ids), "ids": ids}, ensure_ascii=False)
-
-        elif name == "update_task":
-            tid = int(args["task_id"])
-            rec = args.get("recurrence")
-            repo.update_task(
-                tid,
-                title=args.get("title"),
-                body=args.get("body"),
-                status=args.get("status"),
-                priority=args.get("priority"),
-                due_at=args.get("due_at"),
-                assignee_email=args.get("assignee_email"),
-                recurrence=None if rec == "none" else rec,
-                actor_email="agent",
-            )
-            return json.dumps({"ok": True, "id": tid}, ensure_ascii=False)
-
-        elif name == "complete_task":
-            tid = int(args["task_id"])
-            repo.update_task(tid, status="done", actor_email="agent")
-            return json.dumps({"ok": True, "id": tid, "status": "done"}, ensure_ascii=False)
-
-        elif name == "delete_task":
-            tid = int(args["task_id"])
-            ok = repo.delete_task(tid)
-            return json.dumps({"ok": ok, "id": tid}, ensure_ascii=False)
-
-        elif name == "create_subtasks":
-            pid = int(args["parent_id"])
-            titles = args.get("titles", [])
-            ids = []
-            for t in titles:
-                sid = repo.add_task(
-                    t, parent_id=pid, actor_email="agent"
-                )
-                ids.append(sid)
-            return json.dumps({"ok": True, "parent_id": pid, "subtask_ids": ids}, ensure_ascii=False)
-
-        elif name == "filter_tasks":
-            results = repo.filter_tasks(
-                status=args.get("status"),
-                priority=args.get("priority"),
-                tag=args.get("tag"),
-                assignee_email=args.get("assignee_email"),
-                due_before=args.get("due_before"),
-                due_after=args.get("due_after"),
-                q=args.get("q"),
-            )
-            summary = [
-                {"id": r["id"], "title": r["title"], "status": r["status"],
-                 "priority": r["priority"], "due_at": r["due_at"]}
-                for r in results
-            ]
-            return json.dumps({"count": len(summary), "tasks": summary}, ensure_ascii=False)
-
-        elif name == "reprioritize_all":
-            tasks = repo.list_tasks()
-            sorted_tasks = sorted(tasks, key=lambda t: (t["due_at"] or "9999", t["id"]))
-            n = len(sorted_tasks)
-            for i, t in enumerate(sorted_tasks):
-                p = "high" if i < n // 3 else ("medium" if i < 2 * n // 3 else "low")
-                if n == 1:
-                    p = "medium"
-                repo.update_task(t["id"], priority=p, actor_email="agent")
-            return json.dumps({"ok": True, "updated": n}, ensure_ascii=False)
-
-        elif name == "summarize_progress":
-            snapshot = repo.task_snapshot()
-            return json.dumps({"snapshot": snapshot}, ensure_ascii=False)
-
-        elif name == "set_reminder":
-            rid = repo.add_reminder(int(args["task_id"]), args["remind_at"])
-            return json.dumps({"ok": True, "reminder_id": rid}, ensure_ascii=False)
-
-        else:
-            return json.dumps({"error": f"unknown tool: {name}"}, ensure_ascii=False)
-
-    except Exception as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
-
 
 def _fallback_provider(primary: str) -> str:
     """Return the other provider when the primary one is unavailable."""
@@ -340,6 +67,7 @@ def stream_agent(
     board_id: int | None,
     owner_email: str,
     ai_provider: str = "deepseek",
+    is_admin: bool = False,
 ) -> Generator[str, None, None]:
     """
     Yield SSE-formatted text chunks.
@@ -367,16 +95,44 @@ def stream_agent(
     history = repo.load_agent_messages(board_id, owner_email, limit=40)
     repo.save_agent_message(board_id, owner_email, "user", user_message)
 
-    snapshot = repo.task_snapshot(board_id)
+    snap_bid = board_id if board_id and repo.board_owned(int(board_id)) else None
+    snapshot = repo.task_snapshot(snap_bid)
+    ctx = AgentCtx(repo=repo, identity=owner_email, board_id=snap_bid, is_admin=is_admin)
+    from inotion.web import attendance as att  # noqa: PLC0415
+    from inotion.web import jalali as jal  # noqa: PLC0415
+
+    today = att.work_date_of(att.now_local())
+    jy, jm = att.jalali_month_of(att.now_local())
+    today_info = jal.date_info(today)
     system_prompt = (
-        "تو Taskflow Agent هستی — یک دستیار هوشمند مدیریت وظایف با ابزارهایی برای ایجاد، "
-        "ویرایش، حذف و فیلتر کردن تسک‌ها.\n"
-        "قوانین:\n"
-        "- پاسخ‌ها را به فارسی بده مگر اینکه کاربر به انگلیسی صحبت کند.\n"
-        "- ابزارها را ترجیح بده به جای حدس زدن.\n"
-        "- بعد از هر عملیات ابزار، خلاصه‌ای کوتاه بگو چه اتفاقی افتاد.\n"
-        "- وقتی کاربر می‌گوید 'امروز چی کار کنم' لیست تسک‌های high priority و in progress را بده.\n\n"
-        f"تسک‌های فعلی workspace:\n{snapshot}"
+        "تو دستیار هوشمند آینوشن هستی. از طرف کاربر لاگین‌شده کار می‌کنی و باید هر کاری را که "
+        "خود کاربر در اپ می‌تواند انجام دهد با ابزارها انجام بدهی: تسک، برد، نظر، زمان، یادآور، "
+        "حضور و غیاب، مرخصی، کسر کار، و تنظیمات.\n"
+        "قوانین حریم و دسترسی:\n"
+        "- فقط داده‌ها و بردهایی که همین کاربر به آن‌ها دسترسی دارد.\n"
+        "- برد یا تسک دیگران را نشان نده و تغییر نده.\n"
+        "- ساعت ورود/خروج تکی را اگر از قبل ثبت شده مستقیم عوض نکن؛ درخواست pending بساز. "
+        "اولین ثبت دستی امروز می‌تواند همان لحظه اعمال شود.\n"
+        f"- امروز {today_info.get('weekday')} {today_info.get('label')} است و سال شمسی جاری {jy} است. "
+        f"ماه جاری {jal.JALALI_MONTHS[jm - 1]} است.\n"
+        "- برای ثبت یکجای روزهای یک ماه فقط یک بار import_month_hours را صدا بزن. "
+        "فیلد month را بفرست و year را نفرست، مگر کاربر خودش عدد سال را نوشته باشد. "
+        "شهریور بدون سال یعنی ماه ۶ از همین سال جاری، نه ۱۴۰۲ و نه ۱۴۰۳ و نه ۱۴۰۴. "
+        "هر آیتم فقط day و start و end دارد. روزهای ۰ و . و خالی را اصلاً در items نگذار و برایشان ۰۰:۰۰ نساز. "
+        "ساعت را به ۲۴ساعته تبدیل نکن؛ همان ۹:۴۰ و ۶:۳۰ را بفرست. تبدیل صبح و عصر با سرور است. "
+        "اگر کاربر گفت جز یک روز همه ورود صبح و خروج عصر است، همان را بفرست. "
+        "خط کسر مثل «-:۳۰» یعنی adjust_hours برابر -0.5 و «-۲:۳۰» یعنی -2.5.\n"
+        "- بعد از این ابزار، فیلد message را عیناً برای کاربر تکرار کن. عدد را از خودت نساز و ابزار را دوباره صدا نزن.\n"
+        "- کسر تکی با add_deduction و افزایش تکی با add_overtime همان لحظه اعمال می‌شود.\n"
+        "- اگر کاربر خواست تاریخچه چت پاک شود، clear_chat_history را صدا بزن.\n"
+        "- مرخصی و دورکاری همیشه درخواست است تا مدیر تأیید کند.\n"
+        "- کاربر می‌تواند درخواست مرخصی یا اصلاح ساعت در انتظار خودش را با cancel_my_request لغو کند.\n"
+        "- تأیید/رد مرخصی یا اصلاح ساعت فقط اگر کاربر مدیر حضور باشد.\n"
+        "- پاسخ را فارسی بده مگر کاربر انگلیسی حرف بزند.\n"
+        "- ابزار را به حدس ترجیح بده. برای ثبت ماه، فقط همان message ابزار را بگو و شمارش را عوض نکن.\n"
+        "- اگر ابزار خطا داد همان را شفاف بگو؛ دسترسی را دور نزن.\n\n"
+        f"نقش: {'مدیر حضور' if is_admin else 'کارمند'}\n"
+        f"تسک‌های برد جاری:\n{snapshot}"
     )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -385,7 +141,7 @@ def stream_agent(
     messages.append({"role": "user", "content": user_message})
 
     full_response = ""
-    max_rounds = 6
+    max_rounds = 8
     switched_to_fallback = active_provider != ai_provider  # already switched above if key was missing
 
     for _round in range(max_rounds):
@@ -468,9 +224,7 @@ def stream_agent(
             except json.JSONDecodeError:
                 args = {}
             tool_name = tc["name"]
-            tool_result = _execute_tool(tool_name, args, repo)
-            notice = f"\n⚙️ [{tool_name}] → {tool_result[:120]}...\n" if len(tool_result) > 120 else f"\n⚙️ [{tool_name}] → {tool_result}\n"
-            yield f"data: {notice.replace(chr(10), '\\n')}\n\n"
+            tool_result = execute_tool(tool_name, args, ctx)
 
             assistant_tool_msg["tool_calls"].append({
                 "id": tc["id"],

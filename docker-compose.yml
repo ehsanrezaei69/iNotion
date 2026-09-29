@@ -8,8 +8,14 @@ services:
       - .env
     volumes:
       - inotion-data:/data
+      - /opt/inotion/src/inotion:/usr/local/lib/python3.12/site-packages/inotion:ro
+      - /opt/inotion/web-next/dist-new:/usr/local/lib/python3.12/site-packages/inotion/web/static:ro
+      - /opt/inotion/src/inotion/web/static:/opt/inotion/old-static:ro
+      - /opt/inotion/dist-old:/opt/inotion/dist-old:ro
     environment:
       INOTION_DB: /data/inotion.db
+      INOTION_OLD_INDEX: /opt/inotion/dist-old/index.html
+      INOTION_OLD_STATIC: /opt/inotion/old-static
 
 volumes:
   inotion-data:

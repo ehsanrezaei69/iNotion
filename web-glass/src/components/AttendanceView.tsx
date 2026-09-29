@@ -1,9 +1,9 @@
 /** نمای حضور و غیاب — پنل من + پنل مدیر */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type MouseEvent } from "react";
 import { api } from "../api";
 import { useApp } from "../store";
 import { Icon } from "./Icon";
-import { AttDateTimeModal, AttDeductModal, AttLeaveModal } from "./AttendanceModals";
+import { AttDateTimeModal, AttDeductModal, AttLeaveModal, AttMonthModal, AttOvertimeModal } from "./AttendanceModals";
 import {
   ATT_STATUS_FA, faClock, faDateFull, faDateShort, faNum,
   LEAVE_STATUS_FA, LEAVE_TYPE_FA, todayYmd,
@@ -11,7 +11,7 @@ import {
 import type { AttAdminDay, AttAdminMonth, AttendanceMe } from "../types";
 
 const POLICY_HINT =
-  "ورود ۸ تا ۹ جریمه ندارد. بعد از ۹، هر ۶۰ دقیقه تأخیر ۲۰ دقیقه کسر می‌شود. خروج زودتر و ناهار کسر نمی‌شود؛ اضافه‌کار نداریم و آخر ماه فقط ساعت خالص اعلام می‌شود. تعطیل: پنجشنبه، جمعه و تعطیلات رسمی. دورکاری فقط با تأیید مدیر.";
+  "ورود ۸ تا ۹ جریمه ندارد. بعد از ۹، هر ۶۰ دقیقه تأخیر ۲۰ دقیقه کسر می‌شود. خروج زودتر و ناهار کسر نمی‌شود. اضافه‌کار خودکار نداریم؛ افزایش ساعتی که خودتان ثبت کنید همان لحظه به خالص اضافه می‌شود. تعطیل: پنجشنبه، جمعه و تعطیلات رسمی. دورکاری فقط با تأیید مدیر و بدون افزودن ساعت است.";
 
 function SourceBadge({ src }: { src?: string }) {
   if (src === "manual") return <span className="src-badge manual">دستی</span>;
@@ -32,6 +32,9 @@ export function AttendanceView() {
   }>(null);
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [deductOpen, setDeductOpen] = useState(false);
+  const [overtimeOpen, setOvertimeOpen] = useState(false);
+  const [monthOpen, setMonthOpen] = useState(false);
+  const [cursor, setCursor] = useState<{ y: number; m: number } | null>(null);
   const [adminDate, setAdminDate] = useState<string | null>(null);
   const [adminDay, setAdminDay] = useState<AttAdminDay | null>(null);
   const [adminMonth, setAdminMonth] = useState<AttAdminMonth | null>(null);
@@ -39,7 +42,7 @@ export function AttendanceView() {
 
   const load = useCallback(async () => {
     try {
-      const d = await api.attendanceMe();
+      const d = await api.attendanceMe(cursor?.y, cursor?.m);
       setData(d);
       setAttCache(d);
       setIsAdmin(Boolean(d.is_admin));
@@ -60,7 +63,7 @@ export function AttendanceView() {
     } catch {
       setError(true);
     }
-  }, [adminDate, setAttCache, setIsAdmin]);
+  }, [adminDate, cursor, setAttCache, setIsAdmin]);
 
   useEffect(() => {
     void load();
@@ -70,11 +73,47 @@ export function AttendanceView() {
     try {
       const fn = kind === "in" ? api.checkIn : api.checkOut;
       const d = await fn({ source, ...extra });
-      if (d.pending) toast("درخواست اصلاح ثبت شد — منتظر تأیید مدیر", "info");
+      if (d.pending) toast(d.message || "درخواست ثبت شد — منتظر تأیید مدیر", "info");
       else toast(kind === "in" ? "ورود ثبت شد" : "خروج ثبت شد");
       await load();
     } catch (e) {
       toast(e instanceof Error ? e.message : "ثبت نشد", "error");
+    }
+  };
+
+  const cancelCorrection = async (id: number, e?: MouseEvent) => {
+    e?.preventDefault();
+    e?.stopPropagation();
+    try {
+      await api.cancelCorrection(id);
+      toast("درخواست اصلاح لغو شد", "info");
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "لغو نشد", "error");
+    }
+  };
+
+  const cancelLeaveReq = async (id: number, e?: MouseEvent) => {
+    e?.preventDefault();
+    e?.stopPropagation();
+    try {
+      await api.cancelLeave(id);
+      toast("درخواست مرخصی لغو شد", "info");
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "لغو نشد", "error");
+    }
+  };
+
+  const cancelHourReq = async (id: number, e?: MouseEvent) => {
+    e?.preventDefault();
+    e?.stopPropagation();
+    try {
+      await api.cancelHour(id);
+      toast("درخواست ساعت لغو شد", "info");
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "لغو نشد", "error");
     }
   };
 
@@ -123,6 +162,22 @@ export function AttendanceView() {
 
   const day = data.day;
   const month = data.month;
+  const shiftMonth = (dir: number) => {
+    const y0 = cursor?.y ?? month?.year;
+    const m0 = cursor?.m ?? month?.month;
+    if (!y0 || !m0) return;
+    let m = m0 + dir;
+    let y = y0;
+    if (m < 1) {
+      m = 12;
+      y -= 1;
+    }
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    setCursor({ y, m });
+  };
 
   return (
     <section className="view attendance-view">
@@ -136,10 +191,18 @@ export function AttendanceView() {
         {/* جمع ماه */}
         {month && (
           <div className="att-card glass">
-            <h3 className="att-card-title">
-              <Icon name="calendar-days" size={17} />
-              جمع ساعت {month.label || "این ماه"}
-            </h3>
+            <div className="att-month-head">
+              <button type="button" className="icon-btn" aria-label="ماه قبل" onClick={() => shiftMonth(-1)}>
+                <Icon name="chevron-right" size={16} />
+              </button>
+              <h3 className="att-card-title">
+                <Icon name="calendar-days" size={17} />
+                جمع ساعت {month.label || "این ماه"}
+              </h3>
+              <button type="button" className="icon-btn" aria-label="ماه بعد" onClick={() => shiftMonth(1)}>
+                <Icon name="chevron-left" size={16} />
+              </button>
+            </div>
             <div className="kpi-grid">
               <div className="kpi">
                 <b>{faNum(month.net_label)}</b>
@@ -154,10 +217,13 @@ export function AttendanceView() {
                 <span>کسر تأخیر</span>
               </div>
               <div className="kpi">
-                <b>۰</b>
-                <span>اضافه‌کار نداریم</span>
+                <b>{faNum(month.overtime_minutes || 0)} دقیقه</b>
+                <span>افزایش ساعت</span>
               </div>
             </div>
+            <button type="button" className="btn btn-glass btn-sm att-detail-btn" onClick={() => setMonthOpen(true)}>
+              دیدن جزئیات
+            </button>
             <p className="att-note">
               روز کاری {faNum(month.workdays)} · پنجشنبه و جمعه {faNum(month.weekend_days || 0)} ·
               تعطیل رسمی {faNum(month.holiday_days || 0)}
@@ -218,13 +284,21 @@ export function AttendanceView() {
               <Icon name="logout" size={14} />
               خروج زنده
             </button>
-            <button className="btn btn-ghost btn-sm" onClick={() => manual("in")}>ورود دستی</button>
-            <button className="btn btn-ghost btn-sm" onClick={() => manual("out")}>خروج دستی</button>
-            <button className="btn btn-glass btn-sm" onClick={() => setDeductOpen(true)}>کسر ساعت</button>
-            <button className="btn btn-glass btn-sm" onClick={() => setLeaveOpen(true)}>
-              مرخصی و دورکاری
+            <button className="btn btn-glass btn-sm" onClick={() => manual("in")}>
+              <Icon name="calendar" size={14} />
+              ورود دستی
             </button>
+            <button className="btn btn-glass btn-sm" onClick={() => manual("out")}>
+              <Icon name="calendar" size={14} />
+              خروج دستی
+            </button>
+            <button className="btn btn-glass btn-sm" onClick={() => setDeductOpen(true)}>کسر ساعت</button>
+            <button className="btn btn-glass btn-sm" onClick={() => setOvertimeOpen(true)}>افزایش ساعت</button>
           </div>
+          <p className="att-note">
+            ورود و خروج دستی را برای امروز یا روزهای آینده از تقویم همین صفحه ثبت کنید.
+            اگر ساعت قبلی وجود داشته باشد یا تاریخ آینده باشد، درخواست برای تأیید مدیر می‌رود. کسر کار همان لحظه اعمال می‌شود.
+          </p>
           {!!day?.deductions?.length && (
             <div className="att-deds">
               <b>کسرهای امروز</b>
@@ -278,11 +352,35 @@ export function AttendanceView() {
                       <td data-label="تاریخ">{h.date?.short || faDateShort(h.work_date)}</td>
                       <td data-label="ورود" className="cell-btn" onClick={() => manual("in", h.work_date)}>
                         {faClock(h.check_in_at)} <SourceBadge src={h.check_in_source} />
-                        {pin && <em className="pending-note">اصلاح در انتظار</em>}
+                        {pin && (
+                          <em className="pending-note">
+                            اصلاح در انتظار
+                            <button
+                              type="button"
+                              className="pending-dismiss"
+                              aria-label="لغو درخواست اصلاح"
+                              onClick={(e) => void cancelCorrection(pin.id, e)}
+                            >
+                              <Icon name="x" size={11} />
+                            </button>
+                          </em>
+                        )}
                       </td>
                       <td data-label="خروج" className="cell-btn" onClick={() => manual("out", h.work_date)}>
                         {faClock(h.check_out_at)} <SourceBadge src={h.check_out_source} />
-                        {pout && <em className="pending-note">اصلاح در انتظار</em>}
+                        {pout && (
+                          <em className="pending-note">
+                            اصلاح در انتظار
+                            <button
+                              type="button"
+                              className="pending-dismiss"
+                              aria-label="لغو درخواست اصلاح"
+                              onClick={(e) => void cancelCorrection(pout.id, e)}
+                            >
+                              <Icon name="x" size={11} />
+                            </button>
+                          </em>
+                        )}
                       </td>
                       <td data-label="کسر تأخیر">{faNum(h.late_penalty_minutes || 0)}</td>
                       <td data-label="خالص">{faNum(h.net_label || "—")}</td>
@@ -299,6 +397,17 @@ export function AttendanceView() {
           </div>
         </div>
 
+        <div className="att-card glass">
+          <h3 className="att-card-title">
+            <Icon name="sun" size={17} />
+            درخواست مرخصی و دورکاری
+          </h3>
+          <p className="att-note">بعد از تأیید مدیر ثبت می‌شود. دورکاریِ تأییدشده ساعت کاری اضافه نمی‌کند.</p>
+          <button type="button" className="btn btn-glass btn-sm" onClick={() => setLeaveOpen(true)}>
+            ثبت درخواست
+          </button>
+        </div>
+
         {/* مرخصی‌های من */}
         <div className="att-card glass">
           <h3 className="att-card-title">
@@ -312,11 +421,49 @@ export function AttendanceView() {
                 <span>
                   {faDateShort(l.start_date)} تا {faDateShort(l.end_date)} · {LEAVE_TYPE_FA[l.leave_type]}
                 </span>
+                {l.status === "pending" && (
+                  <button
+                    type="button"
+                    className="pending-dismiss"
+                    aria-label="لغو درخواست مرخصی"
+                    onClick={(e) => void cancelLeaveReq(l.id, e)}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                )}
               </div>
             ))}
             {!data.leaves?.length && <p className="pane-empty">مرخصی ثبت‌شده‌ای نیست</p>}
           </div>
         </div>
+
+        {(data.pending_hour_requests || []).length > 0 && (
+          <div className="att-card glass">
+            <h3 className="att-card-title">
+              <Icon name="timer" size={17} />
+              کسر و اضافه‌کار در انتظار
+            </h3>
+            <div className="leave-list">
+              {(data.pending_hour_requests || []).map((h) => (
+                <div key={h.id} className="leave-row">
+                  <span className="chip leave-pending">در انتظار</span>
+                  <span>
+                    {faDateShort(h.work_date)} · {h.minutes < 0 ? "کسر" : "اضافه"}{" "}
+                    {faNum(Math.abs(h.minutes))} دقیقه
+                  </span>
+                  <button
+                    type="button"
+                    className="pending-dismiss"
+                    aria-label="لغو درخواست ساعت"
+                    onClick={(e) => void cancelHourReq(h.id, e)}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* ── پنل مدیر ── */}
@@ -415,7 +562,7 @@ export function AttendanceView() {
                         <td data-label="خالص">{faNum(r.net_label || "۰:۰۰")}</td>
                         <td data-label="موظف">{faNum(r.expected_label || "—")}</td>
                         <td data-label="کسر تأخیر">{faNum(r.late_penalty_minutes || 0)}</td>
-                        <td data-label="اضافه‌کار">۰</td>
+                        <td data-label="اضافه‌کار">{faNum(r.overtime_minutes || 0)}</td>
                       </tr>
                     ))}
                     {!adminMonth.rows?.length && (
@@ -447,9 +594,13 @@ export function AttendanceView() {
                   <button
                     className="btn btn-primary btn-sm"
                     onClick={async () => {
-                      await api.correctionStatus(c.id, "approved").catch(() => toast("انجام نشد", "error"));
-                      toast("اصلاح تأیید شد");
-                      await load();
+                      try {
+                        await api.correctionStatus(c.id, "approved");
+                        toast("اصلاح تأیید شد");
+                        await load();
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "انجام نشد", "error");
+                      }
                     }}
                   >
                     تأیید
@@ -457,9 +608,13 @@ export function AttendanceView() {
                   <button
                     className="btn btn-ghost btn-sm"
                     onClick={async () => {
-                      await api.correctionStatus(c.id, "rejected").catch(() => toast("انجام نشد", "error"));
-                      toast("اصلاح رد شد", "info");
-                      await load();
+                      try {
+                        await api.correctionStatus(c.id, "rejected");
+                        toast("اصلاح رد شد", "info");
+                        await load();
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "انجام نشد", "error");
+                      }
                     }}
                   >
                     رد
@@ -469,6 +624,57 @@ export function AttendanceView() {
             ))}
             {!adminDay.pending_corrections?.length && (
               <p className="pane-empty">اصلاح معلقی نیست</p>
+            )}
+          </div>
+
+          <div className="att-card glass">
+            <h3 className="att-card-title">
+              <Icon name="timer" size={17} />
+              کسر و اضافه‌کار در انتظار تأیید
+            </h3>
+            {(adminDay.pending_hour_requests || []).map((h) => (
+              <div key={h.id} className="member-row">
+                <div className="member-info">
+                  <b>{h.name || h.user_identity}</b>
+                  <small>
+                    {faDateShort(h.work_date)} · {h.minutes < 0 ? "کسر" : "اضافه"}{" "}
+                    {faNum(Math.abs(h.minutes))} دقیقه
+                  </small>
+                </div>
+                <div className="row-actions">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={async () => {
+                      try {
+                        await api.hourStatus(h.id, "approved");
+                        toast("ساعت تأیید شد");
+                        await load();
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "انجام نشد", "error");
+                      }
+                    }}
+                  >
+                    تأیید
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={async () => {
+                      try {
+                        await api.hourStatus(h.id, "rejected");
+                        toast("رد شد", "info");
+                        await load();
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "انجام نشد", "error");
+                      }
+                    }}
+                  >
+                    رد
+                  </button>
+                </div>
+              </div>
+            ))}
+            {!adminDay.pending_hour_requests?.length && (
+              <p className="pane-empty">درخواست معلقی نیست</p>
             )}
           </div>
 
@@ -537,6 +743,8 @@ export function AttendanceView() {
       />
       <AttLeaveModal open={leaveOpen} onClose={() => setLeaveOpen(false)} onDone={load} />
       <AttDeductModal open={deductOpen} onClose={() => setDeductOpen(false)} onDone={load} />
+      <AttOvertimeModal open={overtimeOpen} onClose={() => setOvertimeOpen(false)} onDone={load} />
+      <AttMonthModal open={monthOpen} month={month} onClose={() => setMonthOpen(false)} onShift={shiftMonth} />
     </section>
   );
 }

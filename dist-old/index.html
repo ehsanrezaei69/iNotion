@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl" data-theme="light" data-density="comfortable">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>iNotion — مدیریت وظایف</title>
+  <link rel="manifest" href="/old/static/manifest.json" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237d6cf7'/%3E%3Cstop offset='1' stop-color='%235b51e8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Ctext x='32' y='44' font-family='Arial' font-size='34' font-weight='bold' fill='white' text-anchor='middle'%3EiN%3C/text%3E%3C/svg%3E" />
+  <meta name="theme-color" content="#6d5df6" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="stylesheet" href="/old/static/styles.css?v=20260916a" />
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js" defer></script>
+</head>
+<body>
+
+<!-- ═══════════════ AUTH GATE ═══════════════ -->
+<div id="auth-gate" class="hidden">
+  <div class="auth-bg" aria-hidden="true">
+    <span class="auth-blob auth-blob-1"></span>
+    <span class="auth-blob auth-blob-2"></span>
+    <span class="auth-blob auth-blob-3"></span>
+  </div>
+  <div class="auth-box">
+    <div class="auth-logo">iNotion</div>
+    <p class="auth-tagline">فضای کاری هوشمند تو — وظایف، پروژه‌ها و Agent هوش مصنوعی</p>
+    <p>برای ورود یکی از روش‌های زیر را انتخاب کنید</p>
+    <div id="google-btn-wrap">
+      <a href="/api/auth/google" class="btn btn-google">
+        <span>🔑</span> ورود با Google
+      </a>
+    </div>
+    <div id="sms-form-wrap" class="hidden">
+      <div id="sms-step1">
+        <input id="sms-phone" type="tel" placeholder="شماره موبایل (مثلاً ۰۹۱۲۱۲۳۴۵۶۷)" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="sendOtp()">ارسال کد</button>
+      </div>
+      <div id="sms-step2" class="hidden">
+        <input id="sms-otp" type="text" placeholder="کد OTP" maxlength="8" />
+        <input id="sms-name" type="text" placeholder="نام و نام خانوادگی" style="margin-top:8px" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="verifyOtp()">تایید</button>
+      </div>
+    </div>
+    <div id="email-form-wrap" class="hidden">
+      <div id="email-step1">
+        <input id="email-input" type="email" placeholder="ایمیل" />
+        <input id="email-username" type="text" placeholder="نام کاربری (اختیاری)" style="margin-top:8px" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="sendEmailOtp()">ارسال کد</button>
+      </div>
+      <div id="email-step2" class="hidden">
+        <input id="email-otp" type="text" placeholder="کد ورود" maxlength="8" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="verifyEmailOtp()">تایید</button>
+      </div>
+    </div>
+    <div id="password-form-wrap" class="hidden">
+      <div>
+        <input id="password-email" type="email" placeholder="ایمیل" />
+        <input id="password-value" type="password" placeholder="رمز عبور" style="margin-top:8px" />
+        <button class="btn btn-primary btn-full" style="margin-top:8px" onclick="loginWithPassword()">ورود با رمز</button>
+      </div>
+    </div>
+    <p id="auth-error" class="error hidden" style="margin-top:12px"></p>
+  </div>
+</div>
+
+<!-- ═══════════════ MAIN APP ═══════════════ -->
+<div id="app" class="hidden">
+  <div class="app-shell">
+
+    <!-- ── Sidebar (desktop) ── -->
+    <aside class="app-sidebar desktop-only" aria-label="ناوبری اصلی">
+      <div class="side-brand">
+        <span class="side-logo">iNotion</span>
+        <span class="side-version">v0.9</span>
+      </div>
+
+      <button type="button" class="side-search" onclick="openCommandPalette()">
+        <span class="side-search-label">🔍 جستجو...</span>
+        <kbd>⌘K</kbd>
+      </button>
+
+      <nav class="side-nav" aria-label="بخش‌ها">
+        <button class="nav-btn active" data-view="board"    onclick="switchView('board')"><span class="nav-ico">📋</span> برد</button>
+        <button class="nav-btn"        data-view="attendance" onclick="switchView('attendance')"><span class="nav-ico">🕘</span> حضور</button>
+        <button class="nav-btn"        data-view="inbox"    onclick="switchView('inbox')"><span class="nav-ico">📥</span> ورودی</button>
+        <button class="nav-btn"        data-view="today"    onclick="switchView('today')"><span class="nav-ico">☀️</span> امروز</button>
+        <button class="nav-btn"        data-view="upcoming" onclick="switchView('upcoming')"><span class="nav-ico">📅</span> آینده</button>
+        <button class="nav-btn"        data-view="list"     onclick="switchView('list')"><span class="nav-ico">📄</span> لیست</button>
+        <button class="nav-btn"        data-view="calendar" onclick="switchView('calendar')"><span class="nav-ico">🗓️</span> تقویم</button>
+        <button class="nav-btn"        data-view="mine"     onclick="switchView('mine')"><span class="nav-ico">👤</span> وظایف من</button>
+      </nav>
+
+      <div class="side-section">
+        <div class="side-section-head">
+          <span>بردها</span>
+          <button class="side-add-board" onclick="showNewBoardModal()" title="برد جدید" aria-label="برد جدید">+</button>
+        </div>
+        <select id="board-select" class="board-select" onchange="onBoardChange(this.value)" aria-label="برد"></select>
+        <div class="side-board-actions">
+          <button class="side-mini-btn" onclick="openShareBoardModal()" title="اشتراک برد با تیم">🔗 اشتراک</button>
+          <button class="side-mini-btn danger" onclick="deleteCurrentBoard()" title="حذف برد فعلی">🗑 حذف برد</button>
+        </div>
+      </div>
+
+      <div class="side-footer">
+        <div class="side-footer-row">
+          <button class="icon-btn dark-toggle" onclick="toggleDarkMode()" title="تغییر حالت" aria-label="تغییر حالت">🌙</button>
+          <button class="icon-btn" onclick="toggleDensity()" title="فشردگی نمایش" aria-label="فشردگی نمایش">⠿</button>
+          <button class="icon-btn" id="agent-toggle-btn" onclick="toggleAgent()" title="Agent" aria-label="Agent">🤖</button>
+          <button class="icon-btn" type="button" onclick="openUserSettings()" title="تنظیمات" aria-label="تنظیمات">⚙️</button>
+        </div>
+        <div class="side-user">
+          <span id="user-badge" class="user-badge hidden"></span>
+          <a href="/api/auth/logout" id="logout-link" class="side-logout hidden">خروج</a>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ── Main column ── -->
+    <div class="app-main">
+
+      <!-- Header -->
+      <header id="app-header">
+        <div class="header-top">
+          <div class="header-brand">
+            <button type="button" id="mobile-board-btn" class="mobile-board-btn" onclick="openMobileBoardPicker()" aria-label="تغییر برد">
+              <span id="mobile-board-label">برد</span>
+              <span class="mobile-board-chevron">▾</span>
+            </button>
+            <span id="header-view-title" class="header-view-title desktop-only">📋 برد</span>
+          </div>
+          <div class="header-actions">
+            <div class="inbox-wrap">
+              <button class="icon-btn" id="inbox-bell-btn" onclick="toggleInboxDropdown()" title="اعلان‌ها" aria-label="اعلان‌ها">🔔</button>
+              <span id="inbox-badge" class="inbox-badge hidden">0</span>
+              <div id="inbox-dropdown" class="inbox-dropdown hidden"></div>
+            </div>
+            <button class="btn btn-sm btn-primary header-add-task" onclick="showNewTaskModal()">+ تسک</button>
+            <button class="icon-btn mobile-only" type="button" onclick="openUserSettings()" title="تنظیمات" aria-label="تنظیمات">⚙️</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Filter Bar -->
+      <div id="filter-bar">
+        <div class="filter-bar-head">
+          <button type="button" id="filter-toggle" class="filter-toggle" onclick="toggleFilterBar()">🔍 فیلتر و جستجو</button>
+        </div>
+        <div class="filter-controls" id="filter-controls">
+          <input id="filter-q" type="search" enterkeyhint="search" placeholder="🔍 جستجو..." onchange="applyFilters()" oninput="debounceFilters()" />
+          <select id="filter-status" onchange="applyFilters()">
+            <option value="">همه وضعیت‌ها</option>
+            <option value="todo">Todo</option>
+            <option value="doing">In Progress</option>
+            <option value="done">Done</option>
+          </select>
+          <select id="filter-priority" onchange="applyFilters()">
+            <option value="">همه اولویت‌ها</option>
+            <option value="high">🔴 High</option>
+            <option value="medium">🟡 Medium</option>
+            <option value="low">🟢 Low</option>
+          </select>
+          <select id="filter-tag" onchange="applyFilters()">
+            <option value="">همه برچسب‌ها</option>
+          </select>
+          <input id="filter-due-after"  type="date" title="از تاریخ" onchange="applyFilters()" />
+          <input id="filter-due-before" type="date" title="تا تاریخ" onchange="applyFilters()" />
+          <button class="btn btn-sm btn-ghost" onclick="clearFilters()">✕ پاک</button>
+        </div>
+        <div id="active-filter-chips" class="filter-chips"></div>
+      </div>
+
+      <!-- Main Layout -->
+      <div id="main-layout">
+        <div id="content-area">
+
+          <!-- Board View -->
+          <div id="view-board" class="view-section">
+            <div id="greeting-hero">
+              <div class="greeting-text">
+                <h1 id="greeting-title">سلام 👋</h1>
+                <p id="greeting-date"></p>
+              </div>
+              <div id="stats-widget" class="hidden">
+                <div class="stats-item">
+                  <span class="stats-label">امروز</span>
+                  <span class="stats-value" id="stats-today">0/0</span>
+                </div>
+                <div class="stats-progress">
+                  <div style="display:flex;justify-content:space-between;margin-bottom:5px">
+                    <span style="font-size:12px;color:var(--text-muted)">پیشرفت کل</span>
+                    <span style="font-size:12px;font-weight:600" id="stats-pct">0%</span>
+                  </div>
+                  <div class="progress-bar-wrap">
+                    <div class="progress-bar-fill" id="stats-bar" style="width:0%"></div>
+                  </div>
+                </div>
+                <div class="stats-item">
+                  <span class="stats-label">کل انجام‌شده</span>
+                  <span class="stats-value" id="stats-total">0/0</span>
+                </div>
+              </div>
+            </div>
+
+            <div id="attendance-bar" class="attendance-bar hidden"></div>
+
+            <div id="mobile-kanban-tabs" class="mobile-kanban-tabs" role="tablist">
+              <button type="button" class="mktab active" data-status="todo" onclick="setMobileKanbanTab('todo')">باید انجام <span id="mcount-todo">0</span></button>
+              <button type="button" class="mktab" data-status="doing" onclick="setMobileKanbanTab('doing')">در حال انجام <span id="mcount-doing">0</span></button>
+              <button type="button" class="mktab" data-status="done" onclick="setMobileKanbanTab('done')">انجام‌شده <span id="mcount-done">0</span></button>
+            </div>
+            <div id="kanban-board" class="kanban-board">
+              <div class="kanban-col is-mobile-active" data-status="todo">
+                <div class="kanban-col-header">
+                  <span class="col-title"><i class="col-dot dot-todo"></i> باید انجام شود</span>
+                  <span class="col-count" id="count-todo">0</span>
+                </div>
+                <div class="kanban-cards" id="col-todo"></div>
+              </div>
+              <div class="kanban-col" data-status="doing">
+                <div class="kanban-col-header">
+                  <span class="col-title"><i class="col-dot dot-doing"></i> در حال انجام</span>
+                  <span class="col-count" id="count-doing">0</span>
+                </div>
+                <div class="kanban-cards" id="col-doing"></div>
+              </div>
+              <div class="kanban-col" data-status="done">
+                <div class="kanban-col-header">
+                  <span class="col-title"><i class="col-dot dot-done"></i> انجام شده</span>
+                  <span class="col-count" id="count-done">0</span>
+                </div>
+                <div class="kanban-cards" id="col-done"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Attendance View -->
+          <div id="view-attendance" class="view-section hidden">
+            <h2 class="view-title">حضور و غیاب</h2>
+            <p id="att-policy-hint" class="att-policy-hint"></p>
+            <div id="att-my-panel"></div>
+            <div id="att-admin-panel" class="hidden"></div>
+          </div>
+
+          <!-- List View -->
+          <div id="view-list" class="view-section hidden">
+            <h2 id="list-view-title" class="view-title"></h2>
+            <div id="task-list-container"></div>
+          </div>
+
+          <!-- Calendar View -->
+          <div id="view-calendar" class="view-section hidden">
+            <div class="calendar-nav">
+              <button class="btn btn-sm btn-outline" onclick="calPrevMonth()">→</button>
+              <span id="calendar-month-label"></span>
+              <button class="btn btn-sm btn-outline" onclick="calNextMonth()">←</button>
+            </div>
+            <div class="calendar-grid-header">
+              <span>شنبه</span><span>یکشنبه</span><span>دوشنبه</span>
+              <span>سه‌شنبه</span><span>چهارشنبه</span><span>پنجشنبه</span><span>جمعه</span>
+            </div>
+            <div id="calendar-grid" class="calendar-grid"></div>
+          </div>
+        </div>
+
+        <!-- Agent Sidebar -->
+        <aside id="agent-sidebar" class="agent-sidebar">
+          <div class="agent-header">
+            <span class="agent-title">🤖 Agent</span>
+            <span class="agent-subtitle" id="agent-model-hint">DeepSeek · ابزار + حافظه</span>
+            <button class="btn btn-sm btn-ghost" onclick="toggleAgent()">✕</button>
+          </div>
+          <div id="agent-messages" class="agent-messages">
+            <div class="agent-empty-hint">
+              <p style="font-weight:600;margin-bottom:6px">نمونه دستورات:</p>
+              <ul>
+                <li>«۵ تسک برای کمپین بازاریابی بساز»</li>
+                <li>«امروز چی باید انجام بدم؟»</li>
+                <li>«تسک‌های high priority نشون بده»</li>
+                <li>«تسک #۳ رو به done تغییر بده»</li>
+              </ul>
+            </div>
+          </div>
+          <div class="agent-input-area">
+            <div class="agent-input-row">
+              <textarea id="agent-input" class="agent-input" placeholder="پیام یا دستور..." rows="2"
+                onkeydown="agentKeydown(event)"></textarea>
+              <button id="mic-btn" class="mic-btn" title="ضبط صدا (نگه دارید)"
+                onmousedown="startRecording()" onmouseup="stopRecording()"
+                ontouchstart="startRecording()" ontouchend="stopRecording()">🎤</button>
+            </div>
+            <button class="btn btn-primary btn-full" onclick="sendAgentMessage()">ارسال</button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ TASK MODAL ═══════════════ -->
+<div id="task-modal" class="modal hidden" onclick="modalBgClick(event)">
+  <div class="modal-box">
+    <div class="modal-header">
+      <h3 id="modal-title-label">تسک جدید</h3>
+      <button class="btn btn-ghost" onclick="closeTaskModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <input id="task-title-input" type="text" placeholder="عنوان تسک *" class="input-full" required />
+      <div class="form-row">
+        <label>وضعیت
+          <select id="task-status-input">
+            <option value="todo">Todo</option>
+            <option value="doing">In Progress</option>
+            <option value="done">Done</option>
+          </select>
+        </label>
+        <label>اولویت
+          <select id="task-priority-input">
+            <option value="high">🔴 High</option>
+            <option value="medium" selected>🟡 Medium</option>
+            <option value="low">🟢 Low</option>
+          </select>
+        </label>
+        <label>سررسید
+          <input id="task-due-input" type="date" />
+        </label>
+      </div>
+      <div class="form-row">
+        <label>تکرار
+          <select id="task-recurrence-input">
+            <option value="">یک‌بار</option>
+            <option value="daily">روزانه 🔄</option>
+            <option value="weekly">هفتگی 🔄</option>
+            <option value="monthly">ماهانه 🔄</option>
+          </select>
+        </label>
+        <label class="assignee-field">مسئول
+          <div class="assignee-picker">
+            <input type="hidden" id="task-assignee-input" value="" />
+            <input id="task-assignee-display" type="text" class="input-full"
+              placeholder="جستجو با نام، ایمیل یا موبایل..."
+              autocomplete="off"
+              onfocus="openAssigneeSuggest()"
+              oninput="searchUsersForAssign(this.value)"
+              onkeydown="assigneeKeydown(event)" />
+            <div id="assignee-suggest" class="assignee-suggest hidden"></div>
+          </div>
+        </label>
+      </div>
+      <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">برچسب‌ها (با کاما)
+        <input id="task-tags-input" type="text" placeholder="مثلاً: کار, فنی, مهم" class="input-full" style="margin-top:4px" />
+      </label>
+      <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">توضیحات
+        <textarea id="task-body-input" class="input-full" rows="5" placeholder="توضیحات تسک..." style="margin-top:4px"></textarea>
+      </label>
+      <div class="form-row">
+        <label>یادآور
+          <input id="task-reminder-input" type="datetime-local" />
+        </label>
+        <div style="display:flex;align-items:flex-end">
+          <button class="btn btn-sm btn-outline" onclick="saveReminder()">+ ذخیره یادآور</button>
+        </div>
+      </div>
+      <!-- Attachments -->
+      <div id="attachment-section">
+        <label style="font-size:12.5px;color:var(--text-muted);font-weight:500">پیوست‌ها
+          <input type="file" id="attachment-file" onchange="uploadAttachment()" style="margin-top:4px" />
+        </label>
+        <div id="attachment-list" class="attachment-list"></div>
+      </div>
+      <!-- Subtasks -->
+      <div id="subtask-section">
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">زیرتسک‌ها</p>
+        <div id="subtask-list" class="subtask-list"></div>
+        <div class="subtask-add-row" style="margin-top:6px">
+          <input id="new-subtask-input" type="text" placeholder="زیرتسک جدید..." class="input-full" onkeydown="subtaskKeydown(event)" />
+          <button class="btn btn-sm btn-outline" onclick="addSubtask()">+</button>
+        </div>
+      </div>
+      <!-- Comments -->
+      <div id="comment-section" class="hidden">
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">نظرات</p>
+        <div id="comment-list" class="comment-list"></div>
+        <div class="subtask-add-row" style="margin-top:6px">
+          <input id="new-comment-input" type="text" placeholder="نظر..." class="input-full" onkeydown="commentKeydown(event)" />
+          <button class="btn btn-sm btn-outline" onclick="addComment()">ارسال</button>
+        </div>
+      </div>
+      <!-- Activity -->
+      <div id="activity-section" class="hidden">
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">تاریخچه</p>
+        <div id="activity-list" class="activity-list"></div>
+      </div>
+      <!-- Time Logs -->
+      <div id="timelog-section" class="hidden">
+        <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-bottom:6px">زمان صرف‌شده</p>
+        <div id="timelog-summary" class="activity-list"></div>
+        <div class="subtask-add-row" style="margin-top:6px">
+          <input id="timelog-minutes-input" type="number" min="1" max="1440" placeholder="دقیقه" class="input-full" />
+          <input id="timelog-note-input" type="text" placeholder="توضیح (اختیاری)" class="input-full" />
+          <button class="btn btn-sm btn-outline" onclick="addTimeLog()">ثبت</button>
+        </div>
+        <div id="timelog-list" class="comment-list" style="margin-top:8px"></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" onclick="saveTask()">💾 ذخیره</button>
+      <button id="delete-task-btn" class="btn btn-danger hidden" onclick="deleteCurrentTask()">🗑️ حذف</button>
+      <button class="btn btn-ghost" onclick="closeTaskModal()">انصراف</button>
+    </div>
+  </div>
+</div>
+
+<!-- Share Board Modal -->
+<div id="share-board-modal" class="modal hidden" onclick="if(event.target===this)closeShareBoardModal()">
+  <div class="modal-box modal-sm">
+    <div class="modal-header">
+      <h3>اشتراک برد</h3>
+      <button class="btn btn-ghost" type="button" onclick="closeShareBoardModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 10px">
+        اعضای این برد را می‌بینند. مسئول هر تسک همان کسی می‌ماند که در فیلد «مسئول» انتخاب شده.
+      </p>
+      <p id="share-board-title" style="font-weight:600;margin:0 0 12px"></p>
+      <div id="share-members-list" class="share-members-list"></div>
+      <label style="font-size:12.5px;color:var(--text-muted);font-weight:500;display:block;margin-top:12px">افزودن عضو
+        <div class="assignee-picker" style="margin-top:4px">
+          <input type="hidden" id="share-user-identity" value="" />
+          <input id="share-user-display" type="text" class="input-full"
+            placeholder="جستجو نام / ایمیل / موبایل..."
+            autocomplete="off"
+            onfocus="openShareUserSuggest()"
+            oninput="searchUsersForShare(this.value)" />
+          <div id="share-user-suggest" class="assignee-suggest hidden"></div>
+        </div>
+      </label>
+      <label style="font-size:12.5px;color:var(--text-muted);font-weight:500;display:block;margin-top:10px">نقش
+        <select id="share-role-input" class="input-full" style="margin-top:4px">
+          <option value="editor">ویرایشگر (می‌تواند تسک بسازد/عوض کند)</option>
+          <option value="viewer">بیننده (فقط مشاهده)</option>
+        </select>
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" type="button" onclick="closeShareBoardModal()">بستن</button>
+      <button class="btn btn-primary" type="button" onclick="shareCurrentBoard()">افزودن</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Board Modal -->
+<div id="new-board-modal" class="modal hidden" onclick="if(event.target===this)closeNewBoardModal()">
+  <div class="modal-box modal-sm">
+    <div class="modal-header">
+      <h3>برد جدید</h3>
+      <button class="btn btn-ghost" onclick="closeNewBoardModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <input id="new-board-title" type="text" placeholder="نام برد" class="input-full"
+        onkeydown="if(event.key==='Enter')createBoard()" />
+      <!-- Board Templates -->
+      <p style="font-size:12.5px;color:var(--text-muted);font-weight:500;margin-top:8px">یا از یک قالب شروع کن:</p>
+      <div class="template-grid" style="margin-top:8px">
+        <div class="template-card" data-tpl="blank" onclick="selectTemplate('blank')">
+          <div class="template-icon">⬜</div>
+          <div class="template-name">خالی</div>
+          <div class="template-desc">شروع از صفر</div>
+        </div>
+        <div class="template-card" data-tpl="personal" onclick="selectTemplate('personal')">
+          <div class="template-icon">👤</div>
+          <div class="template-name">شخصی</div>
+          <div class="template-desc">کارهای هفتگی</div>
+        </div>
+        <div class="template-card" data-tpl="sprint" onclick="selectTemplate('sprint')">
+          <div class="template-icon">🚀</div>
+          <div class="template-name">اسپرینت</div>
+          <div class="template-desc">backlog + sprint</div>
+        </div>
+        <div class="template-card" data-tpl="review" onclick="selectTemplate('review')">
+          <div class="template-icon">🔄</div>
+          <div class="template-name">مرور هفتگی</div>
+          <div class="template-desc">plan / do / review</div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" onclick="createBoard()">ایجاد</button>
+    </div>
+  </div>
+</div>
+
+<!-- User settings (LLM) -->
+<div id="user-settings-modal" class="modal hidden" onclick="if(event.target===this)closeUserSettings()">
+  <div class="modal-box modal-sm">
+    <div class="modal-header">
+      <h3>تنظیمات</h3>
+      <button class="btn btn-ghost" type="button" onclick="closeUserSettings()">✕</button>
+    </div>
+    <div class="modal-body">
+      <label for="setting-ai-provider" style="display:block;font-size:13px;font-weight:600;margin-bottom:8px">مدل هوش مصنوعی Agent</label>
+      <select id="setting-ai-provider" class="input-full">
+        <option value="deepseek">DeepSeek (پیش‌فرض)</option>
+        <option value="openai">OpenAI GPT-4o mini</option>
+      </select>
+      <p id="ai-settings-hint" class="form-hint" style="margin-top:10px;font-size:12px;color:var(--text-muted)"></p>
+      <div class="settings-mobile-actions mobile-only" style="margin-top:16px">
+        <button class="btn btn-outline" type="button" onclick="toggleDarkMode();closeUserSettings()">🌙 تغییر تم</button>
+        <button class="btn btn-outline btn-danger-outline" type="button" onclick="deleteCurrentBoard()">🗑 حذف برد</button>
+        <a href="/api/auth/logout" class="btn btn-outline">خروج از حساب</a>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" type="button" onclick="applyAiSettings()">ذخیره</button>
+    </div>
+  </div>
+</div>
+
+<!-- Command Palette -->
+<div id="command-palette" class="hidden" onclick="if(event.target===this)closeCommandPalette()">
+  <div class="cp-box">
+    <input id="cp-input" type="text" class="cp-input" placeholder="دستور یا تسک جستجو کنید..."
+      oninput="filterCommands(this.value)" onkeydown="cpKeydown(event)" autocomplete="off" />
+    <div id="cp-results" class="cp-results"></div>
+  </div>
+</div>
+
+<!-- Quick Add FAB -->
+<div id="quick-add-fab">
+  <button class="fab-btn" onclick="toggleFab()" title="تسک سریع (+)">+</button>
+  <div id="fab-input-wrap" class="fab-input-wrap hidden">
+    <input id="fab-input" type="text" class="fab-input" placeholder="عنوان تسک... (فردا، هفته دیگر، مهم)"
+      oninput="previewNlp(this.value)" onkeydown="fabKeydown(event)" />
+    <button class="btn btn-sm btn-primary" onclick="quickAddTask()">+</button>
+  </div>
+  <div id="nlp-preview" class="nlp-preview hidden"></div>
+</div>
+
+<!-- Mobile board picker -->
+<div id="mobile-board-sheet" class="mobile-sheet hidden" onclick="if(event.target===this)closeMobileBoardPicker()">
+  <div class="mobile-sheet-box" role="dialog" aria-label="انتخاب برد">
+    <div class="mobile-sheet-handle"></div>
+    <div class="mobile-sheet-head">
+      <h3>انتخاب برد</h3>
+      <button type="button" class="icon-btn" onclick="closeMobileBoardPicker()" aria-label="بستن">✕</button>
+    </div>
+    <div id="mobile-board-list" class="mobile-board-list"></div>
+    <button type="button" class="btn btn-outline btn-full" style="margin-top:8px" onclick="closeMobileBoardPicker();showNewBoardModal()">+ برد جدید</button>
+  </div>
+</div>
+
+<!-- Mobile bottom navigation -->
+<nav id="bottom-nav" class="bottom-nav" aria-label="منوی موبایل">
+  <button type="button" class="bnav-btn active" data-view="board" onclick="switchView('board')"><span>📋</span><em>برد</em></button>
+  <button type="button" class="bnav-btn" data-view="attendance" onclick="switchView('attendance')"><span>🕘</span><em>حضور</em></button>
+  <button type="button" class="bnav-btn" data-view="today" onclick="switchView('today')"><span>☀️</span><em>امروز</em></button>
+  <button type="button" class="bnav-btn" data-view="mine" onclick="switchView('mine')"><span>👤</span><em>من</em></button>
+  <button type="button" class="bnav-btn" data-view="agent" onclick="toggleAgent()"><span>🤖</span><em>Agent</em></button>
+</nav>
+
+<div id="att-dt-modal" class="modal hidden" onclick="if(event.target===this)closeAttDateTimeModal()">
+  <div class="modal-box att-dt-box">
+    <div class="modal-header">
+      <h3 id="att-dt-title">ثبت ساعت</h3>
+      <button type="button" class="icon-btn" onclick="closeAttDateTimeModal()" aria-label="بستن">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="att-cal-pair">
+        <div>
+          <div class="att-cal-head">
+            <button type="button" class="btn btn-sm btn-ghost" onclick="attCalShift(-1)">→</button>
+            <strong id="att-cal-j-title"></strong>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="attCalShift(1)">←</button>
+          </div>
+          <div class="att-cal-week"><span>ش</span><span>ی</span><span>د</span><span>س</span><span>چ</span><span>پ</span><span>ج</span></div>
+          <div id="att-cal-jalali" class="att-cal-grid"></div>
+        </div>
+        <div>
+          <div class="att-cal-head">
+            <strong id="att-cal-g-title"></strong>
+          </div>
+          <div class="att-cal-week ltr"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
+          <div id="att-cal-greg" class="att-cal-grid"></div>
+        </div>
+      </div>
+      <div id="att-dt-time-row" class="att-time-row">
+        <label>ساعت</label>
+        <input id="att-dt-hour" type="number" min="0" max="23" inputmode="numeric" />
+        <span>:</span>
+        <input id="att-dt-minute" type="number" min="0" max="59" inputmode="numeric" />
+      </div>
+      <label class="att-dt-reason">توضیح برای ادمین (اگر اصلاح ورود قبلی است)
+        <input id="att-dt-reason" type="text" maxlength="400" placeholder="مثلاً ورود قبلی اشتباه زده شد" />
+      </label>
+      <p id="att-dt-selected" class="att-dt-selected"></p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" onclick="closeAttDateTimeModal()">انصراف</button>
+      <button type="button" class="btn btn-primary" onclick="submitAttDateTimeModal()">ثبت</button>
+    </div>
+  </div>
+</div>
+
+<div id="att-leave-modal" class="modal hidden" onclick="if(event.target===this)closeAttLeaveModal()">
+  <div class="modal-box att-leave-box">
+    <div class="modal-header">
+      <h3>درخواست مرخصی / دورکاری</h3>
+      <button type="button" class="icon-btn" onclick="closeAttLeaveModal()" aria-label="بستن">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="att-leave-types" id="att-leave-types">
+        <button type="button" class="att-type-chip active" data-type="daily" onclick="setAttLeaveType('daily')">🌴 روزانه</button>
+        <button type="button" class="att-type-chip" data-type="hourly" onclick="setAttLeaveType('hourly')">⏰ ساعتی</button>
+        <button type="button" class="att-type-chip" data-type="sick" onclick="setAttLeaveType('sick')">🤒 استعلاجی</button>
+        <button type="button" class="att-type-chip" data-type="remote" onclick="setAttLeaveType('remote')">🏠 دورکاری</button>
+      </div>
+      <div class="att-cal-head">
+        <button type="button" class="btn btn-sm btn-ghost" onclick="attLeaveShift(-1)">→</button>
+        <strong id="att-leave-cal-title"></strong>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="attLeaveShift(1)">←</button>
+      </div>
+      <div class="att-cal-week"><span>ش</span><span>ی</span><span>د</span><span>س</span><span>چ</span><span>پ</span><span>ج</span></div>
+      <div id="att-leave-cal" class="att-cal-grid"></div>
+      <p id="att-leave-range" class="att-dt-selected"></p>
+      <div id="att-leave-hourly" class="att-time-row hidden">
+        <label>از ساعت</label>
+        <input id="att-leave-hour" type="number" min="0" max="23" inputmode="numeric" value="10" />
+        <span>:</span>
+        <input id="att-leave-minute" type="number" min="0" max="59" inputmode="numeric" value="00" />
+        <label>مدت</label>
+        <select id="att-leave-dur">
+          <option value="30">۳۰ دقیقه</option>
+          <option value="60">۱ ساعت</option>
+          <option value="90">۱٫۵ ساعت</option>
+          <option value="120" selected>۲ ساعت</option>
+          <option value="180">۳ ساعت</option>
+          <option value="240">۴ ساعت</option>
+        </select>
+      </div>
+      <label class="att-dt-reason">توضیح (اختیاری)
+        <input id="att-leave-reason" type="text" maxlength="400" placeholder="مثلاً کار شخصی / پزشکی" />
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" onclick="closeAttLeaveModal()">انصراف</button>
+      <button type="button" class="btn btn-primary" onclick="submitAttLeave()">ثبت درخواست</button>
+    </div>
+  </div>
+</div>
+
+<div id="att-deduct-modal" class="modal hidden" onclick="if(event.target===this)closeAttDeductModal()">
+  <div class="modal-box modal-sm">
+    <div class="modal-header">
+      <h3>کسر از ساعت کاری</h3>
+      <button type="button" class="icon-btn" onclick="closeAttDeductModal()" aria-label="بستن">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="att-time-row">
+        <label>مدت</label>
+        <select id="att-deduct-minutes">
+          <option value="15">۱۵ دقیقه</option>
+          <option value="30" selected>۳۰ دقیقه</option>
+          <option value="60">۱ ساعت</option>
+          <option value="90">۱٫۵ ساعت</option>
+          <option value="120">۲ ساعت</option>
+        </select>
+      </div>
+      <label class="att-dt-reason">علت کسر
+        <input id="att-deduct-reason" type="text" maxlength="240" placeholder="مثلاً بانک / کار شخصی" />
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" onclick="closeAttDeductModal()">انصراف</button>
+      <button type="button" class="btn btn-primary" onclick="submitAttDeduct()">ثبت کسر</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toasts -->
+<div id="toast-container"></div>
+
+<script src="/old/static/app.js?v=20260916a"></script>
+</body>
+</html>

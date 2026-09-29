@@ -6,6 +6,7 @@ import { Icon } from "./Icon";
 import { JalaliDateInput } from "./JalaliDateInput";
 import {
   enNum, faDateTime, faNum, fmtMinutesFa, PRIORITY_FA, RECURRENCE_FA, STATUS_FA,
+  toDatetimeLocalValue,
 } from "../utils/fa";
 import type {
   ActivityItem, Attachment, Comment, Priority, Recurrence, Subtask,
@@ -27,10 +28,13 @@ export function TaskModal() {
   const [due, setDue] = useState("");
   const [recurrence, setRecurrence] = useState<Recurrence | "">("");
   const [tagsStr, setTagsStr] = useState("");
+  const [tagDraft, setTagDraft] = useState("");
   const [body, setBody] = useState("");
   const [reminderAt, setReminderAt] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
   const [assigneeLabel, setAssigneeLabel] = useState("");
+  const [assignedBy, setAssignedBy] = useState("");
+  const [assignedByName, setAssignedByName] = useState("");
   const [suggest, setSuggest] = useState<UserSearchResult[]>([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [suggestIdx, setSuggestIdx] = useState(-1);
@@ -90,8 +94,9 @@ export function TaskModal() {
     setSuggestOpen(false);
     if (taskModal.mode === "new") {
       setTitle(""); setStatus("todo"); setPriority("medium"); setDue("");
-      setRecurrence(""); setTagsStr(""); setBody(""); setReminderAt("");
+      setRecurrence(""); setTagsStr(""); setTagDraft(""); setBody(""); setReminderAt("");
       setAssigneeId(""); setAssigneeLabel("");
+      setAssignedBy(""); setAssignedByName("");
       setSubtasks([]); setAttachments([]); setComments([]); setActivity([]);
       setTimeLogs([]); setTimeSummary(null);
       return;
@@ -105,8 +110,12 @@ export function TaskModal() {
         setPriority(t.priority || "medium");
         setDue(t.due_at ? t.due_at.slice(0, 10) : "");
         setTagsStr(t.tags || "");
+        setTagDraft("");
         setBody(t.body || "");
         setRecurrence(t.recurrence || "");
+        setReminderAt(toDatetimeLocalValue(t.reminder_at));
+        setAssignedBy((t.assigned_by || "").trim());
+        setAssignedByName((t.assigned_by_name || "").trim());
         const id = (t.assignee_email || "").trim();
         if (id) {
           try {
@@ -173,18 +182,36 @@ export function TaskModal() {
       status,
       priority,
       due_at: due || null,
+      clear_due: !due,
       tags: tagsStr.split(",").map((t) => t.trim()).filter(Boolean),
-      assignee_email: assigneeId || null,
+      assignee_email: assignedBy ? undefined : (assigneeId || null),
       recurrence: (recurrence || null) as Recurrence,
     };
+    const targetBoard = boardId || currentBoardId;
     setBusy(true);
     try {
+      let tid = taskId;
       if (isNew) {
-        await api.createTask(currentBoardId!, payload);
+        const row = await api.createTask(currentBoardId!, payload);
+        tid = row.id;
         toast("تسک ساخته شد");
       } else {
         await api.patchTask(boardId!, taskId!, payload);
         toast("تسک به‌روزرسانی شد");
+      }
+      if (targetBoard && tid) {
+        try {
+          if (reminderAt) {
+            if (typeof Notification !== "undefined" && Notification.permission === "default") {
+              void Notification.requestPermission();
+            }
+            await api.addReminder(targetBoard, tid, reminderAt);
+          } else if (!isNew) {
+            await api.clearReminders(targetBoard, tid);
+          }
+        } catch (re) {
+          toast(re instanceof Error ? re.message : "یادآور ذخیره نشد", "error");
+        }
       }
       closeTaskModal();
       await refresh();
@@ -209,15 +236,12 @@ export function TaskModal() {
     }
   };
 
-  const saveReminder = async () => {
-    if (!taskId || !boardId || !reminderAt) return;
-    try {
-      await api.addReminder(boardId, taskId, reminderAt);
-      toast("یادآور ثبت شد");
-      setReminderAt("");
-    } catch (e) {
-      toast(e instanceof Error ? e.message : "ثبت نشد", "error");
-    }
+  const addTag = () => {
+    const t = tagDraft.trim();
+    if (!t) return;
+    const cur = tagsStr.split(",").map((x) => x.trim()).filter(Boolean);
+    if (!cur.includes(t)) setTagsStr([...cur, t].join(", "));
+    setTagDraft("");
   };
 
   const addSubtask = async () => {
@@ -228,6 +252,7 @@ export function TaskModal() {
       });
       setNewSub("");
       void loadSub();
+      void refresh();
     } catch { toast("زیرتسک ساخته نشد", "error"); }
   };
 
@@ -242,6 +267,7 @@ export function TaskModal() {
     if (!boardId) return;
     await api.deleteTask(boardId, id).catch(() => {});
     void loadSub();
+    void refresh();
   };
 
   const onUpload = async (file?: File | null) => {
@@ -361,6 +387,9 @@ export function TaskModal() {
                 </label>
               </div>
 
+              {assignedBy ? (
+                <p className="assigned-from">از طرف {assignedByName || "همکار"}</p>
+              ) : (
               <label className="field">
                 <span className="field-label">مسئول انجام</span>
                 <div className="assignee">
@@ -413,18 +442,72 @@ export function TaskModal() {
                       ))}
                     </div>
                   )}
+                  {assigneeId && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm assignee-clear"
+                      onClick={() => {
+                        setAssigneeId("");
+                        setAssigneeLabel("");
+                      }}
+                    >
+                      بدون مسئول
+                    </button>
+                  )}
                 </div>
               </label>
+              )}
 
               <label className="field">
-                <span className="field-label">برچسب‌ها (با ویرگول)</span>
+                <span className="field-label">برچسب‌ها</span>
+                <div className="tag-entry">
                 <input
                   className="input"
                   type="text"
-                  placeholder="مثلاً: کار، فنی، مهم"
-                  value={tagsStr}
-                  onChange={(e) => setTagsStr(e.target.value)}
+                  enterKeyHint="enter"
+                  placeholder="برچسب بنویسید"
+                  value={tagDraft}
+                  onChange={(e) => setTagDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addTag();
+                    } else if (e.key === "Backspace" && !tagDraft) {
+                      const cur = tagsStr.split(",").map((x) => x.trim()).filter(Boolean);
+                      cur.pop();
+                      setTagsStr(cur.join(", "));
+                    }
+                  }}
                 />
+                <button
+                  type="button"
+                  className="tag-add"
+                  aria-label="افزودن برچسب"
+                  disabled={!tagDraft.trim()}
+                  onClick={addTag}
+                >
+                  <Icon name="send" size={15} />
+                </button>
+                </div>
+                {tagsStr.trim() && (
+                  <div className="tag-pills">
+                    {tagsStr.split(",").map((t) => t.trim()).filter(Boolean).map((t) => (
+                      <span key={t} className="tag-pill">
+                        {t}
+                        <button
+                          type="button"
+                          aria-label={`حذف برچسب ${t}`}
+                          onClick={() => {
+                            const cur = tagsStr.split(",").map((x) => x.trim()).filter((x) => x && x !== t);
+                            setTagsStr(cur.join(", "));
+                          }}
+                        >
+                          <Icon name="x" size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </label>
               <label className="field">
                 <span className="field-label">توضیحات</span>
@@ -437,19 +520,19 @@ export function TaskModal() {
                 />
               </label>
 
+              <label className="field field-reminder">
+                <JalaliDateInput
+                  icon="bell"
+                  label="یادآور"
+                  value={reminderAt}
+                  onChange={setReminderAt}
+                  withTime
+                  placeholder="بدون یادآور"
+                />
+              </label>
+
               {!isNew && (
                 <>
-                  <div className="field-row">
-                    <label className="field grow">
-                      <span className="field-label">یادآور</span>
-                      <JalaliDateInput value={reminderAt} onChange={setReminderAt} withTime placeholder="انتخاب زمان یادآور…" />
-                    </label>
-                    <button className="btn btn-glass btn-sm field-btn" onClick={saveReminder} disabled={!reminderAt}>
-                      <Icon name="bell" size={14} />
-                      ثبت یادآور
-                    </button>
-                  </div>
-
                   <div className="field">
                     <span className="field-label">پیوست‌ها</span>
                     <div className="att-list">
@@ -487,11 +570,16 @@ export function TaskModal() {
                 {subtasks.map((s) => (
                   <div key={s.id} className={`sub-item ${s.status === "done" ? "done" : ""}`}>
                     <button
+                      type="button"
                       className={`check ${s.status === "done" ? "on" : ""}`}
                       onClick={() => toggleSub(s.id, s.status !== "done")}
                       aria-label="تغییر وضعیت"
                     >
-                      {s.status === "done" && <Icon name="check" size={12} />}
+                      <span className="check-mark" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="14" height="14">
+                          <path d="M5 12.5 10 17.5 19 7" fill="none" stroke="#fff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </span>
                     </button>
                     <span className="sub-title">{s.title}</span>
                     <button className="icon-btn sm danger" onClick={() => deleteSub(s.id)} aria-label="حذف">

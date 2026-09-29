@@ -163,6 +163,14 @@ class Repository:
         ).fetchone()
         return int(row["m"]) + 1 if row else 0
 
+    def _prepend_position(self, status: str, board_id: int) -> int:
+        """جایگاه سرِ ستون — تسک جدید / تغییر وضعیت از مودال، نه درگ‌ودراپ."""
+        row = self._conn.execute(
+            "SELECT COALESCE(MIN(position), 1) AS m FROM tasks WHERE status = ? AND board_id = ?",
+            (status, board_id),
+        ).fetchone()
+        return int(row["m"]) - 1 if row else 0
+
     def _board_owner_email(self, board_id: int) -> str:
         row = self._conn.execute("SELECT owner_email FROM boards WHERE id = ?", (int(board_id),)).fetchone()
         return str(row["owner_email"] or "") if row else ""
@@ -300,7 +308,11 @@ class Repository:
     ) -> int:
         now = _utc_now_iso()
         bid = self._resolve_board_for_insert(board_id)
-        pos = self._next_position(status, bid)
+        pos = (
+            self._next_position(status, bid)
+            if parent_id is not None
+            else self._prepend_position(status, bid)
+        )
         owner = self._owner_insert_value() or self._board_owner_email(bid)
         cur = self._conn.cursor()
         cur.execute(
@@ -327,6 +339,10 @@ class Repository:
             )
         self._conn.commit()
         self.add_activity(tid, actor_email or owner, "created", f"تسک «{title}» ایجاد شد")
+        if parent_id:
+            self.propagate_linked_task(int(parent_id))
+        else:
+            self.propagate_linked_task(tid)
         return tid
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
@@ -335,6 +351,12 @@ class Repository:
         row = self._conn.execute(
             f"""
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -395,6 +417,12 @@ class Repository:
 
         sql = f"""
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -465,6 +493,12 @@ class Repository:
 
         sql = f"""
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -491,6 +525,12 @@ class Repository:
             params.append(self._board_id)
         sql = f"""
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -517,6 +557,12 @@ class Repository:
             params.append(self._board_id)
         sql = f"""
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -544,6 +590,12 @@ class Repository:
             params.append(self._board_id)
         sql = f"""
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -563,24 +615,49 @@ class Repository:
         sql = """
             SELECT t.*,
               b.title AS board_title,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
             LEFT JOIN boards b ON b.id = t.board_id
             LEFT JOIN task_tags tt ON tt.task_id=t.id
             LEFT JOIN tags g ON g.id=tt.tag_id
-            WHERE t.assignee_email = ? AND t.parent_id IS NULL
+            WHERE t.parent_id IS NULL AND (
+              (IFNULL(t.assigned_by, '') != '' AND LOWER(t.owner_email) = ?)
+              OR (
+                LOWER(IFNULL(t.assignee_email, '')) = ?
+                AND LOWER(IFNULL(t.owner_email, '')) != ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM tasks copy
+                  WHERE copy.mirror_id = t.id
+                    AND LOWER(copy.owner_email) = ?
+                    AND IFNULL(copy.assigned_by, '') != ''
+                )
+              )
+            )
             GROUP BY t.id
             ORDER BY
               CASE t.status WHEN 'done' THEN 1 ELSE 0 END,
               t.due_at ASC NULLS LAST,
               CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END
         """
-        return [dict(r) for r in self._conn.execute(sql, (self._owner,)).fetchall()]
+        me = self._owner
+        return [dict(r) for r in self._conn.execute(sql, (me, me, me, me)).fetchall()]
 
     def list_subtasks(self, parent_id: int) -> list[dict[str, Any]]:
         sql = """
             SELECT t.*,
+              (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
+              (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_count,
+              (SELECT group_concat(s, char(30)) FROM (SELECT c.status || char(31) || c.title AS s FROM tasks c WHERE c.parent_id = t.id ORDER BY c.position, c.id)) AS subtask_lines,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assignee_email) OR u.phone = t.assignee_email LIMIT 1) AS assignee_name,
+              (SELECT u.name FROM users u WHERE LOWER(u.email) = LOWER(t.assigned_by) OR u.phone = t.assigned_by LIMIT 1) AS assigned_by_name,
+              (SELECT m.status FROM tasks m WHERE m.id = t.mirror_id) AS mirror_status,
               GROUP_CONCAT(g.name, ', ') AS tags,
               GROUP_CONCAT(g.color, ', ') AS tag_colors
             FROM tasks t
@@ -691,14 +768,14 @@ class Repository:
         if position is not None:
             fields.append("position = ?")
             params.append(position)
-        elif status is not None and status_changed:
+        elif status is not None and status_changed and not (old and old.get("parent_id")):
             tw2, tp2 = self._task_where_sql("tasks")
             rbd = self._conn.execute(
                 f"SELECT board_id FROM tasks WHERE id = ?{tw2}", (task_id, *tp2)
             ).fetchone()
             bid_for_pos = int(rbd["board_id"]) if rbd and rbd["board_id"] else self._default_board_id()
             fields.append("position = ?")
-            params.append(self._next_position(str(status), bid_for_pos))
+            params.append(self._prepend_position(str(status), bid_for_pos))
         if clear_calendar_event:
             fields.append("calendar_event_id = NULL")
         elif calendar_event_id is not None:
@@ -726,6 +803,27 @@ class Repository:
         if ok and changes:
             actor = actor_email or self._owner or ""
             self.add_activity(task_id, actor, "updated", " | ".join(changes))
+        if ok:
+            fresh = self._conn.execute(
+                "SELECT assigned_by, mirror_id FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            if (
+                status_changed
+                and status == "done"
+                and fresh
+                and fresh["assigned_by"]
+                and fresh["mirror_id"]
+            ):
+                self._conn.execute(
+                    "UPDATE tasks SET status='done', updated_at=? WHERE id=?",
+                    (_utc_now_iso(), int(fresh["mirror_id"])),
+                )
+                self._conn.commit()
+            parent = old.get("parent_id") if old else None
+            if parent:
+                self.propagate_linked_task(int(parent))
+            else:
+                self.propagate_linked_task(task_id)
         return ok
 
     def _spawn_recurrence(self, task: dict[str, Any]) -> None:
@@ -769,12 +867,237 @@ class Repository:
             actor_email="system",
         )
 
+    def _raw_task(self, task_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+        return dict(row) if row else None
+
+    def _primary_board_id(self, identity: str) -> int | None:
+        key = self._user_identity_key(identity)
+        if not key:
+            return None
+        row = self._conn.execute(
+            "SELECT id FROM boards WHERE LOWER(owner_email)=? ORDER BY id ASC LIMIT 1",
+            (key,),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def _copy_linked_content(self, src_id: int, dst_id: int) -> None:
+        src = self._raw_task(src_id)
+        if src is None:
+            return
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE tasks
+            SET title=?, body=?, due_at=?, priority=?, updated_at=?
+            WHERE id=?
+            """,
+            (
+                src.get("title") or "",
+                src.get("body"),
+                src.get("due_at"),
+                src.get("priority") or "medium",
+                now,
+                int(dst_id),
+            ),
+        )
+        cur = self._conn.cursor()
+        cur.execute("DELETE FROM task_tags WHERE task_id=?", (int(dst_id),))
+        tags = self._conn.execute(
+            """
+            SELECT g.name FROM task_tags tt
+            JOIN tags g ON g.id = tt.tag_id
+            WHERE tt.task_id=?
+            """,
+            (int(src_id),),
+        ).fetchall()
+        for tag in tags:
+            gid = self._ensure_tag(cur, tag["name"])
+            cur.execute(
+                "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)",
+                (int(dst_id), gid),
+            )
+        dst = self._raw_task(dst_id)
+        if dst is not None:
+            self._sync_subtasks(
+                int(src_id),
+                int(dst_id),
+                str(dst.get("owner_email") or ""),
+                dst.get("board_id"),
+            )
+        self._conn.commit()
+
+    def _sync_subtasks(
+        self,
+        src_id: int,
+        dst_id: int,
+        dst_owner: str,
+        dst_board: int | None,
+    ) -> None:
+        src_kids = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM tasks WHERE parent_id=? ORDER BY position, id",
+                (int(src_id),),
+            )
+        ]
+        dst_kids = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT id FROM tasks WHERE parent_id=? ORDER BY position, id",
+                (int(dst_id),),
+            )
+        ]
+        now = _utc_now_iso()
+        for i, kid in enumerate(src_kids):
+            if i < len(dst_kids):
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET title=?, body=?, status=?, position=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        kid.get("title") or "",
+                        kid.get("body"),
+                        kid.get("status") or "todo",
+                        int(kid.get("position") or i),
+                        now,
+                        int(dst_kids[i]["id"]),
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO tasks(
+                      title, body, status, position, owner_email, board_id, priority,
+                      parent_id, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        kid.get("title") or "",
+                        kid.get("body"),
+                        kid.get("status") or "todo",
+                        int(kid.get("position") or i),
+                        dst_owner,
+                        dst_board,
+                        kid.get("priority") or "medium",
+                        int(dst_id),
+                        now,
+                        now,
+                    ),
+                )
+        for extra in dst_kids[len(src_kids):]:
+            self._conn.execute("DELETE FROM tasks WHERE id=?", (int(extra["id"]),))
+
+    def propagate_linked_task(self, task_id: int) -> None:
+        """محتوا بین تسک اصلی و نسخهٔ مسئول همگام می‌ماند؛ وضعیت جداست."""
+        row = self._raw_task(task_id)
+        if row is None or row.get("parent_id"):
+            return
+        if (row.get("assigned_by") or "").strip():
+            mirror = row.get("mirror_id")
+            if mirror:
+                self._copy_linked_content(int(row["id"]), int(mirror))
+            return
+        self._ensure_assignee_copy(row)
+
+    def _ensure_assignee_copy(self, row: dict[str, Any]) -> None:
+        assignee = (row.get("assignee_email") or "").strip().lower()
+        owner = (row.get("owner_email") or "").strip().lower()
+        mirror_id = row.get("mirror_id")
+        if not assignee or assignee == owner:
+            if mirror_id:
+                mid = int(mirror_id)
+                self._conn.execute("DELETE FROM tasks WHERE id=? OR parent_id=?", (mid, mid))
+                self._conn.execute(
+                    "UPDATE tasks SET mirror_id=NULL, updated_at=? WHERE id=?",
+                    (_utc_now_iso(), int(row["id"])),
+                )
+                self._conn.commit()
+            return
+        dest = self._primary_board_id(assignee)
+        if dest is None:
+            now = _utc_now_iso()
+            cur = self._conn.execute(
+                "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES (?,?,0,?,?)",
+                (assignee, "کارهای من", now, now),
+            )
+            dest = int(cur.lastrowid)
+            self._conn.commit()
+        existing = self._raw_task(int(mirror_id)) if mirror_id else None
+        if existing and (existing.get("owner_email") or "").strip().lower() == assignee:
+            self._copy_linked_content(int(row["id"]), int(existing["id"]))
+            return
+        if mirror_id:
+            mid = int(mirror_id)
+            self._conn.execute("DELETE FROM tasks WHERE id=? OR parent_id=?", (mid, mid))
+        home = self._primary_board_id(owner)
+        if home and int(row.get("board_id") or 0) != home:
+            self._conn.execute(
+                "UPDATE tasks SET board_id=? WHERE id=?",
+                (home, int(row["id"])),
+            )
+        now = _utc_now_iso()
+        pos = self._prepend_position("todo", dest)
+        cur = self._conn.execute(
+            """
+            INSERT INTO tasks(
+              title, body, status, due_at, position, owner_email, board_id, priority,
+              assignee_email, recurrence, assigned_by, mirror_id, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                row.get("title") or "",
+                row.get("body"),
+                "todo",
+                row.get("due_at"),
+                pos,
+                assignee,
+                dest,
+                row.get("priority") or "medium",
+                None,
+                None,
+                owner,
+                int(row["id"]),
+                now,
+                now,
+            ),
+        )
+        new_id = int(cur.lastrowid)
+        self._conn.execute(
+            "UPDATE tasks SET mirror_id=? WHERE id=?",
+            (new_id, int(row["id"])),
+        )
+        self._conn.commit()
+        self._copy_linked_content(int(row["id"]), new_id)
+
     def delete_task(self, task_id: int) -> bool:
         tw, tp = self._task_where_sql("tasks")
-        # delete subtasks first
+        raw = self._conn.execute(
+            f"SELECT * FROM tasks WHERE id = ?{tw}", (task_id, *tp)
+        ).fetchone()
+        if raw is None:
+            return False
+        raw_d = dict(raw)
+        if raw_d.get("assigned_by") and raw_d.get("mirror_id"):
+            self._conn.execute("DELETE FROM tasks WHERE parent_id = ?", (task_id,))
+            self._conn.execute(f"DELETE FROM tasks WHERE id = ?{tw}", (task_id, *tp))
+            self._conn.execute(
+                "UPDATE tasks SET assignee_email=NULL, mirror_id=NULL, updated_at=? WHERE id=?",
+                (_utc_now_iso(), int(raw_d["mirror_id"])),
+            )
+            self._conn.commit()
+            return True
+        if raw_d.get("mirror_id") and not raw_d.get("assigned_by"):
+            mid = int(raw_d["mirror_id"])
+            self._conn.execute("DELETE FROM tasks WHERE parent_id = ? OR id = ?", (mid, mid))
+        parent = raw_d.get("parent_id")
         self._conn.execute(f"DELETE FROM tasks WHERE parent_id = ?{tw}", (task_id, *tp))
         cur = self._conn.execute(f"DELETE FROM tasks WHERE id = ?{tw}", (task_id, *tp))
         self._conn.commit()
+        if cur.rowcount > 0 and parent:
+            self.propagate_linked_task(int(parent))
         return cur.rowcount > 0
 
     # ── Tags ──────────────────────────────────────────────────────────────────
@@ -791,6 +1114,7 @@ class Repository:
                     "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (task_id, gid)
                 )
         self._conn.commit()
+        self.propagate_linked_task(task_id)
 
     def add_tags(self, task_id: int, names: Iterable[str]) -> None:
         if not self.get_task(task_id):
@@ -818,40 +1142,34 @@ class Repository:
         return cur.rowcount > 0
 
     def list_tags(self) -> list[dict[str, Any]]:
-        if self._owner and self._board_id is not None:
-            rows = self._conn.execute(
-                """
-                SELECT g.id, g.name, g.color,
-                  (SELECT COUNT(*) FROM task_tags tt2 JOIN tasks t2 ON t2.id=tt2.task_id
-                   WHERE tt2.tag_id=g.id AND t2.owner_email=? AND t2.board_id=?) AS task_count
-                FROM tags g ORDER BY g.name COLLATE NOCASE
-                """,
-                (self._owner, self._board_id),
-            ).fetchall()
-        elif self._owner:
-            rows = self._conn.execute(
-                """
-                SELECT g.id, g.name, g.color,
-                  (SELECT COUNT(*) FROM task_tags tt2 JOIN tasks t2 ON t2.id=tt2.task_id
-                   WHERE tt2.tag_id=g.id AND t2.owner_email=?) AS task_count
-                FROM tags g ORDER BY g.name COLLATE NOCASE
-                """,
-                (self._owner,),
-            ).fetchall()
-        else:
-            bw, bp = "", []
-            if self._board_id is not None:
-                bw = " AND t2.board_id=?"
-                bp = [self._board_id]
-            rows = self._conn.execute(
-                f"""
-                SELECT g.id, g.name, g.color,
-                  (SELECT COUNT(*) FROM task_tags tt2 JOIN tasks t2 ON t2.id=tt2.task_id
-                   WHERE tt2.tag_id=g.id{bw}) AS task_count
-                FROM tags g ORDER BY g.name COLLATE NOCASE
-                """,
-                tuple(bp),
-            ).fetchall()
+        """فقط برچسب‌های خود کاربر — حتی اگر مدیر باشد همهٔ برد را نمی‌بیند."""
+        owner = (self._owner or "").strip().lower()
+        params: list[Any] = []
+        where = ["1=1"]
+        if owner:
+            where.append(
+                "("
+                "LOWER(IFNULL(t2.assignee_email, '')) = ? "
+                "OR (IFNULL(t2.assignee_email, '') = '' AND LOWER(IFNULL(t2.owner_email, '')) = ?)"
+                ")"
+            )
+            params.extend([owner, owner])
+        if self._board_id is not None:
+            where.append("t2.board_id = ?")
+            params.append(self._board_id)
+        rows = self._conn.execute(
+            f"""
+            SELECT g.id, g.name, g.color, COUNT(t2.id) AS task_count
+            FROM tags g
+            JOIN task_tags tt2 ON tt2.tag_id = g.id
+            JOIN tasks t2 ON t2.id = tt2.task_id
+            WHERE {' AND '.join(where)}
+            GROUP BY g.id
+            HAVING COUNT(t2.id) > 0
+            ORDER BY g.name COLLATE NOCASE
+            """,
+            tuple(params),
+        ).fetchall()
         return [dict(r) for r in rows]
 
     # ── Attachments ───────────────────────────────────────────────────────────
@@ -972,34 +1290,70 @@ class Repository:
 
     # ── Reminders ─────────────────────────────────────────────────────────────
 
-    def add_reminder(self, task_id: int, remind_at: str) -> int:
+    def add_reminder(self, task_id: int, remind_at: str, *, replace_unsent: bool = True) -> int:
+        from inotion.paths import default_timezone
+        from inotion.util_dt import normalize_to_utc_iso
+
+        utc = normalize_to_utc_iso(str(remind_at), default_timezone())
         now = _utc_now_iso()
+        if replace_unsent:
+            self._conn.execute(
+                "DELETE FROM reminders WHERE task_id = ? AND IFNULL(sent, 0) = 0",
+                (int(task_id),),
+            )
         cur = self._conn.execute(
             "INSERT INTO reminders(task_id, remind_at, sent, created_at) VALUES (?,?,0,?)",
-            (task_id, remind_at, now),
+            (int(task_id), utc, now),
         )
         self._conn.commit()
         return int(cur.lastrowid)
 
+    def clear_unsent_reminders(self, task_id: int) -> int:
+        cur = self._conn.execute(
+            "DELETE FROM reminders WHERE task_id = ? AND IFNULL(sent, 0) = 0",
+            (int(task_id),),
+        )
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
     def list_due_reminders(self) -> list[dict[str, Any]]:
-        """Reminders whose remind_at has passed and haven't been sent yet."""
+        """یادآورهای نرسیده که زمان‌شان گذشته — مقایسه با UTC، زمان محلی تهران."""
+        from inotion.paths import default_timezone
+        from inotion.util_dt import normalize_to_utc_iso
+
         now = _utc_now_iso()
         owner_sql = ""
-        params: list[Any] = [now]
+        params: list[Any] = []
         if self._owner:
-            owner_sql = " AND t.owner_email = ?"
-            params.append(self._owner)
+            owner = self._owner.strip().lower()
+            owner_sql = (
+                " AND (LOWER(IFNULL(t.owner_email,'')) = ? "
+                "OR LOWER(IFNULL(t.assignee_email,'')) = ?)"
+            )
+            params.extend([owner, owner])
         rows = self._conn.execute(
             f"""
-            SELECT r.*, t.title AS task_title, t.owner_email
+            SELECT r.*, t.title AS task_title, t.owner_email, t.assignee_email, t.board_id
             FROM reminders r
             JOIN tasks t ON t.id = r.task_id
-            WHERE r.sent = 0 AND r.remind_at <= ?{owner_sql}
+            WHERE IFNULL(r.sent, 0) = 0{owner_sql}
             ORDER BY r.remind_at ASC
             """,
             params,
         ).fetchall()
-        return [dict(r) for r in rows]
+        tz = default_timezone()
+        due: list[dict[str, Any]] = []
+        for row in rows:
+            raw = str(row["remind_at"] or "")
+            try:
+                utc = normalize_to_utc_iso(raw, tz)
+            except ValueError:
+                continue
+            if utc <= now:
+                item = dict(row)
+                item["remind_at"] = utc
+                due.append(item)
+        return due
 
     def mark_reminder_sent(self, reminder_id: int) -> None:
         self._conn.execute("UPDATE reminders SET sent=1 WHERE id=?", (reminder_id,))
@@ -1041,6 +1395,20 @@ class Repository:
                 (owner_email, limit),
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    def clear_agent_messages(self, board_id: int | None, owner_email: str) -> int:
+        if board_id is not None:
+            cur = self._conn.execute(
+                "DELETE FROM agent_messages WHERE board_id = ? AND owner_email = ?",
+                (board_id, owner_email),
+            )
+        else:
+            cur = self._conn.execute(
+                "DELETE FROM agent_messages WHERE owner_email = ? AND board_id IS NULL",
+                (owner_email,),
+            )
+        self._conn.commit()
+        return int(cur.rowcount)
 
     def task_snapshot(self, board_id: int | None = None) -> str:
         """Compact text snapshot of all root tasks for the Agent system prompt."""
@@ -1267,6 +1635,44 @@ class Repository:
             (p, _utc_now_iso(), self._owner),
         )
         self._conn.commit()
+
+    def get_ui_prefs(self) -> dict[str, Any]:
+        empty: dict[str, Any] = {}
+        if not self._owner:
+            return empty
+        row = self.get_user_by_email(self._owner) or self.get_user_by_login(self._owner)
+        if not row:
+            return empty
+        raw = row.get("ui_prefs")
+        if not raw:
+            return empty
+        try:
+            data = json.loads(str(raw))
+        except (TypeError, ValueError):
+            return empty
+        return data if isinstance(data, dict) else empty
+
+    def set_ui_prefs(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not self._owner:
+            raise ValueError("no user context")
+        allowed_theme = {"light", "dark"}
+        allowed_density = {"comfortable", "compact"}
+        allowed_accent = {"blue", "purple", "green", "orange", "rose", "teal", "amber", "indigo"}
+        cur = self.get_ui_prefs()
+        if "theme" in patch and patch["theme"] in allowed_theme:
+            cur["theme"] = patch["theme"]
+        if "accent" in patch and patch["accent"] in allowed_accent:
+            cur["accent"] = patch["accent"]
+        if "density" in patch and patch["density"] in allowed_density:
+            cur["density"] = patch["density"]
+        if "bg" in patch and isinstance(patch["bg"], str) and patch["bg"].strip():
+            cur["bg"] = patch["bg"].strip()[:40]
+        self._conn.execute(
+            "UPDATE users SET ui_prefs = ?, updated_at = ? WHERE LOWER(email) = ? OR phone = ?",
+            (json.dumps(cur, ensure_ascii=False), _utc_now_iso(), self._owner.lower(), self._owner),
+        )
+        self._conn.commit()
+        return cur
 
     def get_calendar_credentials_json(self, email: str) -> str | None:
         row = self._conn.execute(
@@ -1939,6 +2345,35 @@ class Repository:
         self._conn.commit()
         return self.get_attendance_day(ident, work_date) or {}
 
+    def add_attendance_overtime(
+        self,
+        identity: str,
+        work_date: str,
+        *,
+        minutes: int,
+        reason: str,
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        day = self._attendance_row(ident, work_date)
+        if not day or not day.get("check_in_at"):
+            raise ValueError("اول باید ورود ثبت شود")
+        extra = int(minutes)
+        if extra < 1:
+            raise ValueError("مدت افزایش نامعتبر است")
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE attendance_days
+            SET overtime_minutes = COALESCE(overtime_minutes, 0) + ?,
+                note = COALESCE(?, note),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (extra, (reason or "").strip() or None, now, int(day["id"])),
+        )
+        self._conn.commit()
+        return self.get_attendance_day(ident, work_date) or {}
+
     def delete_attendance_deduction(self, identity: str, deduct_id: int, *, admin: bool) -> bool:
         row = self._conn.execute(
             """
@@ -1957,6 +2392,137 @@ class Repository:
         self._refresh_day_totals(int(row["day_id"]))
         self._conn.commit()
         return True
+
+    def pending_correction_for(
+        self, identity: str, work_date: str, field: str
+    ) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM attendance_corrections
+            WHERE LOWER(user_identity)=? AND work_date=? AND field=? AND status='pending'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (self._user_identity_key(identity), work_date, field),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def delete_pending_correction(self, corr_id: int, identity: str) -> bool:
+        row = self.get_attendance_correction(corr_id)
+        if not row or str(row.get("status")) != "pending":
+            return False
+        if self._user_identity_key(str(row["user_identity"])) != self._user_identity_key(identity):
+            raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
+        self._conn.execute("DELETE FROM attendance_corrections WHERE id=?", (int(corr_id),))
+        self._conn.commit()
+        return True
+
+    def pending_hour_request_for(self, identity: str, work_date: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM attendance_hour_requests
+            WHERE LOWER(user_identity)=? AND work_date=? AND status='pending'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (self._user_identity_key(identity), work_date),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_hour_requests(
+        self, *, identity: str | None = None, status: str | None = None, limit: int = 80
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM attendance_hour_requests WHERE 1=1"
+        args: list[Any] = []
+        if identity:
+            sql += " AND LOWER(user_identity)=?"
+            args.append(self._user_identity_key(identity))
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY work_date ASC, id DESC LIMIT ?"
+        args.append(max(1, min(400, int(limit))))
+        return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    def get_hour_request(self, req_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM attendance_hour_requests WHERE id=?", (int(req_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def delete_pending_hour_request(self, req_id: int, identity: str) -> bool:
+        row = self.get_hour_request(req_id)
+        if not row or str(row.get("status")) != "pending":
+            return False
+        if self._user_identity_key(str(row["user_identity"])) != self._user_identity_key(identity):
+            raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
+        self._conn.execute("DELETE FROM attendance_hour_requests WHERE id=?", (int(req_id),))
+        self._conn.commit()
+        return True
+
+    def upsert_pending_hour_request(
+        self, identity: str, *, work_date: str, minutes: int, reason: str | None
+    ) -> dict[str, Any]:
+        ident = self._user_identity_key(identity)
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            DELETE FROM attendance_hour_requests
+            WHERE LOWER(user_identity)=? AND work_date=? AND status='pending'
+            """,
+            (ident, work_date),
+        )
+        cur = self._conn.execute(
+            """
+            INSERT INTO attendance_hour_requests(
+              user_identity, work_date, minutes, reason, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (ident, work_date, int(minutes), (reason or "").strip() or None, now, now),
+        )
+        self._conn.commit()
+        return self.get_hour_request(int(cur.lastrowid)) or {}
+
+    def apply_signed_hours(self, identity: str, work_date: str, minutes: int) -> dict[str, Any]:
+        day = self.ensure_attendance_day(identity, work_date)
+        deduct = abs(int(minutes)) if int(minutes) < 0 else 0
+        overtime = int(minutes) if int(minutes) > 0 else 0
+        now = _utc_now_iso()
+        self._conn.execute("DELETE FROM attendance_deductions WHERE day_id=?", (int(day["id"]),))
+        if deduct:
+            self._conn.execute(
+                """
+                INSERT INTO attendance_deductions(day_id, minutes, reason, source, created_at)
+                VALUES (?, ?, ?, 'manual', ?)
+                """,
+                (int(day["id"]), deduct, "ثبت ماهانه", now),
+            )
+        self._refresh_day_totals(int(day["id"]))
+        self._conn.execute(
+            "UPDATE attendance_days SET overtime_minutes=?, updated_at=? WHERE id=?",
+            (overtime, now, int(day["id"])),
+        )
+        self._conn.commit()
+        return self.get_attendance_day(identity, work_date) or {}
+
+    def set_hour_request_status(self, req_id: int, status: str, reviewer: str) -> dict[str, Any] | None:
+        if status not in ("approved", "rejected", "pending"):
+            raise ValueError("invalid hour request status")
+        row = self.get_hour_request(req_id)
+        if not row:
+            return None
+        if status == "approved" and str(row.get("status")) == "pending":
+            self.apply_signed_hours(
+                str(row["user_identity"]), str(row["work_date"]), int(row["minutes"])
+            )
+        self._conn.execute(
+            """
+            UPDATE attendance_hour_requests
+            SET status=?, reviewer_identity=?, updated_at=?
+            WHERE id=?
+            """,
+            (status, self._user_identity_key(reviewer), _utc_now_iso(), int(req_id)),
+        )
+        self._conn.commit()
+        return self.get_hour_request(req_id)
 
     def create_leave_request(
         self,
@@ -2030,6 +2596,33 @@ class Repository:
             return None
         row = self._conn.execute("SELECT * FROM leave_requests WHERE id = ?", (int(leave_id),)).fetchone()
         return dict(row) if row else None
+
+    def cancel_own_leave_request(self, leave_id: int, identity: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM leave_requests WHERE id = ?", (int(leave_id),)
+        ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        if self._user_identity_key(str(data["user_identity"])) != self._user_identity_key(identity):
+            raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
+        if str(data.get("status") or "") != "pending":
+            raise ValueError("فقط درخواست در انتظار قابل لغو است")
+        self._conn.execute("DELETE FROM leave_requests WHERE id = ?", (int(leave_id),))
+        self._conn.commit()
+        return data
+
+    def cancel_own_attendance_correction(self, corr_id: int, identity: str) -> dict[str, Any] | None:
+        row = self.get_attendance_correction(corr_id)
+        if not row:
+            return None
+        if self._user_identity_key(str(row["user_identity"])) != self._user_identity_key(identity):
+            raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
+        if str(row.get("status") or "") != "pending":
+            raise ValueError("فقط درخواست در انتظار قابل لغو است")
+        self._conn.execute("DELETE FROM attendance_corrections WHERE id = ?", (int(corr_id),))
+        self._conn.commit()
+        return row
 
     def approved_leave_covering(self, identity: str, work_date: str) -> dict[str, Any] | None:
         row = self._conn.execute(

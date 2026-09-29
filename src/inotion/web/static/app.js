@@ -40,7 +40,7 @@ const currentFilters = { q: "", status: "", priority: "", tag: "", due_after: ""
 (async function init() {
   loadTheme();
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/static/sw.js").catch(() => {});
+    navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
   }
   await detectAuth();
   // Only start polling after successful authentication

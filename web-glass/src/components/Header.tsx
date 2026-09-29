@@ -16,7 +16,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   upcoming: "آینده",
   list: "لیست",
   calendar: "تقویم",
-  mine: "وظایف من",
+  mine: "وظایف سپرده شده",
 };
 
 export function Header() {

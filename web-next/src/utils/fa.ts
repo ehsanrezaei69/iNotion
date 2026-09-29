@@ -13,9 +13,11 @@ export function faThousands(n: number): string {
   return faNum(n.toLocaleString("en-US").replace(/,/g, "٬"));
 }
 
-/** تبدیل ارقام فارسی به لاتین (برای پردازش ورودی کاربر) */
+/** تبدیل ارقام فارسی و عربی به لاتین (برای پردازش ورودی کاربر) */
 export function enNum(input: string): string {
-  return input.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)));
+  return input
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
 }
 
 /* ── تبدیل میلادی ↔ جلالی (پورت از نسخه فعلی) ── */

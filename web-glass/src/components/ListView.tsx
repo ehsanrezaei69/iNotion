@@ -1,6 +1,7 @@
 /** نمای لیستی تسک‌ها (ورودی، امروز، آینده، لیست، وظایف من) */
 import { useApp } from "../store";
 import { Icon } from "./Icon";
+import { TaskPersonMark } from "./KanbanCard";
 import { dueClass, faDateShort, PRIORITY_FA, RECURRENCE_FA, STATUS_FA } from "../utils/fa";
 import type { ViewId } from "../types";
 
@@ -9,7 +10,7 @@ const TITLES: Record<string, { label: string; icon: Parameters<typeof Icon>[0]["
   today: { label: "امروز", icon: "sun" },
   upcoming: { label: "آینده", icon: "upcoming" },
   list: { label: "همه تسک‌ها", icon: "list" },
-  mine: { label: "وظایف من", icon: "user" },
+  mine: { label: "وظایف سپرده شده", icon: "user" },
 };
 
 export function ListView({ view }: { view: ViewId }) {
@@ -63,6 +64,17 @@ export function ListView({ view }: { view: ViewId }) {
                   {t.due_at ? faDateShort(t.due_at) : "—"}
                 </span>
                 <span className="row-board desktop-only">{t.board_title || "—"}</span>
+                <TaskPersonMark task={t} />
+                {(t.subtask_count || 0) > 0 && (
+                  <span className="row-sub" title="زیرتسک دارد">
+                    <Icon name="list" size={14} />
+                  </span>
+                )}
+                {t.reminder_at && (
+                  <span className="row-bell" title="یادآور دارد">
+                    <Icon name="bell" size={14} />
+                  </span>
+                )}
               </button>
             );
           })}

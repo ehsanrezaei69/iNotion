@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useApp } from "../store";
-import { Icon, type IconName } from "./Icon";
+import { AgentMark, Icon, type IconName } from "./Icon";
 import { faNum } from "../utils/fa";
 
 interface Cmd {
@@ -29,7 +29,7 @@ export function CommandPalette() {
       { icon: "calendar", label: "نمای تقویم", shortcut: "۳", action: () => setView("calendar") },
       { icon: "sun", label: "امروز", shortcut: "۴", action: () => setView("today") },
       { icon: "upcoming", label: "آینده", action: () => setView("upcoming") },
-      { icon: "user", label: "وظایف من", shortcut: "۵", action: () => setView("mine") },
+      { icon: "user", label: "وظایف سپرده شده", shortcut: "۵", action: () => setView("mine") },
       { icon: "attendance", label: "حضور و غیاب", action: () => setView("attendance") },
       { icon: "moon", label: "تغییر حالت روشن و تاریک", action: () => toggleTheme() },
       { icon: "sparkles", label: "باز و بسته کردن دستیار هوشمند", action: () => setAgentOpen((v) => !v) },
@@ -109,7 +109,7 @@ export function CommandPalette() {
               onClick={() => run(i)}
             >
               <span className="palette-ico">
-                <Icon name={c.icon} size={16} />
+                {c.icon === "sparkles" ? <AgentMark size={16} /> : <Icon name={c.icon} size={16} />}
               </span>
               <span className="palette-label">{faNum(c.label)}</span>
               {c.shortcut && <kbd className="kbd">{c.shortcut}</kbd>}

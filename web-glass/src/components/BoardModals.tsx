@@ -323,7 +323,7 @@ export function SettingsModal() {
   const save = async () => {
     if (aiPersist) {
       try {
-        const d = await api.patchUserSettings(provider);
+        const d = await api.patchUserSettings({ ai_provider: provider });
         setAiProvider(d.ai_provider);
       } catch (e) {
         toast(e instanceof Error ? e.message : "ذخیره نشد", "error");

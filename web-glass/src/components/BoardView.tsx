@@ -2,15 +2,36 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   DndContext, MouseSensor, TouchSensor, useDroppable, useSensor, useSensors,
-  type DragEndEvent, DragOverlay, type DragStartEvent,
+  type CollisionDetection, type DragEndEvent, DragOverlay, type DragStartEvent,
 } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { api } from "../api";
 import { useApp } from "../store";
 import { KanbanCard } from "./KanbanCard";
+import { AttDateTimeModal } from "./AttendanceModals";
 import { Icon } from "./Icon";
-import { faClock, faNum, greeting } from "../utils/fa";
+import { faClock, faNum, greeting, todayYmd } from "../utils/fa";
+import { pickKanbanDropId, reorderKanbanColumns, type DropRect } from "../utils/kanbanLayout";
 import type { Task, TaskStatus } from "../types";
+
+const kanbanCollision: CollisionDetection = (args) => {
+  if (!args.pointerCoordinates) return [];
+  const rects: DropRect[] = [];
+  for (const container of args.droppableContainers) {
+    const rect = args.droppableRects.get(container.id);
+    if (!rect) continue;
+    rects.push({
+      id: container.id,
+      top: rect.top,
+      left: rect.left,
+      right: rect.left + rect.width,
+      bottom: rect.top + rect.height,
+      height: rect.height,
+    });
+  }
+  const id = pickKanbanDropId(args.pointerCoordinates, args.active.id, rects);
+  return id == null ? [] : [{ id }];
+};
 
 const COLS: { id: TaskStatus; title: string; dot: string }[] = [
   { id: "todo", title: "باید انجام شود", dot: "var(--status-todo)" },
@@ -30,22 +51,27 @@ function KanbanColumn({
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: `col-${id}` });
   return (
-    <div className={`kcol glass ${mobileTab === id ? "mob-active" : ""} ${isOver ? "over" : ""}`}>
-      <div className="kcol-head">
-        <span className="kcol-title">
-          <i className="kcol-dot" style={{ background: dot, color: dot }} />
-          {title}
-        </span>
-        <span className="kcol-count">{faNum(items.length)}</span>
-      </div>
-      <SortableContext items={items.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-        <div ref={setNodeRef} className="kcol-cards" data-status={id}>
-          {items.map((t) => (
-            <KanbanCard key={t.id} task={t} onOpen={() => onOpen(t)} />
-          ))}
-          {items.length === 0 && <div className="kcol-empty">تسکی اینجا نیست</div>}
+    <div
+      ref={setNodeRef}
+      className={`kcol-slot ${mobileTab === id ? "mob-active" : ""} ${isOver ? "over" : ""}`}
+    >
+      <div className="kcol glass">
+        <div className="kcol-head">
+          <span className="kcol-title">
+            <i className="kcol-dot" style={{ background: dot, color: dot }} />
+            {title}
+          </span>
+          <span className="kcol-count">{faNum(items.length)}</span>
         </div>
-      </SortableContext>
+        <SortableContext items={items.map((t) => t.id)} strategy={verticalListSortingStrategy}>
+          <div className="kcol-cards" data-status={id}>
+            {items.map((t) => (
+              <KanbanCard key={t.id} task={t} onOpen={() => onOpen(t)} />
+            ))}
+            {items.length === 0 && <div className="kcol-empty">تسکی اینجا نیست</div>}
+          </div>
+        </SortableContext>
+      </div>
     </div>
   );
 }
@@ -57,10 +83,11 @@ export function BoardView() {
   } = useApp();
   const [mobileTab, setMobileTab] = useState<TaskStatus>("todo");
   const [activeId, setActiveId] = useState<number | null>(null);
+  const [manualOpen, setManualOpen] = useState<null | { kind: "in" | "out" }>(null);
 
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
-    useSensor(TouchSensor, { activationConstraint: { delay: 420, tolerance: 14 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 650, tolerance: 24 } }),
   );
 
   useEffect(() => {
@@ -110,24 +137,8 @@ export function BoardView() {
       targetStatus = overTask.status;
     }
 
-    // ساخت آرایه‌های جدید
-    const next: Record<TaskStatus, Task[]> = {
-      todo: [...cols.todo],
-      doing: [...cols.doing],
-      done: [...cols.done],
-    };
-    const fromIdx = next[task.status].findIndex((t) => t.id === taskId);
-    if (fromIdx < 0) return;
-    const [moved] = next[task.status].splice(fromIdx, 1);
-    const movedTask = { ...moved, status: targetStatus };
-    let insertAt = next[targetStatus].length;
-    if (overTaskId != null) {
-      const oi = next[targetStatus].findIndex((t) => t.id === overTaskId);
-      if (oi >= 0) insertAt = oi;
-    }
-    next[targetStatus].splice(insertAt, 0, movedTask);
-
-    if (task.status === targetStatus && overTaskId === taskId) return;
+    const next = reorderKanbanColumns(cols, taskId, task.status, targetStatus, overTaskId);
+    if (!next) return;
 
     // به‌روزرسانی خوش‌بینانه
     const merged = [...next.todo, ...next.doing, ...next.done].map((t, i) => ({
@@ -148,11 +159,11 @@ export function BoardView() {
     }
   };
 
-  const punch = async (kind: "in" | "out") => {
+  const punch = async (kind: "in" | "out", extra: Record<string, unknown> = {}) => {
     try {
       const fn = kind === "in" ? api.checkIn : api.checkOut;
-      const d = await fn({ source: "live" });
-      if (d.pending) toast("درخواست اصلاح ثبت شد — منتظر تأیید مدیر", "info");
+      const d = await fn({ source: extra.source === "manual" ? "manual" : "live", ...extra });
+      if (d.pending) toast(d.message || "درخواست ثبت شد — منتظر تأیید مدیر", "info");
       else toast(kind === "in" ? "ورود ثبت شد" : "خروج ثبت شد");
       setAttCache(await api.attendanceMe());
     } catch (e) {
@@ -201,12 +212,6 @@ export function BoardView() {
           <div className="hero-stats glass">
             <div className="stat-ring" role="img" aria-label={`پیشرفت ${faNum(pct)} درصد`}>
               <svg viewBox="0 0 64 64" width="66" height="66">
-                <defs>
-                  <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0" stopColor="#7db4ff" />
-                    <stop offset="1" stopColor="#1d4ed8" />
-                  </linearGradient>
-                </defs>
                 <circle cx="32" cy="32" r={R} className="ring-bg" />
                 <circle
                   cx="32"
@@ -259,13 +264,19 @@ export function BoardView() {
           </div>
           <div className="att-bar-actions">
             <button className="btn btn-primary btn-sm" disabled={!canIn} onClick={() => punch("in")}>
-              ورود
+              ورود زنده
             </button>
             <button className="btn btn-glass btn-sm" disabled={!canOut} onClick={() => punch("out")}>
-              خروج
+              خروج زنده
             </button>
-            <button className="btn btn-ghost btn-sm" onClick={() => setView("attendance")}>
-              جزئیات
+            <button className="btn btn-glass btn-sm" onClick={() => setManualOpen({ kind: "in" })}>
+              ورود دستی
+            </button>
+            <button className="btn btn-glass btn-sm" onClick={() => setManualOpen({ kind: "out" })}>
+              خروج دستی
+            </button>
+            <button className="btn btn-ghost btn-sm att-bar-more" onClick={() => setView("attendance")}>
+              جزئیات حضور
             </button>
           </div>
         </div>
@@ -288,6 +299,7 @@ export function BoardView() {
 
       <DndContext
         sensors={sensors}
+        collisionDetection={kanbanCollision}
         onDragStart={onDragStart}
         onDragEnd={onDragEnd}
         onDragCancel={onDragCancel}
@@ -315,6 +327,18 @@ export function BoardView() {
           ) : null}
         </DragOverlay>
       </DndContext>
+      <AttDateTimeModal
+        open={!!manualOpen}
+        title={manualOpen?.kind === "out" ? "خروج دستی" : "ورود دستی"}
+        workDate={attCache?.today || todayYmd()}
+        hour={manualOpen?.kind === "out" ? 17 : 8}
+        minute={manualOpen?.kind === "out" ? 0 : 30}
+        onClose={() => setManualOpen(null)}
+        onSubmit={(r) => {
+          if (!manualOpen) return;
+          void punch(manualOpen.kind, { source: "manual", at: r.at, work_date: r.ymd, reason: r.reason });
+        }}
+      />
     </section>
   );
 }

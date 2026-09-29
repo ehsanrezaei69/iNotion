@@ -100,9 +100,14 @@ export function CalendarView() {
                     {t.title}
                   </button>
                 ))}
-                {(byDay[c.gYmd] || []).length > 3 && (
+                {(byDay[c.gYmd] || []).length > 2 && (
                   <span className="cal-more">
-                    {faNum((byDay[c.gYmd] || []).length - 3)} مورد دیگر
+                    <span className="cal-more-desk">
+                      {(byDay[c.gYmd] || []).length > 3
+                        ? `${faNum((byDay[c.gYmd] || []).length - 3)} مورد دیگر`
+                        : ""}
+                    </span>
+                    <span className="cal-more-mob">+{faNum((byDay[c.gYmd] || []).length - 2)}</span>
                   </span>
                 )}
               </div>

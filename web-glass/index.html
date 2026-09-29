@@ -14,8 +14,16 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="manifest" href="/static/manifest.json" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect x='26' y='12' width='24' height='24' rx='6' transform='rotate(45 38 24)' fill='%23b3b3f5'/%3E%3Crect x='60' y='10' width='22' height='22' rx='6' fill='%231a1a1d'/%3E%3Crect x='14' y='46' width='22' height='42' rx='7' fill='%231a1a1d'/%3E%3Crect x='48' y='54' width='36' height='36' rx='9' fill='%231a1a1d'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      var link = document.createElement("link");
+      link.rel = "manifest";
+      link.href = "/manifest.json";
+      document.head.appendChild(link);
+    })();
+  </script>
+  <link rel="icon" href="/static/icon-geom-192.png" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
   <meta name="theme-color" content="#3b82f6" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
