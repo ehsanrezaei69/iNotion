@@ -35,7 +35,7 @@ ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 class TaskCreate(BaseModel):
     title: str = Field(..., min_length=1)
     body: str | None = None
-    status: Literal["todo", "doing", "done"] = "todo"
+    status: str = "todo"
     tags: list[str] = Field(default_factory=list)
     due_at: str | None = None
     priority: Literal["high", "medium", "low"] = "medium"
@@ -47,7 +47,7 @@ class TaskCreate(BaseModel):
 class TaskPatch(BaseModel):
     title: str | None = None
     body: str | None = None
-    status: Literal["todo", "doing", "done"] | None = None
+    status: str | None = None
     due_at: str | None = None
     clear_due: bool = False
     tags: list[str] | None = None
@@ -61,6 +61,11 @@ class BoardPayload(BaseModel):
     todo: list[int] = Field(default_factory=list)
     doing: list[int] = Field(default_factory=list)
     done: list[int] = Field(default_factory=list)
+    columns: dict[str, list[int]] | None = None
+
+
+class ColumnTitle(BaseModel):
+    title: str = Field(..., min_length=1, max_length=40)
 
 
 class KanbanBoardCreate(BaseModel):
@@ -288,6 +293,34 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"ok": True}
 
+    @app.get("/api/task-boards/{board_id}/columns")
+    def list_board_columns(board_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        return r.list_board_columns(board_id)
+
+    @app.post("/api/task-boards/{board_id}/columns")
+    def add_board_column(board_id: int, payload: ColumnTitle, r: RepoBoard) -> dict[str, Any]:
+        try:
+            return r.add_board_column(board_id, payload.title)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    @app.patch("/api/task-boards/{board_id}/columns/{key}")
+    def rename_board_column(
+        board_id: int, key: str, payload: ColumnTitle, r: RepoBoard
+    ) -> dict[str, Any]:
+        try:
+            return r.rename_board_column(board_id, key, payload.title)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    @app.delete("/api/task-boards/{board_id}/columns/{key}")
+    def delete_board_column(board_id: int, key: str, r: RepoBoard) -> dict[str, bool]:
+        try:
+            r.delete_board_column(board_id, key)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"ok": True}
+
     @app.get("/api/task-boards/{board_id}/members")
     def list_board_members(board_id: int, r: RepoDash) -> list[dict[str, Any]]:
         if not r.board_owned(board_id):
@@ -378,18 +411,21 @@ def create_app() -> FastAPI:
     def create_board_task(board_id: int, payload: TaskCreate, r: RepoBoard, request: Request) -> dict[str, Any]:
         due_norm = _parse_due(payload.due_at)
         owner = _session_owner(request) or r.owner_email or ""
-        tid = r.add_task(
-            payload.title.strip(),
-            body=payload.body,
-            status=payload.status,
-            tags=[t.strip() for t in payload.tags if t.strip()],
-            due_at=due_norm,
-            priority=payload.priority,
-            parent_id=payload.parent_id,
-            assignee_email=payload.assignee_email,
-            recurrence=payload.recurrence,
-            actor_email=owner,
-        )
+        try:
+            tid = r.add_task(
+                payload.title.strip(),
+                body=payload.body,
+                status=payload.status,
+                tags=[t.strip() for t in payload.tags if t.strip()],
+                due_at=due_norm,
+                priority=payload.priority,
+                parent_id=payload.parent_id,
+                assignee_email=payload.assignee_email,
+                recurrence=payload.recurrence,
+                actor_email=owner,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         row = r.get_task(tid)
         if not row:
             raise HTTPException(status_code=500, detail="created but not found")
@@ -400,6 +436,7 @@ def create_app() -> FastAPI:
         row = r.get_task(task_id)
         if not row:
             raise HTTPException(status_code=404, detail="task not found")
+        row["remote_days"] = r.remote_for_task(task_id)
         return row
 
     @app.patch("/api/task-boards/{board_id}/tasks/{task_id}")
@@ -421,7 +458,8 @@ def create_app() -> FastAPI:
         if "assignee_email" in fields_set:
             assignee_arg = (payload.assignee_email or "").strip()
         owner = _session_owner(request) or r.owner_email or ""
-        ok = r.update_task(
+        try:
+            ok = r.update_task(
             task_id,
             title=payload.title,
             body=payload.body,
@@ -433,7 +471,9 @@ def create_app() -> FastAPI:
             assignee_email=assignee_arg,
             recurrence=payload.recurrence,
             actor_email=owner,
-        )
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         if payload.tags is not None:
             # Only apply tags if the task was found (update_task returned True) or
             # exists independently — avoid false 200 when the task doesn't exist.
@@ -455,9 +495,17 @@ def create_app() -> FastAPI:
         return {"ok": True}
 
     @app.put("/api/task-boards/{board_id}/layout")
-    def put_board_layout(board_id: int, payload: BoardPayload, r: RepoBoard) -> dict[str, str]:
+    def put_board_layout(board_id: int, payload: BoardPayload, r: RepoBoard, request: Request) -> dict[str, str]:
         try:
-            r.apply_board({"todo": payload.todo, "doing": payload.doing, "done": payload.done})
+            layout = payload.columns if payload.columns is not None else {
+                "todo": payload.todo,
+                "doing": payload.doing,
+                "done": payload.done,
+            }
+            r.apply_board(
+                layout,
+                actor_email=_session_owner(request) or r.owner_email or "",
+            )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"status": "saved"}

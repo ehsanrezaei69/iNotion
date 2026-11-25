@@ -6,7 +6,7 @@ import { Icon } from "./Icon";
 import { faDateShort, parseNlp, PRIORITY_FA } from "../utils/fa";
 
 export function QuickAddFab() {
-  const { currentBoardId, toast, refresh, loadStats, agentOpen, view } = useApp();
+  const { currentBoardId, toast, refresh, loadStats, agentOpen, view, kanbanTab } = useApp();
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -40,7 +40,7 @@ export function QuickAddFab() {
         title: p.title,
         priority: p.priority,
         due_at: p.due_at,
-        status: "todo",
+        status: window.matchMedia("(max-width: 899px)").matches ? kanbanTab : "doing",
       });
       toast(`تسک «${raw.slice(0, 40)}» اضافه شد`);
       close();

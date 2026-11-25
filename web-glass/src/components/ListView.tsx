@@ -14,7 +14,7 @@ const TITLES: Record<string, { label: string; icon: Parameters<typeof Icon>[0]["
 };
 
 export function ListView({ view }: { view: ViewId }) {
-  const { tasks, openTask } = useApp();
+  const { tasks, openTask, columns } = useApp();
   const meta = TITLES[view] || TITLES.list;
 
   return (
@@ -39,8 +39,11 @@ export function ListView({ view }: { view: ViewId }) {
                 className="task-row"
                 onClick={() => openTask(t.id, t.board_id || null)}
               >
-                <span className={`row-status status-${t.status}`} title={STATUS_FA[t.status]}>
-                  {t.status === "done" ? (
+                <span
+                  className={`row-status status-${columns.find((c) => c.key === t.status)?.is_done || t.status === "done" ? "done" : t.status === "doing" ? "doing" : "todo"}`}
+                  title={columns.find((c) => c.key === t.status)?.title || STATUS_FA[t.status] || t.status}
+                >
+                  {columns.find((c) => c.key === t.status)?.is_done || t.status === "done" ? (
                     <Icon name="check-circle" size={18} />
                   ) : t.status === "doing" ? (
                     <Icon name="timer" size={18} />

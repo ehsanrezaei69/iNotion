@@ -1,6 +1,14 @@
 /** مدل‌های داده آینوشن — منطبق بر API بک‌اند */
 
-export type TaskStatus = "todo" | "doing" | "done";
+export type TaskStatus = string;
+
+export interface BoardColumn {
+  key: string;
+  title: string;
+  position: number;
+  is_done: boolean;
+  task_count: number;
+}
 export type Priority = "high" | "medium" | "low";
 export type Recurrence = "daily" | "weekly" | "monthly" | null;
 export type AiProvider = "openai" | "deepseek";
@@ -29,6 +37,34 @@ export interface Task {
   recurrence?: Recurrence;
   created_at?: string;
   updated_at?: string;
+  remote_days?: TaskRemoteDay[];
+}
+
+export interface TaskRemoteDay {
+  leave_id: number;
+  date: string;
+  minutes: number;
+  status: "pending" | "approved" | "rejected";
+}
+
+export interface RemoteTaskRef {
+  id: number;
+  title: string;
+  status?: string | null;
+}
+
+export interface RemoteDayPlan {
+  date: string;
+  minutes: number;
+  tasks: RemoteTaskRef[];
+}
+
+export interface DashboardTask {
+  id: number;
+  title: string;
+  status: TaskStatus;
+  board_id?: number | null;
+  board_title?: string;
 }
 
 export interface Board {
@@ -157,9 +193,25 @@ export interface AttDay {
   check_out_source?: string;
   late_minutes?: number;
   late_penalty_minutes?: number;
+  late_rule_enabled?: boolean;
+  late_grace?: string;
   extra_deduct_minutes?: number;
   net_label?: string;
   deductions?: AttDeduction[];
+}
+
+export interface LateRuleDay {
+  weekday: number;
+  label: string;
+  enabled: boolean;
+  grace: string;
+  exit_time?: string | null;
+}
+
+export interface LateRulePerson {
+  identity: string;
+  name: string;
+  days: LateRuleDay[];
 }
 
 export interface AttHistoryRow extends AttDay {
@@ -176,6 +228,7 @@ export interface AttLeave {
   reason?: string;
   user_identity?: string;
   name?: string;
+  remote_days?: RemoteDayPlan[];
 }
 
 export interface AttHourRequest {
@@ -198,10 +251,13 @@ export interface AttCorrection {
 }
 
 export interface AttMonth {
+  name?: string;
+  identity?: string;
   label?: string;
   net_label: string;
   expected_label: string;
   workdays: number;
+  hours_per_day?: number;
   weekend_days?: number;
   holiday_days?: number;
   late_penalty_minutes: number;
@@ -229,7 +285,9 @@ export interface AttMonthDay {
 
 export interface AttendanceMe {
   today: string;
+  name?: string;
   is_admin: boolean;
+  late_rule?: { enabled: boolean; grace: string };
   day?: AttDay | null;
   history: AttHistoryRow[];
   leaves: AttLeave[];

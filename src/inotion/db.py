@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 def _now_iso() -> str:
@@ -447,6 +448,50 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
           ON attendance_hour_requests(user_identity, work_date, status)
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS attendance_late_rules (
+            user_identity TEXT NOT NULL,
+            weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+            grace_time TEXT NOT NULL DEFAULT '09:00',
+            exit_time TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_identity, weekday)
+        )
+        """
+    )
+    try:
+        lr_cols = {r[1] for r in conn.execute("PRAGMA table_info(attendance_late_rules)").fetchall()}
+        _add_col(conn, lr_cols, "attendance_late_rules", "exit_time", "TEXT")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS leave_remote_days (
+            leave_id INTEGER NOT NULL,
+            work_date TEXT NOT NULL,
+            minutes INTEGER NOT NULL,
+            PRIMARY KEY (leave_id, work_date)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS leave_remote_tasks (
+            leave_id INTEGER NOT NULL,
+            work_date TEXT NOT NULL,
+            task_id INTEGER NOT NULL,
+            PRIMARY KEY (leave_id, work_date, task_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_leave_remote_task
+          ON leave_remote_tasks(task_id)
+        """
+    )
 
     # widen leave_type CHECK to include remote
     row_sql = conn.execute(
@@ -509,6 +554,25 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
             ).fetchone()
         conn.execute("UPDATE tasks SET board_id=? WHERE id=?", (int(bid["id"]), int(row["id"])))
 
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS board_columns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id INTEGER NOT NULL,
+            key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            is_done INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (board_id, key)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_board_columns_board ON board_columns(board_id, position)"
+    )
+    _seed_board_columns(conn)
+    _drop_task_status_enum(conn)
+
     # bump version
     row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     if row is not None:
@@ -519,6 +583,72 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         if v < SCHEMA_VERSION:
             conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
     conn.commit()
+
+
+def _seed_board_columns(conn: sqlite3.Connection) -> None:
+    defaults = (
+        ("todo", "باید انجام شود", 0, 0),
+        ("doing", "در حال انجام", 1, 0),
+        ("done", "انجام شده", 2, 1),
+    )
+    for board in conn.execute("SELECT id FROM boards").fetchall():
+        bid = int(board["id"])
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM board_columns WHERE board_id = ?", (bid,)
+        ).fetchone()
+        if int(count["c"]) > 0:
+            continue
+        for key, title, pos, done in defaults:
+            conn.execute(
+                """
+                INSERT INTO board_columns(board_id, key, title, position, is_done)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (bid, key, title, pos, done),
+            )
+
+
+def _drop_task_status_enum(conn: sqlite3.Connection) -> None:
+    """وضعیت تسک دیگر به سه مقدار ثابت محدود نیست؛ هر لیست برد کلید خودش را دارد."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+    ).fetchone()
+    sql = (row["sql"] or "") if row else ""
+    if "todo" not in sql or "doing" not in sql or "done" not in sql:
+        return
+    new_sql = re.sub(
+        r"CHECK\s*\(\s*status\s+IN\s*\(\s*'todo'\s*,\s*'doing'\s*,\s*'done'\s*\)\s*\)",
+        "CHECK (length(trim(status)) > 0)",
+        sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    if new_sql == sql:
+        return
+    new_sql = new_sql.replace("CREATE TABLE tasks", "CREATE TABLE tasks__cols", 1)
+    if not new_sql.rstrip().endswith(";"):
+        new_sql = new_sql.rstrip() + ";"
+    names = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+    colsql = ", ".join(names)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.executescript(
+            f"""
+            {new_sql};
+            INSERT INTO tasks__cols ({colsql}) SELECT {colsql} FROM tasks;
+            DROP TABLE tasks;
+            ALTER TABLE tasks__cols RENAME TO tasks;
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
+            CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
+            CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email);
+            CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_email);
+            """
+        )
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def get_meta(conn: sqlite3.Connection, key: str) -> str | None:

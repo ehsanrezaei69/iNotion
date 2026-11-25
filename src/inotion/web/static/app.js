@@ -728,7 +728,7 @@ function renderMyAttendancePanel(data) {
       <h3>جمع ساعت ${month.label || "همین ماه"}</h3>
       <div class="att-kpis">
         <div class="att-kpi"><b>${month.net_label}</b><small>خالص ثبت‌شده</small></div>
-        <div class="att-kpi"><b>${month.expected_label}</b><small>موظف (${month.workdays} روز × ۸ ساعت)</small></div>
+        <div class="att-kpi"><b>${month.expected_label}</b><small>موظف (${month.workdays} روز × ۸٫۸ ساعت)</small></div>
         <div class="att-kpi"><b>${month.late_penalty_minutes} د</b><small>جمع کسر تأخیر</small></div>
         <div class="att-kpi"><b>۰</b><small>اضافه‌کار نداریم</small></div>
       </div>
@@ -2041,11 +2041,12 @@ async function deleteCommentItem(id) {
 async function loadActivity(taskId) {
   const res = await fetch(`/api/task-boards/${editingBoardId}/tasks/${taskId}/activity`);
   const acts = res.ok ? await res.json() : [];
+  const actionFa = { created: "ایجاد شد", updated: "ویرایش شد", status: "تغییر وضعیت", commented: "گفتگو", logged_time: "ثبت زمان" };
   el("activity-list").innerHTML = acts.map(a => `
     <div class="activity-item">
-      <span class="activity-action">${a.action}</span>
-      <span class="activity-detail">${escHtml(a.detail || "")}</span>
-      <span class="activity-date">${a.created_at.slice(0, 16)}</span>
+      <span class="activity-action">${actionFa[a.action] || a.action}</span>
+      <span class="activity-detail">${escHtml((a.detail || "").replaceAll("doing", "در حال انجام").replaceAll("todo", "باید انجام شود").replaceAll("done", "انجام شده"))}</span>
+      <span class="activity-date">${a.created_at.slice(0, 16).replace("T", " ")}</span>
     </div>`).join("") || '<p class="empty-state">هیچ فعالیتی ثبت نشده.</p>';
 }
 

@@ -157,11 +157,32 @@ export function faDateMed(isoDate?: string | null): string {
 }
 
 /** ساعت فارسی: «۰۸:۳۰» */
+/** ساعت و دقیقه به وقت تهران، مستقل از منطقهٔ زمانی مرورگر. */
+export function tehranClock(iso?: string | null): { hour: number; minute: number } | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Tehran",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value);
+  const minute = Number(parts.find((p) => p.type === "minute")?.value);
+  if (Number.isNaN(hour) || Number.isNaN(minute)) return null;
+  return { hour, minute };
+}
+
 export function faClock(iso?: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString("fa-IR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Asia/Tehran",
+  });
 }
 
 /** تاریخ‌و‌ساعت فارسی کوتاه */
@@ -169,7 +190,7 @@ export function faDateTime(iso?: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return faNum(iso);
-  return `${d.toLocaleDateString("fa-IR", { day: "numeric", month: "short" })} · ${d.toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" })}`;
+  return `${d.toLocaleDateString("fa-IR", { day: "numeric", month: "short", timeZone: "Asia/Tehran" })} · ${d.toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tehran" })}`;
 }
 
 /** مقدار datetime-local از ISO (UTC یا محلی) */

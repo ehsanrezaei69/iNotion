@@ -12,7 +12,8 @@ import { AttDateTimeModal } from "./AttendanceModals";
 import { Icon } from "./Icon";
 import { faClock, faNum, greeting, todayYmd } from "../utils/fa";
 import { pickKanbanDropId, reorderKanbanColumns, type DropRect } from "../utils/kanbanLayout";
-import type { Task, TaskStatus } from "../types";
+import { BoardListsButton } from "./BoardLists";
+import type { BoardColumn, Task, TaskStatus } from "../types";
 
 const kanbanCollision: CollisionDetection = (args) => {
   if (!args.pointerCoordinates) return [];
@@ -33,11 +34,12 @@ const kanbanCollision: CollisionDetection = (args) => {
   return id == null ? [] : [{ id }];
 };
 
-const COLS: { id: TaskStatus; title: string; dot: string }[] = [
-  { id: "todo", title: "باید انجام شود", dot: "var(--status-todo)" },
-  { id: "doing", title: "در حال انجام", dot: "var(--status-doing)" },
-  { id: "done", title: "انجام شده", dot: "var(--status-done)" },
-];
+const DOTS = ["var(--status-todo)", "var(--status-doing)", "#3b82f6", "#8b5cf6", "#14b8a6", "#f97316", "#ec4899"];
+
+function columnDot(col: BoardColumn, index: number): string {
+  if (col.is_done) return "var(--status-done)";
+  return DOTS[index % DOTS.length];
+}
 
 function KanbanColumn({
   id, title, dot, items, mobileTab, onOpen,
@@ -79,9 +81,10 @@ function KanbanColumn({
 export function BoardView() {
   const {
     tasks, setTasks, currentBoardId, filters, toast, openTask, stats, me,
-    attCache, setAttCache, setView,
+    attCache, setAttCache, setView, kanbanTab, setKanbanTab, isAdmin, columns,
   } = useApp();
-  const [mobileTab, setMobileTab] = useState<TaskStatus>("todo");
+  const mobileTab = kanbanTab;
+  const setMobileTab = setKanbanTab;
   const [activeId, setActiveId] = useState<number | null>(null);
   const [manualOpen, setManualOpen] = useState<null | { kind: "in" | "out" }>(null);
 
@@ -95,16 +98,26 @@ export function BoardView() {
     return () => document.body.classList.remove("is-dnd");
   }, [activeId]);
 
+  useEffect(() => {
+    if (!columns.some((col) => col.key === mobileTab) && columns[0]) {
+      setKanbanTab(columns[0].key);
+    }
+  }, [columns, mobileTab, setKanbanTab]);
+
   const cols = useMemo(() => {
-    const map: Record<TaskStatus, Task[]> = { todo: [], doing: [], done: [] };
-    tasks.forEach((t) => {
-      if (!t.parent_id && map[t.status]) map[t.status].push(t);
+    const map: Record<string, Task[]> = {};
+    columns.forEach((col) => {
+      map[col.key] = [];
     });
-    (Object.keys(map) as TaskStatus[]).forEach((k) =>
-      map[k].sort((a, b) => a.position - b.position),
-    );
+    const fallback = columns[0]?.key;
+    tasks.forEach((t) => {
+      if (t.parent_id) return;
+      const key = map[t.status] ? t.status : fallback;
+      if (key) map[key].push(t);
+    });
+    Object.values(map).forEach((list) => list.sort((a, b) => a.position - b.position));
     return map;
-  }, [tasks]);
+  }, [tasks, columns]);
 
   const hasFilters = Object.values(filters).some((v) => v !== "");
   const activeTask = activeId != null ? tasks.find((t) => t.id === activeId) : null;
@@ -137,11 +150,12 @@ export function BoardView() {
       targetStatus = overTask.status;
     }
 
-    const next = reorderKanbanColumns(cols, taskId, task.status, targetStatus, overTaskId);
+    const fromKey = cols[task.status] ? task.status : columns[0]?.key;
+    if (!fromKey || !cols[targetStatus]) return;
+    const next = reorderKanbanColumns(cols, taskId, fromKey, targetStatus, overTaskId);
     if (!next) return;
 
-    // به‌روزرسانی خوش‌بینانه
-    const merged = [...next.todo, ...next.doing, ...next.done].map((t, i) => ({
+    const merged = columns.flatMap((col) => next[col.key] || []).map((t, i) => ({
       ...t,
       position: i,
     }));
@@ -150,9 +164,7 @@ export function BoardView() {
 
     try {
       await api.saveLayout(currentBoardId, {
-        todo: next.todo.map((t) => t.id),
-        doing: next.doing.map((t) => t.id),
-        done: next.done.map((t) => t.id),
+        columns: Object.fromEntries(columns.map((col) => [col.key, (next[col.key] || []).map((t) => t.id)])),
       });
     } catch {
       toast("خطا در ذخیره ترتیب", "error");
@@ -245,7 +257,7 @@ export function BoardView() {
         )}
       </div>
 
-      {attCache && (
+      {attCache && !isAdmin && !attCache.is_admin && (
         <div className="att-bar glass">
           <span className="att-bar-ico">
             <Icon name="attendance" size={18} />
@@ -282,17 +294,21 @@ export function BoardView() {
         </div>
       )}
 
-      <div className="kanban-tabs mobile-only" role="tablist">
-        {COLS.map((c) => (
+      <div className="kanban-tools">
+        <BoardListsButton />
+      </div>
+
+      <div className={`kanban-tabs mobile-only ${columns.length > 3 ? "is-scroll" : ""}`} role="tablist">
+        {columns.map((c) => (
           <button
-            key={c.id}
+            key={c.key}
             role="tab"
-            aria-selected={mobileTab === c.id}
-            className={`ktab ${mobileTab === c.id ? "active" : ""}`}
-            onClick={() => setMobileTab(c.id)}
+            aria-selected={mobileTab === c.key}
+            className={`ktab ${mobileTab === c.key ? "active" : ""}`}
+            onClick={() => setMobileTab(c.key)}
           >
             {c.title}
-            <span className="ktab-count">{faNum(cols[c.id].length)}</span>
+            <span className="ktab-count">{faNum((cols[c.key] || []).length)}</span>
           </button>
         ))}
       </div>
@@ -305,14 +321,14 @@ export function BoardView() {
         onDragCancel={onDragCancel}
         autoScroll={{ threshold: { x: 0.1, y: 0.12 }, acceleration: 10 }}
       >
-        <div className="kanban">
-          {COLS.map((c) => (
+        <div className={`kanban ${columns.length > 4 ? "is-scroll" : ""} cols-${Math.min(columns.length, 4)}`}>
+          {columns.map((c, index) => (
             <KanbanColumn
-              key={c.id}
-              id={c.id}
+              key={c.key}
+              id={c.key}
               title={c.title}
-              dot={c.dot}
-              items={cols[c.id]}
+              dot={columnDot(c, index)}
+              items={cols[c.key] || []}
               mobileTab={mobileTab}
               onOpen={(t) => openTask(t.id, t.board_id || currentBoardId)}
             />

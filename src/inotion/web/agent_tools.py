@@ -75,7 +75,10 @@ TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "title": {"type": "string"},
                     "body": {"type": "string"},
-                    "status": {"type": "string", "enum": ["todo", "doing", "done"]},
+                    "status": {
+                        "type": "string",
+                        "description": "کلید لیست همین برد. پیش‌فرض todo، doing، done. برای لیست سفارشی اول list_board_columns.",
+                    },
                     "priority": {"type": "string", "enum": ["high", "medium", "low"]},
                     "due_at": {"type": "string", "description": "YYYY-MM-DD"},
                     "tags": {"type": "array", "items": {"type": "string"}},
@@ -127,7 +130,10 @@ TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "task_id": {"type": "integer"},
                     "title": {"type": "string"},
-                    "status": {"type": "string", "enum": ["todo", "doing", "done"]},
+                    "status": {
+                        "type": "string",
+                        "description": "کلید لیست همین برد. پیش‌فرض todo، doing، done. برای لیست سفارشی اول list_board_columns.",
+                    },
                     "priority": {"type": "string", "enum": ["high", "medium", "low"]},
                     "due_at": {"type": "string"},
                     "body": {"type": "string"},
@@ -140,6 +146,53 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_board_columns",
+            "description": "لیست‌های کانبان همین برد را برمی‌گرداند: کلید، نام، تعداد تسک و اینکه لیست پایان کار است یا نه.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_board_column",
+            "description": "یک لیست جدید به کانبان برد جاری اضافه می‌کند. حداکثر ۸ لیست. نام تکراری قبول نمی‌شود.",
+            "parameters": {
+                "type": "object",
+                "properties": {"title": {"type": "string", "description": "نام لیست، تا ۴۰ نویسه"}},
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rename_board_column",
+            "description": "نام یک لیست کانبان برد جاری را عوض می‌کند. key را از list_board_columns بگیر.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "title": {"type": "string"},
+                },
+                "required": ["key", "title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_board_column",
+            "description": "لیست خالی کانبان را حذف می‌کند. لیستی که تسک دارد یا لیست پایان کار حذف نمی‌شود.",
+            "parameters": {
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"],
             },
         },
     },
@@ -254,7 +307,10 @@ TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "enum": ["todo", "doing", "done", "all"]},
+                    "status": {
+                        "type": "string",
+                        "description": "کلید لیست، یا all برای همه. پیش‌فرض todo، doing، done.",
+                    },
                     "priority": {"type": "string", "enum": ["high", "medium", "low", "all"]},
                     "tag": {"type": "string"},
                     "assignee_email": {"type": "string"},
@@ -341,14 +397,16 @@ TOOLS: list[dict[str, Any]] = [
             "description": (
                 "ثبت دستی ورود یا خروج. برای امروز اگر اولین ثبت باشد اعمال می‌شود؛ "
                 "اگر ساعت قبلی وجود داشته باشد یا تاریخ آینده باشد، درخواست برای تأیید مدیر ثبت می‌شود. "
-                "تغییر مستقیم ساعت ثبت‌شده بدون درخواست ممکن نیست."
+                "تغییر مستقیم ساعت ثبت‌شده بدون درخواست ممکن نیست. "
+                "work_date روز مورد نظر است. at فقط ساعت همان روز است، مثل 09:15. "
+                "تاریخ روز دیگری را داخل at کپی نکن؛ اگر کپی شود سرور همان ساعت را روی work_date می‌نویسد."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["in", "out"]},
-                    "at": {"type": "string", "description": "YYYY-MM-DDTHH:MM به وقت محلی"},
-                    "work_date": {"type": "string", "description": "YYYY-MM-DD حتی روزهای آینده"},
+                    "at": {"type": "string", "description": "فقط ساعت محلی مثل 09:15 یا 19:00. تاریخ نگذار."},
+                    "work_date": {"type": "string", "description": "روز کاری، میلادی YYYY-MM-DD یا شمسی YYYY-MM-DD"},
                     "reason": {"type": "string"},
                 },
                 "required": ["kind", "at"],
@@ -446,7 +504,12 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "request_leave",
-            "description": "ثبت درخواست مرخصی یا دورکاری (pending تا تأیید مدیر).",
+            "description": (
+                "ثبت درخواست مرخصی یا دورکاری (pending تا تأیید مدیر). "
+                "برای دورکاری فیلد days اجباری است: هر روز بازه یک date و minutes. "
+                "task_ids اختیاری و فقط از تسک‌های داشبورد همین کاربر. "
+                "ساعت دورکاری به خالص حضور اضافه نمی‌شود."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -457,6 +520,19 @@ TOOLS: list[dict[str, Any]] = [
                     "end_time": {"type": "string"},
                     "minutes": {"type": "integer"},
                     "reason": {"type": "string"},
+                    "days": {
+                        "type": "array",
+                        "description": "فقط دورکاری. برای هر روز: date، minutes، و task_ids اختیاری.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "date": {"type": "string"},
+                                "minutes": {"type": "integer"},
+                                "task_ids": {"type": "array", "items": {"type": "integer"}},
+                            },
+                            "required": ["date", "minutes"],
+                        },
+                    },
                 },
                 "required": ["leave_type", "start_date", "end_date"],
             },
@@ -492,7 +568,10 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "admin_review_leave",
-            "description": "تأیید یا رد مرخصی. فقط مدیر حضور.",
+            "description": (
+                "تأیید یا رد مرخصی یا دورکاری. فقط مدیر حضور. "
+                "برای دورکاری، پاسخ شامل ساعت هر روز و تسک‌های وصل‌شده است."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -515,6 +594,91 @@ TOOLS: list[dict[str, Any]] = [
                     "status": {"type": "string", "enum": ["approved", "rejected"]},
                 },
                 "required": ["correction_id", "status"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "admin_list_late_rules",
+            "description": (
+                "قانون کسر تأخیر همه همکاران را برمی‌گرداند: برای هر روز هفته روشن یا خاموش، "
+                "و ساعت شروع کسر. فقط مدیر حضور. شماره تلفن برنمی‌گردد."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "admin_set_late_rules",
+            "description": (
+                "قانون کسر تأخیر یک همکار را برای روزهای داده‌شده ذخیره می‌کند. فقط مدیر حضور. "
+                "user نام همکار است. هر آیتم days یک روز است: weekday یکی از شنبه، یکشنبه، دوشنبه، "
+                "سه‌شنبه، چهارشنبه، پنجشنبه، جمعه. enabled یعنی آن روز کسر تأخیر حساب شود. "
+                "grace ساعت ورود و شروع کسر مثل 09:00. exit_time ساعت خروج همان روز است و فقط ذخیره می‌شود؛ "
+                "در تأخیر، کسر و خالص اثری ندارد. اگر exit_time نفرستید، ساعت خروج قبلی همان روز می‌ماند. "
+                "روزهایی که در days نیستند عوض نمی‌شوند. کسر تأخیر از خالص ساعت کم نمی‌شود."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string", "description": "نام همکار"},
+                    "days": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "weekday": {"type": "string"},
+                                "enabled": {"type": "boolean"},
+                                "grace": {"type": "string"},
+                                "exit_time": {
+                                    "type": "string",
+                                    "description": "ساعت خروج همان روز، مثل 18:00. فقط ذخیره و نمایش.",
+                                },
+                            },
+                            "required": ["weekday", "enabled"],
+                        },
+                    },
+                },
+                "required": ["user", "days"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "admin_staff_home",
+            "description": (
+                "نمای شخصی حضور یک همکار، همان جمع ماه و وضعیت امروز و ۱۴ روز اخیر و مرخصی و دورکاری که خودش می‌بیند. "
+                "فقط مدیر حضور. user نام یا ایمیل صاحب برد است. این ابزار چیزی ثبت نمی‌کند."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string", "description": "نام یا ایمیل همکار"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "admin_staff_month",
+            "description": (
+                "تقویم حضور یک همکار برای یک ماه شمسی، همان جزئیات گزارش تیم: "
+                "ورود، خروج، کسر، افزایش و خالص هر روز. فقط مدیر حضور. "
+                "user نام یا موبایل همکار است. year و month را نفرست مگر کاربر خودش ماه یا سال را گفته باشد."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string", "description": "نام یا موبایل همکار"},
+                    "year": {"type": "integer", "description": "سال شمسی، فقط اگر کاربر نوشته باشد"},
+                    "month": {"type": "integer", "description": "شماره ماه شمسی ۱ تا ۱۲"},
+                },
+                "required": ["user"],
             },
         },
     },
@@ -565,7 +729,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_task",
-            "description": "جزئیات یک تسک که کاربر به برد آن دسترسی دارد.",
+            "description": "جزئیات یک تسک که کاربر به برد آن دسترسی دارد، شامل روزهای دورکاری وصل‌شده.",
             "parameters": {
                 "type": "object",
                 "properties": {"task_id": {"type": "integer"}},
@@ -737,6 +901,44 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         finally:
             if close:
                 r.close()
+
+    if name == "list_board_columns":
+        if not ctx.board_id:
+            return _err("بردی انتخاب نشده")
+        with _board_repo(ctx) as r:
+            return _j({"columns": r.list_board_columns(int(ctx.board_id))})
+
+    if name == "add_board_column":
+        if not ctx.board_id:
+            return _err("بردی انتخاب نشده")
+        with _board_repo(ctx) as r:
+            try:
+                col = r.add_board_column(int(ctx.board_id), str(args.get("title") or ""))
+            except ValueError as e:
+                return _err(str(e))
+            return _j({"ok": True, "column": col})
+
+    if name == "rename_board_column":
+        if not ctx.board_id:
+            return _err("بردی انتخاب نشده")
+        with _board_repo(ctx) as r:
+            try:
+                col = r.rename_board_column(
+                    int(ctx.board_id), str(args.get("key") or ""), str(args.get("title") or "")
+                )
+            except ValueError as e:
+                return _err(str(e))
+            return _j({"ok": True, "column": col})
+
+    if name == "delete_board_column":
+        if not ctx.board_id:
+            return _err("بردی انتخاب نشده")
+        with _board_repo(ctx) as r:
+            try:
+                r.delete_board_column(int(ctx.board_id), str(args.get("key") or ""))
+            except ValueError as e:
+                return _err(str(e))
+            return _j({"ok": True})
 
     if name == "complete_task":
         _task, r, close = _resolve_task(ctx, int(args["task_id"]))
@@ -951,6 +1153,12 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         lt = args.get("leave_type") or "daily"
         if lt == "hourly" and not args.get("minutes"):
             return _err("برای مرخصی ساعتی مدت دقیقه لازم است")
+        remote_days = None
+        if lt == "remote":
+            try:
+                remote_days = att.normalize_remote_days(start, end, args.get("days") or [])
+            except ValueError as e:
+                return _err(str(e))
         existing = ctx.repo.list_leave_requests(identity=ctx.identity, limit=40)
         dup = [
             x for x in existing
@@ -968,21 +1176,30 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 "leave": dup[0],
                 "message": "این درخواست مرخصی از قبل ثبت شده و منتظر تأیید مدیر است",
             })
-        row = ctx.repo.create_leave_request(
-            ctx.identity,
-            leave_type=lt,
-            start_date=start,
-            end_date=end,
-            start_time=args.get("start_time"),
-            end_time=args.get("end_time"),
-            minutes=args.get("minutes"),
-            reason=args.get("reason"),
+        try:
+            row = ctx.repo.create_leave_request(
+                ctx.identity,
+                leave_type=lt,
+                start_date=start,
+                end_date=end,
+                start_time=args.get("start_time"),
+                end_time=args.get("end_time"),
+                minutes=args.get("minutes"),
+                reason=args.get("reason"),
+                remote_days=remote_days,
+            )
+        except ValueError as e:
+            return _err(str(e))
+        message = (
+            "درخواست دورکاری ثبت شد و منتظر تأیید مدیر است"
+            if lt == "remote"
+            else "درخواست مرخصی ثبت شد و منتظر تأیید مدیر است"
         )
         return _j({
             "ok": True,
             "pending": True,
             "leave": row,
-            "message": "درخواست مرخصی ثبت شد و منتظر تأیید مدیر است",
+            "message": message,
         })
 
     if name == "list_my_requests":
@@ -1034,6 +1251,120 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
             return _err("درخواست اصلاح یافت نشد")
         return _j({"ok": True, "correction": row})
 
+    if name == "admin_list_late_rules":
+        if not ctx.is_admin:
+            return _err("فقط مدیر حضور می‌تواند قانون کسر تأخیر را ببیند")
+        from inotion.web.attendance_routes import late_rules_payload
+
+        payload = late_rules_payload(ctx.repo)
+        people = [
+            {"name": p.get("name"), "days": p.get("days")}
+            for p in payload.get("people") or []
+        ]
+        return _j({"people": people})
+
+    if name == "admin_set_late_rules":
+        if not ctx.is_admin:
+            return _err("فقط مدیر حضور می‌تواند قانون کسر تأخیر را تنظیم کند")
+        from inotion.web.attendance_routes import save_late_rules
+
+        try:
+            out = save_late_rules(ctx.repo, str(args.get("user") or ""), list(args.get("days") or []))
+        except HTTPException as e:
+            return _err(str(e.detail))
+        out.pop("identity", None)
+        return _j(out)
+
+    if name == "admin_staff_home":
+        if not ctx.is_admin:
+            return _err("فقط مدیر حضور می‌تواند حضور همکار را ببیند")
+        from inotion.web.attendance_routes import attendance_home_payload, find_report_staff
+
+        try:
+            staff = find_report_staff(ctx.repo, str(args.get("user") or ""))
+        except HTTPException as e:
+            return _err(str(e.detail))
+        if not staff:
+            return _err("همکار در گزارش تیم پیدا نشد")
+        payload = attendance_home_payload(ctx.repo, str(staff.get("identity") or ""))
+        day = payload.get("day") or {}
+        month = payload.get("month") or {}
+        leaves = [
+            {
+                "type": item.get("leave_type"),
+                "status": item.get("status"),
+                "start": item.get("start_date"),
+                "end": item.get("end_date"),
+                "days": [
+                    {"date": d.get("date"), "minutes": d.get("minutes"), "tasks": [t.get("title") for t in (d.get("tasks") or [])]}
+                    for d in (item.get("remote_days") or [])
+                ],
+            }
+            for item in (payload.get("leaves") or [])[:12]
+        ]
+        history = [
+            {
+                "date": row.get("work_date"),
+                "in": row.get("check_in_at"),
+                "out": row.get("check_out_at"),
+                "net": row.get("net_label"),
+            }
+            for row in (payload.get("history") or [])[:14]
+        ]
+        return _j({
+            "name": staff.get("name"),
+            "today_in": day.get("check_in_at"),
+            "today_out": day.get("check_out_at"),
+            "today_net": day.get("net_label"),
+            "month": month.get("label"),
+            "month_net": month.get("net_label"),
+            "month_expected": month.get("expected_label"),
+            "history": history,
+            "leaves": leaves,
+        })
+
+    if name == "admin_staff_month":
+        if not ctx.is_admin:
+            return _err("فقط مدیر حضور می‌تواند جزئیات ماه همکار را ببیند")
+        from inotion.web.attendance_routes import find_report_staff, person_month_payload
+
+        try:
+            staff = find_report_staff(ctx.repo, str(args.get("user") or ""))
+        except HTTPException as e:
+            return _err(str(e.detail))
+        if not staff:
+            return _err("همکار در گزارش تیم پیدا نشد")
+        jy = args.get("year")
+        jm = args.get("month")
+        if jy is None or jm is None:
+            jy, jm = att.jalali_month_of()
+        try:
+            payload = person_month_payload(ctx.repo, str(staff.get("identity") or ""), int(jy), int(jm))
+        except HTTPException as e:
+            return _err(str(e.detail))
+        days = [
+            {
+                "date": d.get("label") or d.get("date"),
+                "in": d.get("check_in"),
+                "out": d.get("check_out"),
+                "deduct": d.get("extra_deduct_minutes") or 0,
+                "overtime": d.get("overtime_minutes") or 0,
+                "late": d.get("late_penalty_minutes") or 0,
+                "net": d.get("net_label"),
+                "off": d.get("off_reason") or d.get("holiday"),
+            }
+            for d in payload.get("days") or []
+            if d.get("check_in") or d.get("off_reason") or d.get("holiday")
+        ]
+        return _j({
+            "ok": True,
+            "name": staff.get("name"),
+            "label": payload.get("label"),
+            "net_label": payload.get("net_label"),
+            "late_penalty_minutes": payload.get("late_penalty_minutes"),
+            "days": days,
+        })
+
     if name == "admin_review_hour":
         if not ctx.is_admin:
             return _err("فقط مدیر حضور می‌تواند کسر یا اضافه‌کار را بررسی کند")
@@ -1067,6 +1398,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         task, r, close = _resolve_task(ctx, int(args["task_id"]))
         try:
             comments = r.list_comments(int(args["task_id"]))[-8:]
+            task["remote_days"] = r.remote_for_task(int(args["task_id"]))
             return _j({"ok": True, "task": task, "recent_comments": comments})
         finally:
             if close:

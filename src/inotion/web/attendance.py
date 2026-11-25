@@ -7,7 +7,7 @@ Company policy
 - Early checkout is NOT penalized. Lunch/rest is NOT deducted.
 - No overtime. Month-end report is actual net hours only.
 - Weekend: Thursday + Friday, plus official Shamsi holidays.
-- Expected hours use the current Jalali month (workdays × 8h).
+- Expected hours use the current Jalali month (workdays × 8.8h).
 - Remote work only with admin approval.
 - Forgotten yesterday checkout can be closed live until 12:00 next day.
 - Wrong punch can be resubmitted as manual correction pending admin approval.
@@ -27,15 +27,58 @@ from inotion.web.ir_phone import normalize_ir_mobile
 TZ_NAME = "Asia/Tehran"
 GRACE_END = time(9, 0, 0)
 OPTIONAL_START = time(8, 0, 0)
-EXPECTED_NET_MINUTES = 8 * 60
+EXPECTED_HOURS_PER_DAY = 8.8
+EXPECTED_NET_MINUTES = round(EXPECTED_HOURS_PER_DAY * 60)  # ۵۲۸ دقیقه = ۸٫۸ ساعت
 WEEKEND_WEEKDAYS = {3, 4}  # Thursday, Friday
 LIVE_YESTERDAY_UNTIL = time(12, 0, 0)
 DEFAULT_ADMIN_PHONES = ("09125080014",)
 LEAVE_TYPES = ("daily", "hourly", "sick", "remote")
+REMOTE_MAX_DAYS = 31
+REMOTE_MAX_TASKS = 30
 
 
 def tz() -> ZoneInfo:
     return ZoneInfo(default_timezone() or TZ_NAME)
+
+
+def normalize_remote_days(
+    start: str, end: str, days: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """هر روز بازهٔ دورکاری باید ساعت داشته باشد. تسک اختیاری است."""
+    span = list(jal.iter_dates(start, end))
+    if not span:
+        raise ValueError("بازه تاریخ دورکاری نامعتبر است")
+    if len(span) > REMOTE_MAX_DAYS:
+        raise ValueError("بازه دورکاری حداکثر ۳۱ روز است")
+    if not days:
+        raise ValueError("برای هر روز دورکاری ساعت را وارد کنید")
+    by: dict[str, dict[str, Any]] = {}
+    for raw in days:
+        date = str((raw or {}).get("date") or "")[:10]
+        if len(date) != 10:
+            raise ValueError("تاریخ روز دورکاری نامعتبر است")
+        if date in by:
+            raise ValueError("هر روز دورکاری فقط یک بار ثبت می‌شود")
+        try:
+            minutes = int(raw.get("minutes"))
+        except (TypeError, ValueError):
+            raise ValueError("ساعت دورکاری را برای هر روز وارد کنید") from None
+        if minutes < 1 or minutes > 12 * 60:
+            raise ValueError("ساعت دورکاری هر روز باید بین ۱ دقیقه و ۱۲ ساعت باشد")
+        ids: list[int] = []
+        for tid in raw.get("task_ids") or []:
+            try:
+                number = int(tid)
+            except (TypeError, ValueError):
+                raise ValueError("شناسه تسک نامعتبر است") from None
+            if number not in ids:
+                ids.append(number)
+        if len(ids) > REMOTE_MAX_TASKS:
+            raise ValueError("برای هر روز حداکثر ۳۰ تسک می‌توان انتخاب کرد")
+        by[date] = {"date": date, "minutes": minutes, "task_ids": ids}
+    if set(by) != set(span):
+        raise ValueError("ساعت دورکاری باید برای همه روزهای انتخاب‌شده وارد شود")
+    return [by[day] for day in span]
 
 
 def now_local() -> datetime:
@@ -64,21 +107,75 @@ def parse_iso(raw: str) -> datetime:
     return dt
 
 
+def punch_date_error(work_date: str, field: str, when: datetime) -> str | None:
+    """ورود باید در همان روز کاری باشد؛ وگرنه ساعت خالص چند روز حساب می‌شود."""
+    local_day = to_local(when).date()
+    wd = datetime.fromisoformat(work_date).date()
+    if field == "check_in" and local_day != wd:
+        return "ساعت ورود باید در همان روز کاری باشد"
+    if field == "check_out" and local_day != wd:
+        next_day = wd + timedelta(days=1)
+        if not (local_day == next_day and to_local(when).time() <= LIVE_YESTERDAY_UNTIL):
+            return "ساعت خروج باید در همان روز کاری باشد"
+    return None
+
+
+def align_punch_clock(work_date: str, field: str, when: datetime) -> datetime:
+    """ساعت را روی روز کاری می‌گذارد.
+
+    دستیار گاهی تاریخ یک روز دیگر را همراه ساعت درست می‌فرستد.
+    در آن حالت فقط ساعت و دقیقه می‌ماند و روی work_date نوشته می‌شود.
+    خروج تا ساعت ۱۲ روز بعد، برای بستن دیروز، حفظ می‌شود.
+    """
+    local = to_local(when).replace(microsecond=0)
+    wd = datetime.fromisoformat(normalize_work_date(work_date)).date()
+    if local.date() == wd:
+        return local
+    if field == "check_out":
+        next_day = wd + timedelta(days=1)
+        if local.date() == next_day and local.time() <= LIVE_YESTERDAY_UNTIL:
+            return local
+    return datetime(wd.year, wd.month, wd.day, local.hour, local.minute, local.second, tzinfo=tz())
+
+
+def clock_on_work_date(raw: str | datetime, work_date: str, *, field: str) -> datetime:
+    """ساعت را برای مقایسه روی همان روز کاری می‌گذارد.
+
+    بعضی ورود و خروج‌های دستی با تاریخ UTCِ روز قبل ذخیره شده‌اند،
+    در حالی که work_date روز درست است. مقایسه باید با ساعت محلی باشد،
+    نه با لحظهٔ مطلق، وگرنه اصلاح ساعت برای همان روز رد می‌شود.
+    خروج تا ۱۲ ظهر روز بعد، برای بستن دیروز، سر جایش می‌ماند.
+    """
+    local = raw if isinstance(raw, datetime) else parse_iso(str(raw))
+    local = to_local(local).replace(microsecond=0)
+    if not work_date:
+        return local
+    wd = datetime.fromisoformat(work_date).date()
+    if local.date() == wd:
+        return local
+    if field == "check_out":
+        nxt = wd + timedelta(days=1)
+        if local.date() == nxt and local.time() <= LIVE_YESTERDAY_UNTIL:
+            return local
+    return datetime(wd.year, wd.month, wd.day, local.hour, local.minute, tzinfo=tz())
+
+
 def punch_order_error(day: dict | None, field: str, when: datetime) -> str | None:
     """اگر ساعت پیشنهادی با ورود/خروج موجود جور نباشد، متن خطا را برمی‌گرداند.
 
     این بررسی موقع ثبت است تا درخواست نامعتبر به صف مدیر نرسد.
     """
     row = day or {}
+    wd = str(row.get("work_date") or "")
     if field == "check_out":
         cin = row.get("check_in_at")
         if not cin:
             return "اول باید ورود ثبت شود"
-        if when <= parse_iso(str(cin)):
+        if clock_on_work_date(when, wd, field="check_out") <= clock_on_work_date(str(cin), wd, field="check_in"):
             return "ساعت خروج باید بعد از ورود باشد"
     elif field == "check_in":
         cout = row.get("check_out_at")
-        if cout and when >= parse_iso(str(cout)):
+        if cout and clock_on_work_date(when, wd, field="check_in") >= clock_on_work_date(str(cout), wd, field="check_out"):
             return "ساعت ورود باید قبل از خروج باشد"
     return None
 
@@ -122,16 +219,80 @@ def off_reason(work_date: str) -> str | None:
     return jal.holiday_title(work_date)
 
 
+# شنبه تا جمعه. عدد همان datetime.weekday است: دوشنبه = ۰.
+LATE_WEEK: tuple[tuple[int, str], ...] = (
+    (5, "شنبه"),
+    (6, "یکشنبه"),
+    (0, "دوشنبه"),
+    (1, "سه‌شنبه"),
+    (2, "چهارشنبه"),
+    (3, "پنجشنبه"),
+    (4, "جمعه"),
+)
+
+
+def late_rule_default_enabled(name: str) -> bool:
+    """کسر تأخیر پیش‌فرض روشن است، مگر برای نام‌هایی که مدیر فعلاً خاموش خواسته."""
+    text = name or ""
+    folded = text.casefold()
+    if "علوی" in text:
+        return False
+    if "امیرپارسا" in text or "amirparsa" in folded:
+        return False
+    return True
+
+
+def parse_grace_clock(raw: str) -> time:
+    text = (raw or "").strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    if ":" not in text:
+        raise ValueError("ساعت را مثل ۰۹:۰۰ وارد کنید")
+    hour_s, minute_s = text.split(":", 1)
+    try:
+        hour, minute = int(hour_s), int(minute_s[:2])
+    except ValueError as e:
+        raise ValueError("ساعت را مثل ۰۹:۰۰ وارد کنید") from e
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        raise ValueError("ساعت را مثل ۰۹:۰۰ وارد کنید")
+    return time(hour, minute, 0)
+
+
+def format_grace(value: time) -> str:
+    return f"{value.hour:02d}:{value.minute:02d}"
+
+
+def coerce_weekday(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("روز هفته نامعتبر است")
+    if isinstance(value, int) or (isinstance(value, str) and value.strip().lstrip("-").isdigit()):
+        weekday = int(value)
+        if 0 <= weekday <= 6:
+            return weekday
+        raise ValueError("روز هفته نامعتبر است")
+    label = str(value or "").strip()
+    for weekday, name in LATE_WEEK:
+        if label == name:
+            return weekday
+    raise ValueError("روز هفته نامعتبر است")
+
+
 def late_penalty_minutes(
-    check_in: datetime, *, excused_until: datetime | None = None
+    check_in: datetime,
+    *,
+    excused_until: datetime | None = None,
+    grace_end: time | None = None,
+    enabled: bool = True,
 ) -> tuple[int, int]:
-    """Return (delay_minutes, penalty_minutes) vs 09:00 local.
+    """Return (delay_minutes, penalty_minutes) vs the person's grace clock.
 
     excused_until is a local time covered by approved hourly leave, so lateness
-    up to that moment is not deducted.
+    up to that moment is not deducted. enabled=False means this weekday has no
+    late deduction for that person.
     """
+    if not enabled:
+        return 0, 0
+    end_clock = grace_end or GRACE_END
     local = to_local(check_in)
-    grace = local.replace(hour=GRACE_END.hour, minute=GRACE_END.minute, second=0, microsecond=0)
+    grace = local.replace(hour=end_clock.hour, minute=end_clock.minute, second=0, microsecond=0)
     begin = grace
     if excused_until is not None:
         until = to_local(excused_until)
@@ -174,6 +335,8 @@ def summarize_day(
     overtime_minutes: int = 0,
     now: datetime | None = None,
     excused_until: datetime | None = None,
+    late_enabled: bool = True,
+    grace_end: time | None = None,
 ) -> dict:
     late_m = 0
     penalty = 0
@@ -181,7 +344,9 @@ def summarize_day(
     open_shift = False
     if check_in_at:
         cin = parse_iso(check_in_at)
-        late_m, penalty = late_penalty_minutes(cin, excused_until=excused_until)
+        late_m, penalty = late_penalty_minutes(
+            cin, excused_until=excused_until, grace_end=grace_end, enabled=late_enabled
+        )
         end = parse_iso(check_out_at) if check_out_at else (now or now_local())
         if not check_out_at:
             open_shift = True
@@ -189,7 +354,8 @@ def summarize_day(
         presence = max(0, int(delta.total_seconds() // 60))
     extra = max(0, int(extra_deduct_minutes or 0))
     ot = max(0, int(overtime_minutes or 0))
-    net = max(0, presence - extra - penalty + ot)
+    # جریمه دیرکرد فقط جدا نشان داده می‌شود و از خالص روز یا ماه کم نمی‌شود.
+    net = max(0, presence - extra + ot)
     return {
         "late_minutes": late_m,
         "late_penalty_minutes": penalty,
@@ -324,7 +490,7 @@ def month_expected(year: int, month: int, *, jalali: bool = True) -> dict:
         "holidays": holiday_items,
         "expected_minutes": expected,
         "expected_label": fmt_hhmm(expected),
-        "hours_per_day": EXPECTED_NET_MINUTES // 60,
+        "hours_per_day": EXPECTED_HOURS_PER_DAY,
     }
 
 

@@ -16,6 +16,30 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+_STATUS_FA = {
+    "todo": "باید انجام شود",
+    "doing": "در حال انجام",
+    "done": "انجام شده",
+}
+
+
+def _status_change_detail(old: str, new: str, titles: dict[str, str] | None = None) -> str:
+    names = dict(_STATUS_FA)
+    if titles:
+        names.update(titles)
+    before = names.get(old, old)
+    after = names.get(new, new)
+    return f"از «{before}» به «{after}»"
+
+
+_DEFAULT_COLUMNS = (
+    ("todo", "باید انجام شود", 0, 0),
+    ("doing", "در حال انجام", 1, 0),
+    ("done", "انجام شده", 2, 1),
+)
+_MAX_BOARD_COLUMNS = 8
+
+
 def _today_str() -> str:
     return date.today().isoformat()
 
@@ -254,8 +278,10 @@ class Repository:
             "INSERT INTO boards(owner_email, title, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
             (owner, title.strip(), pos, now, now),
         )
+        bid = int(cur.lastrowid)
         self._conn.commit()
-        return int(cur.lastrowid)
+        self.ensure_board_columns(bid)
+        return bid
 
     def is_board_owner(self, board_id: int) -> bool:
         """True only if current user owns the board (not merely shared)."""
@@ -283,6 +309,7 @@ class Repository:
         if int(cnt["c"]) <= 1:
             raise ValueError("نمی‌توان آخرین برد را حذف کرد")
         self._conn.execute("DELETE FROM board_members WHERE board_id = ?", (bid,))
+        self._conn.execute("DELETE FROM board_columns WHERE board_id = ?", (bid,))
         self._conn.execute("DELETE FROM agent_messages WHERE board_id = ?", (bid,))
         self._conn.execute("DELETE FROM tasks WHERE board_id = ?", (bid,))
         self._conn.execute("DELETE FROM boards WHERE id = ?", (bid,))
@@ -308,6 +335,7 @@ class Repository:
     ) -> int:
         now = _utc_now_iso()
         bid = self._resolve_board_for_insert(board_id)
+        status = self._status_for_insert(bid, status, parent_id)
         pos = (
             self._next_position(status, bid)
             if parent_id is not None
@@ -669,9 +697,145 @@ class Repository:
         """
         return [dict(r) for r in self._conn.execute(sql, (parent_id,)).fetchall()]
 
-    def apply_board(self, board: dict[str, list[int]]) -> None:
+    def ensure_board_columns(self, board_id: int) -> None:
+        bid = int(board_id)
+        count = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM board_columns WHERE board_id = ?", (bid,)
+        ).fetchone()
+        if int(count["c"]) > 0:
+            return
+        for key, title, pos, done in _DEFAULT_COLUMNS:
+            self._conn.execute(
+                """
+                INSERT INTO board_columns(board_id, key, title, position, is_done)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (bid, key, title, pos, done),
+            )
+        self._conn.commit()
+
+    def list_board_columns(self, board_id: int) -> list[dict[str, Any]]:
+        bid = int(board_id)
+        self.ensure_board_columns(bid)
+        rows = self._conn.execute(
+            """
+            SELECT c.key, c.title, c.position, c.is_done,
+              (SELECT COUNT(*) FROM tasks t
+                WHERE t.board_id = c.board_id AND t.status = c.key) AS task_count
+            FROM board_columns c
+            WHERE c.board_id = ?
+            ORDER BY c.position ASC, c.id ASC
+            """,
+            (bid,),
+        ).fetchall()
+        return [
+            {
+                "key": row["key"],
+                "title": row["title"],
+                "position": int(row["position"]),
+                "is_done": bool(row["is_done"]),
+                "task_count": int(row["task_count"]),
+            }
+            for row in rows
+        ]
+
+    def _column_titles(self, board_id: int | None) -> dict[str, str]:
+        if not board_id:
+            return {}
+        return {col["key"]: col["title"] for col in self.list_board_columns(int(board_id))}
+
+    def _status_for_insert(self, board_id: int, status: str | None, parent_id: int | None) -> str:
+        chosen = (status or "todo").strip() or "todo"
+        if parent_id is not None:
+            return chosen if chosen in {"todo", "doing", "done"} else "todo"
+        cols = self.list_board_columns(board_id)
+        keys = {col["key"] for col in cols}
+        if chosen in keys:
+            return chosen
+        opens = [col for col in cols if not col["is_done"]]
+        return (opens or cols)[0]["key"]
+
+    def _require_column_status(self, board_id: int, status: str, parent_id: int | None) -> str:
+        chosen = status.strip()
+        if parent_id is not None:
+            if chosen not in {"todo", "doing", "done"}:
+                raise ValueError("وضعیت زیرتسک نامعتبر است")
+            return chosen
+        keys = {col["key"] for col in self.list_board_columns(board_id)}
+        if chosen not in keys:
+            raise ValueError("این لیست در برد نیست")
+        return chosen
+
+    def rename_board_column(self, board_id: int, key: str, title: str) -> dict[str, Any]:
+        bid = int(board_id)
+        name = (title or "").strip()
+        if not name or len(name) > 40:
+            raise ValueError("نام لیست باید بین ۱ تا ۴۰ نویسه باشد")
+        cols = self.list_board_columns(bid)
+        if not any(col["key"] == key for col in cols):
+            raise ValueError("این لیست پیدا نشد")
+        if any(col["title"] == name and col["key"] != key for col in cols):
+            raise ValueError("لیستی با این نام وجود دارد")
+        self._conn.execute(
+            "UPDATE board_columns SET title = ? WHERE board_id = ? AND key = ?",
+            (name, bid, key),
+        )
+        self._conn.commit()
+        return next(col for col in self.list_board_columns(bid) if col["key"] == key)
+
+    def add_board_column(self, board_id: int, title: str) -> dict[str, Any]:
+        bid = int(board_id)
+        name = (title or "").strip()
+        if not name or len(name) > 40:
+            raise ValueError("نام لیست باید بین ۱ تا ۴۰ نویسه باشد")
+        cols = self.list_board_columns(bid)
+        if len(cols) >= _MAX_BOARD_COLUMNS:
+            raise ValueError("هر برد حداکثر ۸ لیست دارد")
+        if any(col["title"] == name for col in cols):
+            raise ValueError("لیستی با این نام وجود دارد")
+        keys = {col["key"] for col in cols}
+        n = 1
+        while f"c{n}" in keys:
+            n += 1
+        key = f"c{n}"
+        done = next((col for col in cols if col["is_done"]), cols[-1])
+        pos = int(done["position"])
+        self._conn.execute(
+            "UPDATE board_columns SET position = position + 1 WHERE board_id = ? AND position >= ?",
+            (bid, pos),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO board_columns(board_id, key, title, position, is_done)
+            VALUES (?, ?, ?, ?, 0)
+            """,
+            (bid, key, name, pos),
+        )
+        self._conn.commit()
+        return next(col for col in self.list_board_columns(bid) if col["key"] == key)
+
+    def delete_board_column(self, board_id: int, key: str) -> None:
+        bid = int(board_id)
+        cols = self.list_board_columns(bid)
+        col = next((item for item in cols if item["key"] == key), None)
+        if col is None:
+            raise ValueError("این لیست پیدا نشد")
+        if col["is_done"]:
+            raise ValueError("لیست پایان کار حذف نمی‌شود. فقط نامش را عوض کنید")
+        if int(col["task_count"]) > 0:
+            raise ValueError("این لیست تسک دارد و حذف نمی‌شود")
+        if len(cols) <= 1:
+            raise ValueError("آخرین لیست را نمی‌توان حذف کرد")
+        self._conn.execute(
+            "DELETE FROM board_columns WHERE board_id = ? AND key = ?", (bid, key)
+        )
+        self._conn.commit()
+
+    def apply_board(self, board: dict[str, list[int]], *, actor_email: str | None = None) -> None:
         """Update status + position for root-level tasks in a Kanban layout."""
-        allowed = {"todo", "doing", "done"}
+        bid_for_cols = self._effective_board_for_apply()
+        allowed = {col["key"] for col in self.list_board_columns(bid_for_cols)}
+        titles = {col["key"]: col["title"] for col in self.list_board_columns(bid_for_cols)}
         flat: list[tuple[str, int, int]] = []
         for st, ids in board.items():
             if st not in allowed:
@@ -692,8 +856,16 @@ class Repository:
         }
         if seen != all_ids:
             raise ValueError("board must list every root task id exactly once")
+        previous = {
+            int(row["id"]): str(row["status"] or "")
+            for row in self._conn.execute(
+                "SELECT id, status FROM tasks WHERE board_id = ? AND parent_id IS NULL",
+                (bid,),
+            ).fetchall()
+        }
         now = _utc_now_iso()
         cur = self._conn.cursor()
+        changed: list[tuple[int, str, str]] = []
         for st, tid, pos in flat:
             cur.execute(
                 "UPDATE tasks SET status=?, position=?, updated_at=? WHERE id=? AND board_id=?",
@@ -701,7 +873,15 @@ class Repository:
             )
             if cur.rowcount != 1:
                 raise ValueError(f"task {tid} missing")
+            old_status = previous.get(tid)
+            if old_status and old_status != st:
+                changed.append((tid, old_status, st))
         self._conn.commit()
+        actor = (actor_email or self._owner or "").strip()
+        for tid, old_status, new_status in changed:
+            self.add_activity(
+                tid, actor, "status", _status_change_detail(old_status, new_status, titles)
+            )
 
     def update_task(  # noqa: C901
         self,
@@ -747,15 +927,20 @@ class Repository:
             fields.append("recurrence = ?")
             params.append(recurrence or None)
         status_changed = False
+        cur_st = None
+        status_titles: dict[str, str] = {}
         if status is not None:
             tw, tp = self._task_where_sql("tasks")
             row_st = self._conn.execute(
-                f"SELECT status, board_id FROM tasks WHERE id = ?{tw}", (task_id, *tp)
+                f"SELECT status, board_id, parent_id FROM tasks WHERE id = ?{tw}", (task_id, *tp)
             ).fetchone()
             cur_st = row_st["status"] if row_st else None
+            if row_st and row_st["board_id"]:
+                status = self._require_column_status(
+                    int(row_st["board_id"]), status, row_st["parent_id"]
+                )
+                status_titles = self._column_titles(int(row_st["board_id"]))
             status_changed = cur_st is not None and cur_st != status
-            if status_changed:
-                changes.append(f"وضعیت از {cur_st} به {status} تغییر کرد")
             fields.append("status = ?")
             params.append(status)
         if clear_due:
@@ -799,9 +984,12 @@ class Repository:
             if updated and updated.get("recurrence"):
                 self._spawn_recurrence(updated)
 
-        # log activity
+        actor = actor_email or self._owner or ""
+        if ok and status_changed and status is not None and cur_st:
+            self.add_activity(
+                task_id, actor, "status", _status_change_detail(str(cur_st), status, status_titles)
+            )
         if ok and changes:
-            actor = actor_email or self._owner or ""
             self.add_activity(task_id, actor, "updated", " | ".join(changes))
         if ok:
             fresh = self._conn.execute(
@@ -814,11 +1002,20 @@ class Repository:
                 and fresh["assigned_by"]
                 and fresh["mirror_id"]
             ):
+                mirror_id = int(fresh["mirror_id"])
+                mirror = self._conn.execute(
+                    "SELECT status FROM tasks WHERE id=?", (mirror_id,)
+                ).fetchone()
+                mirror_status = str(mirror["status"]) if mirror and mirror["status"] else ""
                 self._conn.execute(
                     "UPDATE tasks SET status='done', updated_at=? WHERE id=?",
-                    (_utc_now_iso(), int(fresh["mirror_id"])),
+                    (_utc_now_iso(), mirror_id),
                 )
                 self._conn.commit()
+                if mirror_status and mirror_status != "done":
+                    self.add_activity(
+                        mirror_id, actor, "status", _status_change_detail(mirror_status, "done")
+                    )
             parent = old.get("parent_id") if old else None
             if parent:
                 self.propagate_linked_task(int(parent))
@@ -1025,6 +1222,7 @@ class Repository:
             )
             dest = int(cur.lastrowid)
             self._conn.commit()
+            self.ensure_board_columns(dest)
         existing = self._raw_task(int(mirror_id)) if mirror_id else None
         if existing and (existing.get("owner_email") or "").strip().lower() == assignee:
             self._copy_linked_content(int(row["id"]), int(existing["id"]))
@@ -1964,6 +2162,187 @@ class Repository:
             out.append(d)
         return out
 
+    def _identity_aliases(self, identity: str) -> list[str]:
+        key = self._user_identity_key(identity)
+        user = self.get_user_by_login(key) if key else None
+        found: list[str] = []
+        for cand in (
+            key,
+            (user or {}).get("phone"),
+            (user or {}).get("email"),
+            (user or {}).get("alt_email"),
+        ):
+            text = str(cand or "").strip().lower()
+            if text and text not in found:
+                found.append(text)
+        return found or ([key] if key else [])
+
+    def ensure_default_late_rules(self) -> None:
+        """برای هر کاربر، اگر قانونی ذخیره نشده، پیش‌فرض هفته را یک‌بار می‌سازد."""
+        if getattr(self, "_late_seeded", False):
+            return
+        self._late_seeded = True
+        from inotion.web.attendance import late_rule_default_enabled  # noqa: PLC0415
+
+        now = _utc_now_iso()
+        for user in self.list_staff_identities():
+            ident = self._user_identity_key(str(user.get("identity") or ""))
+            if not ident:
+                continue
+            count = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM attendance_late_rules WHERE user_identity = ?",
+                (ident,),
+            ).fetchone()["c"]
+            if int(count) > 0:
+                continue
+            enabled = 1 if late_rule_default_enabled(str(user.get("name") or "")) else 0
+            for weekday in range(7):
+                self._conn.execute(
+                    """
+                    INSERT INTO attendance_late_rules(
+                      user_identity, weekday, enabled, grace_time, updated_at
+                    ) VALUES (?, ?, ?, '09:00', ?)
+                    """,
+                    (ident, weekday, enabled, now),
+                )
+        self._conn.commit()
+
+    def _late_map(self) -> dict[str, dict[int, tuple[bool, time]]]:
+        self.ensure_default_late_rules()
+        cached = getattr(self, "_late_map_cache", None)
+        if cached is not None:
+            return cached
+        from datetime import time as time_cls
+
+        from inotion.web.attendance import GRACE_END, format_grace, parse_grace_clock  # noqa: PLC0415
+
+        out: dict[str, dict[int, tuple[bool, time_cls]]] = {}
+
+        rows = self._conn.execute(
+            "SELECT user_identity, weekday, enabled, grace_time, exit_time FROM attendance_late_rules"
+        ).fetchall()
+        exits: dict[str, dict[int, str]] = {}
+        for row in rows:
+            ident = str(row["user_identity"] or "").strip().lower()
+            try:
+                grace = parse_grace_clock(str(row["grace_time"] or "09:00"))
+            except ValueError:
+                grace = GRACE_END
+            weekday = int(row["weekday"])
+            out.setdefault(ident, {})[weekday] = (bool(int(row["enabled"])), grace)
+            raw_exit = str(row["exit_time"] or "").strip()
+            if raw_exit:
+                try:
+                    exits.setdefault(ident, {})[weekday] = format_grace(parse_grace_clock(raw_exit))
+                except ValueError:
+                    pass
+        self._late_exit_cache = exits
+        self._late_map_cache = out
+        return out
+
+    def late_rule_for_date(self, identity: str, work_date: str) -> tuple[bool, time]:
+        from inotion.web.attendance import GRACE_END  # noqa: PLC0415
+
+        weekday = datetime.fromisoformat(work_date).weekday()
+        mapped = self._late_map()
+        for alias in self._identity_aliases(identity):
+            days = mapped.get(alias)
+            if days and weekday in days:
+                return days[weekday]
+        return True, GRACE_END
+
+    def late_rules_view(self, identity: str) -> list[dict[str, Any]]:
+        from inotion.web.attendance import GRACE_END, LATE_WEEK, format_grace  # noqa: PLC0415
+
+        mapped = self._late_map()
+        days_map: dict[int, tuple[bool, time]] | None = None
+        for alias in self._identity_aliases(identity):
+            if alias in mapped:
+                days_map = mapped[alias]
+                break
+        exits = getattr(self, "_late_exit_cache", None) or {}
+        exit_map: dict[int, str] | None = None
+        for alias in self._identity_aliases(identity):
+            if alias in exits:
+                exit_map = exits[alias]
+                break
+        view: list[dict[str, Any]] = []
+        for weekday, label in LATE_WEEK:
+            enabled, grace = (True, GRACE_END)
+            if days_map and weekday in days_map:
+                enabled, grace = days_map[weekday]
+            view.append({
+                "weekday": weekday,
+                "label": label,
+                "enabled": enabled,
+                "grace": format_grace(grace),
+                "exit_time": (exit_map or {}).get(weekday),
+            })
+        return view
+
+    def set_late_rules(self, identity: str, days: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from inotion.web.attendance import coerce_weekday, format_grace, parse_grace_clock  # noqa: PLC0415
+
+        ident = self._user_identity_key(identity)
+        if not ident:
+            raise ValueError("همکار نامعتبر است")
+        if not days:
+            raise ValueError("حداقل یک روز را مشخص کنید")
+        self.ensure_default_late_rules()
+        now = _utc_now_iso()
+        seen: set[int] = set()
+        for day in days:
+            if "enabled" not in day:
+                raise ValueError("برای هر روز باید روشن یا خاموش بودن کسر مشخص شود")
+            weekday = coerce_weekday(day.get("weekday"))
+            if weekday in seen:
+                raise ValueError("یک روز هفته دو بار آمده است")
+            seen.add(weekday)
+            grace = format_grace(parse_grace_clock(str(day.get("grace") or "09:00")))
+            enabled = 1 if day.get("enabled") else 0
+            if "exit_time" in day:
+                raw_exit = day.get("exit_time")
+                if raw_exit is None or not str(raw_exit).strip():
+                    exit_time = None
+                else:
+                    exit_time = format_grace(parse_grace_clock(str(raw_exit)))
+                self._conn.execute(
+                    """
+                    INSERT INTO attendance_late_rules(
+                      user_identity, weekday, enabled, grace_time, exit_time, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_identity, weekday) DO UPDATE SET
+                      enabled = excluded.enabled,
+                      grace_time = excluded.grace_time,
+                      exit_time = excluded.exit_time,
+                      updated_at = excluded.updated_at
+                    """,
+                    (ident, weekday, enabled, grace, exit_time, now),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO attendance_late_rules(
+                      user_identity, weekday, enabled, grace_time, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_identity, weekday) DO UPDATE SET
+                      enabled = excluded.enabled,
+                      grace_time = excluded.grace_time,
+                      updated_at = excluded.updated_at
+                    """,
+                    (ident, weekday, enabled, grace, now),
+                )
+        self._conn.commit()
+        self._late_map_cache = None
+        self._late_exit_cache = None
+        return self.late_rules_view(ident)
+
+    def late_penalty_for(self, identity: str, work_date: str, when: datetime) -> tuple[int, int]:
+        from inotion.web.attendance import late_penalty_minutes  # noqa: PLC0415
+
+        enabled, grace = self.late_rule_for_date(identity, work_date)
+        return late_penalty_minutes(when, enabled=enabled, grace_end=grace)
+
     def _attendance_row(self, identity: str, work_date: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             """
@@ -2022,7 +2401,7 @@ class Repository:
         return out
 
     def _refresh_day_totals(self, day_id: int) -> None:
-        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+        from inotion.web.attendance import parse_iso  # noqa: PLC0415
 
         row = self._conn.execute("SELECT * FROM attendance_days WHERE id = ?", (int(day_id),)).fetchone()
         if not row:
@@ -2033,7 +2412,11 @@ class Repository:
         ).fetchone()["s"]
         late_m, penalty = 0, 0
         if row["check_in_at"]:
-            late_m, penalty = late_penalty_minutes(parse_iso(str(row["check_in_at"])))
+            late_m, penalty = self.late_penalty_for(
+                str(row["user_identity"] or ""),
+                str(row["work_date"] or ""),
+                parse_iso(str(row["check_in_at"])),
+            )
         self._conn.execute(
             """
             UPDATE attendance_days
@@ -2071,12 +2454,16 @@ class Repository:
     ) -> dict[str, Any]:
         ident = self._user_identity_key(identity)
         src = "manual" if source == "manual" else "live"
+        from inotion.web.attendance import parse_iso, punch_date_error  # noqa: PLC0415
+
+        when = parse_iso(at_iso)
+        date_err = punch_date_error(work_date, "check_in", when)
+        if date_err:
+            raise ValueError(date_err)
         day = self._attendance_row(ident, work_date)
         if day and day.get("check_in_at"):
             raise ValueError("برای این روز قبلاً ورود ثبت شده")
-        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
-
-        late_m, penalty = late_penalty_minutes(parse_iso(at_iso))
+        late_m, penalty = self.late_penalty_for(ident, work_date, when)
         now = _utc_now_iso()
         lv = self.approved_leave_covering(ident, work_date)
         mode = "remote" if lv and lv.get("leave_type") == "remote" else "office"
@@ -2114,14 +2501,22 @@ class Repository:
     ) -> dict[str, Any]:
         ident = self._user_identity_key(identity)
         src = "manual" if source == "manual" else "live"
+        from inotion.web.attendance import parse_iso, punch_date_error  # noqa: PLC0415
+
+        when = parse_iso(at_iso)
+        date_err = punch_date_error(work_date, "check_out", when)
+        if date_err:
+            raise ValueError(date_err)
         day = self._attendance_row(ident, work_date)
         if not day or not day.get("check_in_at"):
             raise ValueError("اول باید ورود ثبت شود")
         if day.get("check_out_at"):
             raise ValueError("برای این روز قبلاً خروج ثبت شده")
-        from inotion.web.attendance import parse_iso  # noqa: PLC0415
+        from inotion.web.attendance import clock_on_work_date  # noqa: PLC0415
 
-        if parse_iso(at_iso) <= parse_iso(str(day["check_in_at"])):
+        if clock_on_work_date(when, work_date, field="check_out") <= clock_on_work_date(
+            str(day["check_in_at"]), work_date, field="check_in"
+        ):
             raise ValueError("ساعت خروج باید بعد از ورود باشد")
         now = _utc_now_iso()
         self._conn.execute(
@@ -2146,15 +2541,24 @@ class Repository:
     ) -> dict[str, Any]:
         ident = self._user_identity_key(identity)
         src = "manual" if source == "manual" else "live"
-        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+        from inotion.web.attendance import (  # noqa: PLC0415
+            clock_on_work_date,
+            parse_iso,
+            punch_date_error,
+        )
 
         when = parse_iso(at_iso)
+        date_err = punch_date_error(work_date, field, when)
+        if date_err:
+            raise ValueError(date_err)
         day = self._attendance_row(ident, work_date)
         now = _utc_now_iso()
         if field == "check_in":
-            if day and day.get("check_out_at") and when >= parse_iso(str(day["check_out_at"])):
+            if day and day.get("check_out_at") and clock_on_work_date(
+                when, work_date, field="check_in"
+            ) >= clock_on_work_date(str(day["check_out_at"]), work_date, field="check_out"):
                 raise ValueError("ساعت ورود باید قبل از خروج باشد")
-            late_m, penalty = late_penalty_minutes(when)
+            late_m, penalty = self.late_penalty_for(ident, work_date, when)
             if day:
                 self._conn.execute(
                     """
@@ -2177,7 +2581,9 @@ class Repository:
         elif field == "check_out":
             if not day or not day.get("check_in_at"):
                 raise ValueError("اول باید ورود ثبت شود")
-            if when <= parse_iso(str(day["check_in_at"])):
+            if clock_on_work_date(when, work_date, field="check_out") <= clock_on_work_date(
+                str(day["check_in_at"]), work_date, field="check_in"
+            ):
                 raise ValueError("ساعت خروج باید بعد از ورود باشد")
             self._conn.execute(
                 """
@@ -2200,6 +2606,11 @@ class Repository:
         reason: str | None,
     ) -> dict[str, Any]:
         ident = self._user_identity_key(identity)
+        from inotion.web.attendance import parse_iso, punch_date_error  # noqa: PLC0415
+
+        date_err = punch_date_error(work_date, field, parse_iso(proposed_at))
+        if date_err:
+            raise ValueError(date_err)
         day = self._attendance_row(ident, work_date)
         current = None
         if field == "check_in":
@@ -2294,13 +2705,21 @@ class Repository:
     ) -> dict[str, Any]:
         ident = self._user_identity_key(identity)
         day = self.ensure_attendance_day(ident, work_date)
-        from inotion.web.attendance import late_penalty_minutes, parse_iso  # noqa: PLC0415
+        from inotion.web.attendance import parse_iso, punch_date_error  # noqa: PLC0415
 
+        if check_in_at:
+            err = punch_date_error(work_date, "check_in", parse_iso(check_in_at))
+            if err:
+                raise ValueError(err)
+        if check_out_at:
+            err = punch_date_error(work_date, "check_out", parse_iso(check_out_at))
+            if err:
+                raise ValueError(err)
         cin = check_in_at if check_in_at is not None else day.get("check_in_at")
         cout = check_out_at if check_out_at is not None else day.get("check_out_at")
         late_m, penalty = (0, 0)
         if cin:
-            late_m, penalty = late_penalty_minutes(parse_iso(cin))
+            late_m, penalty = self.late_penalty_for(ident, work_date, parse_iso(cin))
         now = _utc_now_iso()
         self._conn.execute(
             """
@@ -2535,31 +2954,47 @@ class Repository:
         end_time: str | None,
         minutes: int | None,
         reason: str | None,
+        remote_days: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if leave_type == "remote":
+            if not remote_days:
+                raise ValueError("برای هر روز دورکاری ساعت را وارد کنید")
+            task_ids = [int(tid) for day in remote_days for tid in (day.get("task_ids") or [])]
+            self._assert_dashboard_tasks(identity, task_ids)
         now = _utc_now_iso()
-        cur = self._conn.execute(
-            """
-            INSERT INTO leave_requests(
-              user_identity, leave_type, start_date, end_date, start_time, end_time,
-              minutes, reason, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-            """,
-            (
-                self._user_identity_key(identity),
-                leave_type,
-                start_date,
-                end_date,
-                start_time,
-                end_time,
-                minutes,
-                (reason or "").strip() or None,
-                now,
-                now,
-            ),
-        )
-        self._conn.commit()
-        row = self._conn.execute("SELECT * FROM leave_requests WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(row) if row else {}
+        try:
+            cur = self._conn.execute(
+                """
+                INSERT INTO leave_requests(
+                  user_identity, leave_type, start_date, end_date, start_time, end_time,
+                  minutes, reason, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    self._user_identity_key(identity),
+                    leave_type,
+                    start_date,
+                    end_date,
+                    start_time,
+                    end_time,
+                    minutes,
+                    (reason or "").strip() or None,
+                    now,
+                    now,
+                ),
+            )
+            leave_id = int(cur.lastrowid)
+            if leave_type == "remote" and remote_days:
+                self._write_remote_plan(leave_id, remote_days)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        row = self._conn.execute("SELECT * FROM leave_requests WHERE id = ?", (leave_id,)).fetchone()
+        out = dict(row) if row else {}
+        if out:
+            self._attach_remote_days([out])
+        return out
 
     def list_leave_requests(
         self,
@@ -2578,7 +3013,9 @@ class Repository:
             args.append(status)
         sql += " ORDER BY created_at DESC LIMIT ?"
         args.append(max(1, min(200, int(limit))))
-        return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+        rows = [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+        self._attach_remote_days(rows)
+        return rows
 
     def set_leave_status(self, leave_id: int, status: str, reviewer: str) -> dict[str, Any] | None:
         if status not in ("approved", "rejected", "pending"):
@@ -2595,7 +3032,10 @@ class Repository:
         if not cur.rowcount:
             return None
         row = self._conn.execute("SELECT * FROM leave_requests WHERE id = ?", (int(leave_id),)).fetchone()
-        return dict(row) if row else None
+        out = dict(row) if row else None
+        if out:
+            self._attach_remote_days([out])
+        return out
 
     def cancel_own_leave_request(self, leave_id: int, identity: str) -> dict[str, Any] | None:
         row = self._conn.execute(
@@ -2608,6 +3048,9 @@ class Repository:
             raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
         if str(data.get("status") or "") != "pending":
             raise ValueError("فقط درخواست در انتظار قابل لغو است")
+        self._attach_remote_days([data])
+        self._conn.execute("DELETE FROM leave_remote_tasks WHERE leave_id = ?", (int(leave_id),))
+        self._conn.execute("DELETE FROM leave_remote_days WHERE leave_id = ?", (int(leave_id),))
         self._conn.execute("DELETE FROM leave_requests WHERE id = ?", (int(leave_id),))
         self._conn.commit()
         return data
@@ -2623,6 +3066,154 @@ class Repository:
         self._conn.execute("DELETE FROM attendance_corrections WHERE id = ?", (int(corr_id),))
         self._conn.commit()
         return row
+
+    def _accessible_board_sql(self, aliases: list[str]) -> tuple[str, list[str]]:
+        marks = ",".join("?" * len(aliases))
+        sql = (
+            f"SELECT id FROM boards WHERE LOWER(owner_email) IN ({marks}) "
+            f"UNION SELECT board_id FROM board_members WHERE LOWER(user_email) IN ({marks})"
+        )
+        return sql, [*aliases, *aliases]
+
+    def list_dashboard_tasks(self, identity: str, *, limit: int = 400) -> list[dict[str, Any]]:
+        """تسک‌های ریشه روی بردهایی که همین کاربر می‌بیند."""
+        aliases = self._identity_aliases(identity)
+        if not aliases:
+            return []
+        board_sql, board_args = self._accessible_board_sql(aliases)
+        rows = self._conn.execute(
+            f"""
+            SELECT t.id, t.title, t.status, t.board_id, b.title AS board_title
+            FROM tasks t
+            JOIN boards b ON b.id = t.board_id
+            WHERE t.parent_id IS NULL
+              AND t.board_id IN ({board_sql})
+            ORDER BY
+              CASE t.status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END,
+              t.position ASC, t.id ASC
+            LIMIT ?
+            """,
+            (*board_args, max(1, min(500, int(limit)))),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "title": r["title"] or "",
+                "status": r["status"] or "todo",
+                "board_id": int(r["board_id"]) if r["board_id"] is not None else None,
+                "board_title": r["board_title"] or "",
+            }
+            for r in rows
+        ]
+
+    def _assert_dashboard_tasks(self, identity: str, task_ids: list[int]) -> None:
+        ids = sorted({int(item) for item in task_ids})
+        if not ids:
+            return
+        aliases = self._identity_aliases(identity)
+        if not aliases:
+            raise ValueError("فقط تسک‌های داشبورد خودتان را می‌توانید به دورکاری وصل کنید")
+        board_sql, board_args = self._accessible_board_sql(aliases)
+        marks = ",".join("?" * len(ids))
+        row = self._conn.execute(
+            f"""
+            SELECT COUNT(*) AS c
+            FROM tasks t
+            WHERE t.parent_id IS NULL
+              AND t.id IN ({marks})
+              AND t.board_id IN ({board_sql})
+            """,
+            (*ids, *board_args),
+        ).fetchone()
+        if int(row["c"]) != len(ids):
+            raise ValueError("فقط تسک‌های داشبورد خودتان را می‌توانید به دورکاری وصل کنید")
+
+    def _write_remote_plan(self, leave_id: int, days: list[dict[str, Any]]) -> None:
+        for day in days:
+            self._conn.execute(
+                """
+                INSERT INTO leave_remote_days(leave_id, work_date, minutes)
+                VALUES (?, ?, ?)
+                """,
+                (int(leave_id), str(day["date"]), int(day["minutes"])),
+            )
+            for task_id in day.get("task_ids") or []:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO leave_remote_tasks(leave_id, work_date, task_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (int(leave_id), str(day["date"]), int(task_id)),
+                )
+
+    def _attach_remote_days(self, rows: list[dict[str, Any]]) -> None:
+        ids = [int(r["id"]) for r in rows if str(r.get("leave_type") or "") == "remote" and r.get("id")]
+        plans: dict[int, list[dict[str, Any]]] = {item: [] for item in ids}
+        tasks_by: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        if ids:
+            marks = ",".join("?" * len(ids))
+            for task in self._conn.execute(
+                f"""
+                SELECT rt.leave_id, rt.work_date, rt.task_id, t.title, t.status
+                FROM leave_remote_tasks rt
+                LEFT JOIN tasks t ON t.id = rt.task_id
+                WHERE rt.leave_id IN ({marks})
+                ORDER BY rt.work_date, rt.task_id
+                """,
+                ids,
+            ).fetchall():
+                key = (int(task["leave_id"]), str(task["work_date"]))
+                tasks_by.setdefault(key, []).append(
+                    {
+                        "id": int(task["task_id"]),
+                        "title": task["title"] or "تسک حذف‌شده",
+                        "status": task["status"],
+                    }
+                )
+            for day in self._conn.execute(
+                f"""
+                SELECT leave_id, work_date, minutes
+                FROM leave_remote_days
+                WHERE leave_id IN ({marks})
+                ORDER BY work_date
+                """,
+                ids,
+            ).fetchall():
+                leave_id = int(day["leave_id"])
+                date = str(day["work_date"])
+                plans.setdefault(leave_id, []).append(
+                    {
+                        "date": date,
+                        "minutes": int(day["minutes"]),
+                        "tasks": tasks_by.get((leave_id, date), []),
+                    }
+                )
+        for row in rows:
+            if str(row.get("leave_type") or "") == "remote":
+                row["remote_days"] = plans.get(int(row["id"]), []) if row.get("id") else []
+
+    def remote_for_task(self, task_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT d.work_date, d.minutes, l.id AS leave_id, l.status
+            FROM leave_remote_tasks rt
+            JOIN leave_remote_days d
+              ON d.leave_id = rt.leave_id AND d.work_date = rt.work_date
+            JOIN leave_requests l ON l.id = rt.leave_id
+            WHERE rt.task_id = ? AND l.status IN ('pending', 'approved')
+            ORDER BY d.work_date, l.id
+            """,
+            (int(task_id),),
+        ).fetchall()
+        return [
+            {
+                "leave_id": int(row["leave_id"]),
+                "date": str(row["work_date"]),
+                "minutes": int(row["minutes"]),
+                "status": str(row["status"]),
+            }
+            for row in rows
+        ]
 
     def approved_leave_covering(self, identity: str, work_date: str) -> dict[str, Any] | None:
         row = self._conn.execute(

@@ -5,8 +5,8 @@ import {
 } from "react";
 import { api, ApiError } from "./api";
 import type {
-  AiProvider, AttendanceMe, Board, DailyStats, Filters, InboxData, MeResponse,
-  Tag, Task, ViewId,
+  AiProvider, AttendanceMe, Board, BoardColumn, DailyStats, Filters, InboxData, MeResponse,
+  Tag, Task, TaskStatus, ViewId,
 } from "./types";
 import { faDateTime } from "./utils/fa";
 
@@ -28,6 +28,7 @@ interface AppState {
   me: MeResponse | null;
   isAdmin: boolean;
   boards: Board[];
+  columns: BoardColumn[];
   currentBoardId: number | null;
   view: ViewId;
   tasks: Task[];
@@ -49,6 +50,7 @@ interface AppState {
   settingsOpen: boolean;
   paletteOpen: boolean;
   mobileBoardsOpen: boolean;
+  kanbanTab: TaskStatus;
   toasts: Toast[];
 }
 
@@ -60,6 +62,7 @@ interface AppActions {
   clearFilters: () => void;
   refresh: () => Promise<void>;
   refreshBoards: () => Promise<void>;
+  reloadColumns: () => Promise<void>;
   toggleTheme: () => void;
   toggleDensity: () => void;
   setBg: (v: string) => void;
@@ -75,6 +78,7 @@ interface AppActions {
   setSettingsOpen: (v: boolean) => void;
   setPaletteOpen: (v: boolean) => void;
   setMobileBoardsOpen: (v: boolean) => void;
+  setKanbanTab: (v: TaskStatus) => void;
   setAttCache: (a: AttendanceMe | null) => void;
   setIsAdmin: (v: boolean) => void;
   setTasks: (t: Task[]) => void;
@@ -85,6 +89,12 @@ interface AppActions {
 }
 
 const Ctx = createContext<(AppState & AppActions) | null>(null);
+
+const DEFAULT_COLUMNS: BoardColumn[] = [
+  { key: "todo", title: "باید انجام شود", position: 0, is_done: false, task_count: 0 },
+  { key: "doing", title: "در حال انجام", position: 1, is_done: false, task_count: 0 },
+  { key: "done", title: "انجام شده", position: 2, is_done: true, task_count: 0 },
+];
 
 const EMPTY_FILTERS: Filters = {
   q: "", status: "", priority: "", tag: "", due_after: "", due_before: "",
@@ -98,6 +108,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [boards, setBoards] = useState<Board[]>([]);
+  const [columns, setColumns] = useState<BoardColumn[]>(DEFAULT_COLUMNS);
   const [currentBoardId, setCurrentBoardId] = useState<number | null>(null);
   const [view, setViewState] = useState<ViewId>("board");
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -127,6 +138,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileBoardsOpen, setMobileBoardsOpen] = useState(false);
+  const [kanbanTab, setKanbanTab] = useState<TaskStatus>("todo");
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const stateRef = useRef({ view, currentBoardId, filters });
@@ -209,17 +221,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const loadColumns = useCallback(async (boardId: number | null) => {
+    if (!boardId) {
+      setColumns(DEFAULT_COLUMNS);
+      return;
+    }
+    try {
+      const list = await api.boardColumns(boardId);
+      setColumns(list.length ? list : DEFAULT_COLUMNS);
+    } catch {
+      setColumns(DEFAULT_COLUMNS);
+    }
+  }, []);
+
   const refreshBoards = useCallback(async () => {
     try {
       const list = await api.listBoards();
       setBoards(list);
       const cur = stateRef.current.currentBoardId;
-      if (list.length && (!cur || !list.some((b) => Number(b.id) === Number(cur)))) {
-        setCurrentBoardId(list[0].id);
-        stateRef.current.currentBoardId = list[0].id;
-        await loadTags(list[0].id);
-      } else if (cur) {
-        await loadTags(cur);
+      const active = list.length && (!cur || !list.some((b) => Number(b.id) === Number(cur)))
+        ? list[0].id
+        : cur;
+      if (list.length && active && active !== cur) {
+        setCurrentBoardId(active);
+        stateRef.current.currentBoardId = active;
+      }
+      if (active) {
+        await loadTags(active);
+        await loadColumns(active);
       }
       /* همگام‌سازی تسک‌ها پس از تعیین برد — رفع باگ برد خالی در بارگذاری اولیه */
       const { view: v, currentBoardId: b, filters: f } = stateRef.current;
@@ -229,7 +258,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch {
       /* silent */
     }
-  }, [loadTags, fetchTasks]);
+  }, [loadTags, loadColumns, fetchTasks]);
 
   const setView = useCallback(
     (v: ViewId) => {
@@ -244,11 +273,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (id: number) => {
       setCurrentBoardId(id);
       stateRef.current.currentBoardId = id;
+      void loadColumns(id);
       void loadTags(id);
       void fetchTasks(stateRef.current.view, id, stateRef.current.filters).then(setTasks);
     },
-    [fetchTasks, loadTags],
+    [fetchTasks, loadTags, loadColumns],
   );
+
+  const reloadColumns = useCallback(async () => {
+    await loadColumns(stateRef.current.currentBoardId);
+  }, [loadColumns]);
 
   const setFilters = useCallback(
     (f: Partial<Filters>) => {
@@ -427,20 +461,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(
     () => ({
-      booted, loggedIn, me, isAdmin, boards, currentBoardId, view, tasks, filters, tags,
+      booted, loggedIn, me, isAdmin, boards, columns, currentBoardId, view, tasks, filters, tags,
       theme, density, bg, accent, agentOpen, aiProvider, aiPersist, inbox, stats, attCache,
-      taskModal, newBoardOpen, shareOpen, settingsOpen, paletteOpen, mobileBoardsOpen, toasts,
-      toast, setView, setBoard, setFilters, clearFilters, refresh, refreshBoards,
+      taskModal, newBoardOpen, shareOpen, settingsOpen, paletteOpen, mobileBoardsOpen, kanbanTab, toasts,
+      toast, setView, setBoard, setFilters, clearFilters, refresh, refreshBoards, reloadColumns,
       toggleTheme, toggleDensity, setBg, setAccent, setAgentOpen, setAiProvider, setAiPersist,
       openTask, openNewTask, closeTaskModal, setNewBoardOpen, setShareOpen,
-      setSettingsOpen, setPaletteOpen, setMobileBoardsOpen, setAttCache, setIsAdmin,
+      setSettingsOpen, setPaletteOpen, setMobileBoardsOpen, setKanbanTab, setAttCache, setIsAdmin,
       loadInbox, loadStats, reloadSettings, afterLogin, setTasks,
     }),
     [
-      booted, loggedIn, me, isAdmin, boards, currentBoardId, view, tasks, filters, tags,
+      booted, loggedIn, me, isAdmin, boards, columns, currentBoardId, view, tasks, filters, tags,
       theme, density, bg, accent, agentOpen, aiProvider, aiPersist, inbox, stats, attCache,
-      taskModal, newBoardOpen, shareOpen, settingsOpen, paletteOpen, mobileBoardsOpen, toasts,
-      toast, setView, setBoard, setFilters, clearFilters, refresh, refreshBoards,
+      taskModal, newBoardOpen, shareOpen, settingsOpen, paletteOpen, mobileBoardsOpen, kanbanTab, toasts,
+      toast, setView, setBoard, setFilters, clearFilters, refresh, refreshBoards, reloadColumns,
       toggleTheme, toggleDensity, setBg, setAccent, setAgentOpen, openTask, openNewTask, closeTaskModal,
       loadInbox, loadStats, reloadSettings, afterLogin,
     ],

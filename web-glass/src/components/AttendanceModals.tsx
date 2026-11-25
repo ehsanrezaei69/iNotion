@@ -1,13 +1,13 @@
 /** مودال‌های حضور: انتخاب تاریخ و ساعت (شمسی + میلادی)، مرخصی، کسر ساعت */
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { AttMonth, AttMonthDay } from "../types";
+import type { AttMonth, AttMonthDay, DashboardTask, TaskStatus } from "../types";
 import { useApp } from "../store";
 import { Icon } from "./Icon";
 import {
-  ATT_STATUS_FA, enNum, faClock, faDateFull, faNum, gregorianToJalali, GREG_MONTHS_FA,
+  ATT_STATUS_FA, enNum, faClock, faDateFull, faDateShort, faNum, gregorianToJalali, GREG_MONTHS_FA,
   jalaliMonthLength, jalaliToGregorian, JALALI_MONTHS, LEAVE_TYPE_FA, parseYmd,
-  todayYmd, WEEK_DAYS_SHORT, ymd,
+  STATUS_FA, todayYmd, WEEK_DAYS_SHORT, ymd,
 } from "../utils/fa";
 
 /* ── تقویم شمسی کوچک ── */
@@ -94,19 +94,20 @@ export function AttDateTimeModal({
   onSubmit: (r: DtSubmit) => void;
 }) {
   const [g, setG] = useState(() => parseYmd(workDate));
-  const [hh, setHh] = useState(hour);
-  const [mm, setMm] = useState(minute);
+  const [hhText, setHhText] = useState(String(hour).padStart(2, "0"));
+  const [mmText, setMmText] = useState(String(minute).padStart(2, "0"));
   const [reason, setReason] = useState("");
+  const [clockError, setClockError] = useState("");
 
   useEffect(() => {
     if (open) {
       setG(parseYmd(workDate));
-      setHh(hour);
-      setMm(minute);
+      setHhText(String(hour).padStart(2, "0"));
+      setMmText(String(minute).padStart(2, "0"));
       setReason("");
+      setClockError("");
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, workDate]);
+  }, [open, workDate, hour, minute]);
 
   if (!open) return null;
 
@@ -121,8 +122,20 @@ export function AttDateTimeModal({
   };
 
   const submit = () => {
-    const at = `${ymd(g.gy, g.gm, g.gd)}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
-    onSubmit({ at, ymd: ymd(g.gy, g.gm, g.gd), reason: reason.trim() });
+    const day = ymd(g.gy, g.gm, g.gd);
+    let hv = 0;
+    let mv = 0;
+    if (timeOn) {
+      const digits = (raw: string) => enNum(raw).replace(/\D/g, "");
+      hv = parseInt(digits(hhText), 10);
+      mv = parseInt(digits(mmText), 10);
+      if (!digits(hhText) || !digits(mmText) || Number.isNaN(hv) || Number.isNaN(mv) || hv > 23 || mv > 59) {
+        setClockError("ساعت را درست وارد کنید، مثلاً ۰۹ و ۳۰");
+        return;
+      }
+    }
+    const at = `${day}T${String(hv).padStart(2, "0")}:${String(mv).padStart(2, "0")}`;
+    onSubmit({ at, ymd: day, reason: reason.trim() });
     onClose();
   };
 
@@ -150,15 +163,25 @@ export function AttDateTimeModal({
                 <input
                   className="input time-in"
                   inputMode="numeric"
-                  value={faNum(String(hh).padStart(2, "0"))}
-                  onChange={(e) => setHh(Math.max(0, Math.min(23, parseInt(enNum(e.target.value), 10) || 0)))}
+                  dir="ltr"
+                  aria-label="ساعت"
+                  value={faNum(hhText)}
+                  onChange={(e) => {
+                    setClockError("");
+                    setHhText(enNum(e.target.value).replace(/\D/g, "").slice(0, 2));
+                  }}
                 />
                 <span>:</span>
                 <input
                   className="input time-in"
                   inputMode="numeric"
-                  value={faNum(String(mm).padStart(2, "0"))}
-                  onChange={(e) => setMm(Math.max(0, Math.min(59, parseInt(enNum(e.target.value), 10) || 0)))}
+                  dir="ltr"
+                  aria-label="دقیقه"
+                  value={faNum(mmText)}
+                  onChange={(e) => {
+                    setClockError("");
+                    setMmText(enNum(e.target.value).replace(/\D/g, "").slice(0, 2));
+                  }}
                 />
               </div>
             </div>
@@ -175,8 +198,9 @@ export function AttDateTimeModal({
           </label>
           <p className="modal-hint center">
             {faDateFull(ymd(g.gy, g.gm, g.gd))}
-            {timeOn && ` · ساعت ${faNum(String(hh).padStart(2, "0"))}:${faNum(String(mm).padStart(2, "0"))}`}
+            {timeOn && ` · ساعت ${faNum(hhText || "۰۰")}:${faNum(mmText || "۰۰")}`}
           </p>
+          {clockError && <p className="modal-hint center">{clockError}</p>}
           {ymd(g.gy, g.gm, g.gd) > todayYmd() && (
             <p className="modal-hint center">
               برای روزهای آینده به‌صورت درخواست ثبت می‌شود و پس از تأیید مدیر اعمال می‌گردد.
@@ -195,6 +219,24 @@ export function AttDateTimeModal({
   );
 }
 
+function eachIsoDay(start: string, end: string): string[] {
+  const out: string[] = [];
+  let cur = start.slice(0, 10);
+  const last = (end || start).slice(0, 10);
+  while (cur <= last && out.length < 32) {
+    out.push(cur);
+    const [y, m, d] = cur.split("-").map(Number);
+    cur = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+  }
+  return out;
+}
+
+const TASK_TABS: { id: TaskStatus; label: string }[] = [
+  { id: "todo", label: STATUS_FA.todo },
+  { id: "doing", label: STATUS_FA.doing },
+  { id: "done", label: STATUS_FA.done },
+];
+
 /* ── مودال مرخصی / دورکاری ── */
 export function AttLeaveModal({
   open, onClose, onDone,
@@ -212,6 +254,12 @@ export function AttLeaveModal({
   const [hour, setHour] = useState(10);
   const [minute, setMinute] = useState(0);
   const [dur, setDur] = useState(120);
+  const [dayDrafts, setDayDrafts] = useState<Record<string, { hours: string; taskIds: number[] }>>({});
+  const [boardTasks, setBoardTasks] = useState<DashboardTask[]>([]);
+  const [taskNote, setTaskNote] = useState("");
+  const [openDay, setOpenDay] = useState<string | null>(null);
+  const [taskTab, setTaskTab] = useState<TaskStatus>("doing");
+  const [taskQuery, setTaskQuery] = useState("");
   const tj = gregorianToJalali(...Object.values(parseYmd(today)) as [number, number, number]);
   const [jy, setJy] = useState(tj.jy);
   const [jm, setJm] = useState(tj.jm);
@@ -223,9 +271,23 @@ export function AttLeaveModal({
       setJy(jj.jy); setJm(jj.jm);
       setType("daily"); setStart(t); setEnd(t); setReason("");
       setHour(10); setMinute(0); setDur(120);
+      setDayDrafts({}); setBoardTasks([]); setTaskNote("");
+      setOpenDay(null); setTaskTab("doing"); setTaskQuery("");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  useEffect(() => {
+    if (!open || type !== "remote") return;
+    let dead = false;
+    setTaskNote("");
+    api.myBoardTasks()
+      .then((res) => { if (!dead) setBoardTasks(res.items || []); })
+      .catch(() => {
+        if (!dead) setTaskNote("فهرست تسک‌ها بار نشد. ساعت را می‌توانید بدون تسک ثبت کنید.");
+      });
+    return () => { dead = true; };
+  }, [open, type]);
 
   if (!open) return null;
 
@@ -270,6 +332,25 @@ export function AttLeaveModal({
       payload.start_time = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
       payload.end_date = start;
     }
+    if (type === "remote") {
+      const span = eachIsoDay(start, end || start);
+      if (span.length > 31) {
+        toast("بازه دورکاری حداکثر ۳۱ روز است", "error");
+        return;
+      }
+      const days = [];
+      for (const date of span) {
+        const draft = dayDrafts[date] || { hours: "", taskIds: [] };
+        const minutes = hoursToMinutes(draft.hours);
+        if (minutes == null) {
+          toast(`ساعت دورکاری ${faDateShort(date)} را وارد کنید، مثلاً ۴`, "error");
+          return;
+        }
+        days.push({ date, minutes, task_ids: draft.taskIds });
+      }
+      payload.days = days;
+      payload.end_date = end || start;
+    }
     try {
       await api.leave(payload);
       toast(type === "remote" ? "درخواست دورکاری ثبت شد — منتظر تأیید مدیر" : "درخواست مرخصی ثبت شد — منتظر تأیید مدیر");
@@ -287,9 +368,37 @@ export function AttLeaveModal({
     { id: "remote", label: "دورکاری", icon: "home" },
   ] as const;
 
+  const remoteSpan = type === "remote" && start ? eachIsoDay(start, end || start) : [];
+  const query = taskQuery.trim();
+  const shownTasks = boardTasks.filter((task) => {
+    if (task.status !== taskTab) return false;
+    if (!query) return true;
+    const title = (task.title || "").toLowerCase();
+    const needle = query.toLowerCase();
+    return title.includes(needle) || enNum(title).includes(enNum(needle));
+  });
+  const visibleTasks = shownTasks.slice(0, 40);
+  const severalBoards = new Set(visibleTasks.map((task) => task.board_id)).size > 1;
+
+  const patchDay = (date: string, patch: Partial<{ hours: string; taskIds: number[] }>) => {
+    setDayDrafts((prev) => {
+      const cur = prev[date] || { hours: "", taskIds: [] };
+      return { ...prev, [date]: { ...cur, ...patch } };
+    });
+  };
+  const toggleTask = (date: string, id: number) => {
+    setDayDrafts((prev) => {
+      const cur = prev[date] || { hours: "", taskIds: [] };
+      const taskIds = cur.taskIds.includes(id)
+        ? cur.taskIds.filter((item) => item !== id)
+        : [...cur.taskIds, id];
+      return { ...prev, [date]: { ...cur, taskIds } };
+    });
+  };
+
   return (
     <div className="modal-veil" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal glass-strong modal-sm" role="dialog" aria-modal="true">
+      <div className={`modal glass-strong ${type === "remote" ? "modal-remote" : "modal-sm"}`} role="dialog" aria-modal="true">
         <div className="modal-head">
           <h3>درخواست مرخصی و دورکاری</h3>
           <button className="icon-btn" onClick={onClose} aria-label="بستن">
@@ -297,7 +406,7 @@ export function AttLeaveModal({
           </button>
         </div>
         <div className="modal-body">
-          <div className="seg-tabs">
+          <div className="seg-tabs seg-flush">
             {TYPES.map((t) => (
               <button
                 key={t.id}
@@ -348,6 +457,122 @@ export function AttLeaveModal({
                 <option value={180}>۳ ساعت</option>
                 <option value={240}>۴ ساعت</option>
               </select>
+            </div>
+          )}
+          {type === "remote" && (
+            <div className="remote-plan">
+              <p className="field-label">ساعت دورکاری هر روز</p>
+              <p className="modal-hint">
+                ساعت اجباری است و به خالص حضور اضافه نمی‌شود. وصل کردن تسک اختیاری است.
+              </p>
+              {remoteSpan.map((date) => {
+                const draft = dayDrafts[date] || { hours: "", taskIds: [] };
+                const picked = boardTasks.filter((task) => draft.taskIds.includes(task.id));
+                const open = openDay === date;
+                return (
+                  <div key={date} className={`remote-day ${open ? "open" : ""}`}>
+                    <div className="remote-day-head">
+                      <span className="remote-day-name">{faDateFull(date)}</span>
+                      <label className="remote-hour">
+                        <input
+                          className="input"
+                          dir="ltr"
+                          inputMode="decimal"
+                          enterKeyHint="done"
+                          autoComplete="off"
+                          placeholder="۴"
+                          aria-label={`ساعت دورکاری ${faDateShort(date)}`}
+                          value={faNum(draft.hours)}
+                          onChange={(e) => patchDay(date, { hours: enNum(e.target.value) })}
+                        />
+                        <span>ساعت</span>
+                      </label>
+                      <button
+                        type="button"
+                        className={`btn btn-glass btn-sm remote-task-toggle ${open ? "on" : ""}`}
+                        aria-expanded={open}
+                        onClick={() => {
+                          setOpenDay(open ? null : date);
+                          setTaskQuery("");
+                        }}
+                      >
+                        {draft.taskIds.length ? `${faNum(draft.taskIds.length)} تسک` : "انتخاب تسک"}
+                      </button>
+                    </div>
+                    {picked.length > 0 && (
+                      <div className="remote-chips">
+                        {picked.map((task) => (
+                          <button
+                            key={task.id}
+                            type="button"
+                            className="remote-chip"
+                            onClick={() => toggleTask(date, task.id)}
+                          >
+                            {task.title}
+                            <Icon name="x" size={12} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {open && (
+                      <div className="remote-picker">
+                        <div className="seg-tabs seg-inset" role="tablist">
+                          {TASK_TABS.map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={taskTab === tab.id}
+                              className={`seg-tab ${taskTab === tab.id ? "active" : ""}`}
+                              onClick={() => setTaskTab(tab.id)}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+                        <label className="remote-search">
+                          <Icon name="search" size={15} />
+                          <input
+                            className="input"
+                            placeholder="جستجوی تسک"
+                            value={taskQuery}
+                            onChange={(e) => setTaskQuery(e.target.value)}
+                          />
+                        </label>
+                        {taskNote && <p className="modal-hint">{taskNote}</p>}
+                        <div className="remote-task-list">
+                          {visibleTasks.map((task) => {
+                            const on = draft.taskIds.includes(task.id);
+                            return (
+                              <button
+                                key={task.id}
+                                type="button"
+                                className={`remote-task ${on ? "on" : ""}`}
+                                aria-pressed={on}
+                                onClick={() => toggleTask(date, task.id)}
+                              >
+                                <i className="remote-tick" aria-hidden="true">
+                                  {on ? <Icon name="check" size={12} /> : null}
+                                </i>
+                                <span className="remote-task-title">{task.title}</span>
+                                {severalBoards && task.board_title && <small>{task.board_title}</small>}
+                              </button>
+                            );
+                          })}
+                          {!visibleTasks.length && (
+                            <p className="pane-empty">
+                              {query ? "تسکی با این عبارت پیدا نشد" : `در «${STATUS_FA[taskTab]}» تسکی نیست`}
+                            </p>
+                          )}
+                        </div>
+                        {shownTasks.length > visibleTasks.length && (
+                          <p className="modal-hint">برای دیدن بقیه، جستجو را محدودتر کنید.</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
           <label className="field">
@@ -567,12 +792,13 @@ function dayTone(d: AttMonthDay): string {
 }
 
 export function AttMonthModal({
-  open, month, onClose, onShift,
+  open, month, onClose, onShift, title,
 }: {
   open: boolean;
   month: AttMonth | null | undefined;
   onClose: () => void;
   onShift: (dir: number) => void;
+  title?: string;
 }) {
   const [picked, setPicked] = useState<string | null>(null);
   useEffect(() => {
@@ -594,7 +820,7 @@ export function AttMonthModal({
           <button type="button" className="icon-btn" aria-label="ماه قبل" onClick={() => onShift(-1)}>
             <Icon name="chevron-right" size={16} />
           </button>
-          <h3>جزئیات {month.label || "ماه"}</h3>
+          <h3>{title || `جزئیات ${month.label || "ماه"}`}</h3>
           <button type="button" className="icon-btn" aria-label="ماه بعد" onClick={() => onShift(1)}>
             <Icon name="chevron-left" size={16} />
           </button>

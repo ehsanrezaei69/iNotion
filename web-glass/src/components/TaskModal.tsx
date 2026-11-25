@@ -5,21 +5,38 @@ import { useApp } from "../store";
 import { Icon } from "./Icon";
 import { JalaliDateInput } from "./JalaliDateInput";
 import {
-  enNum, faDateTime, faNum, fmtMinutesFa, PRIORITY_FA, RECURRENCE_FA, STATUS_FA,
+  enNum, faDateFull, faDateTime, faNum, fmtMinutesFa, LEAVE_STATUS_FA, PRIORITY_FA, RECURRENCE_FA, STATUS_FA,
   toDatetimeLocalValue,
 } from "../utils/fa";
 import type {
-  ActivityItem, Attachment, Comment, Priority, Recurrence, Subtask,
-  TaskStatus, TimeLog, TimeLogSummary, UserSearchResult,
+  ActivityItem, Attachment, BoardColumn, Comment, Priority, Recurrence, Subtask,
+  TaskRemoteDay, TaskStatus, TimeLog, TimeLogSummary, UserSearchResult,
 } from "../types";
 
 type Tab = "details" | "subtasks" | "comments" | "activity" | "time";
 
+const ACTION_FA: Record<string, string> = {
+  created: "ایجاد شد",
+  updated: "ویرایش شد",
+  status: "تغییر وضعیت",
+  commented: "گفتگو",
+  logged_time: "ثبت زمان",
+};
+
+function activityDetail(detail?: string | null): string {
+  if (!detail) return "";
+  return detail
+    .replaceAll("doing", STATUS_FA.doing)
+    .replaceAll("todo", STATUS_FA.todo)
+    .replaceAll("done", STATUS_FA.done);
+}
+
 export function TaskModal() {
-  const { taskModal, closeTaskModal, currentBoardId, tasks, toast, refresh, loadStats, loadInbox } =
+  const { taskModal, closeTaskModal, currentBoardId, tasks, toast, refresh, loadStats, loadInbox, columns: boardColumns } =
     useApp();
   const isNew = taskModal?.mode === "new";
   const boardId = taskModal?.boardId || currentBoardId;
+  const [columns, setColumns] = useState<BoardColumn[]>(boardColumns);
 
   const [tab, setTab] = useState<Tab>("details");
   const [title, setTitle] = useState("");
@@ -51,6 +68,7 @@ export function TaskModal() {
   const [logMin, setLogMin] = useState("");
   const [logNote, setLogNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [remoteDays, setRemoteDays] = useState<TaskRemoteDay[]>([]);
 
   const taskId = taskModal?.taskId;
 
@@ -79,6 +97,20 @@ export function TaskModal() {
       setActivity(await api.activity(boardId, taskId));
     } catch { /* silent */ }
   }, [boardId, taskId]);
+  useEffect(() => {
+    if (!boardId || Number(boardId) === Number(currentBoardId)) {
+      setColumns(boardColumns);
+      return;
+    }
+    let live = true;
+    api.boardColumns(boardId).then((list) => {
+      if (live && list.length) setColumns(list);
+    }).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [boardId, currentBoardId, boardColumns]);
+
   const loadTime = useCallback(async () => {
     if (!boardId || !taskId) return;
     try {
@@ -98,7 +130,7 @@ export function TaskModal() {
       setAssigneeId(""); setAssigneeLabel("");
       setAssignedBy(""); setAssignedByName("");
       setSubtasks([]); setAttachments([]); setComments([]); setActivity([]);
-      setTimeLogs([]); setTimeSummary(null);
+      setTimeLogs([]); setTimeSummary(null); setRemoteDays([]);
       return;
     }
     if (!boardId || !taskId) return;
@@ -116,6 +148,7 @@ export function TaskModal() {
         setReminderAt(toDatetimeLocalValue(t.reminder_at));
         setAssignedBy((t.assigned_by || "").trim());
         setAssignedByName((t.assigned_by_name || "").trim());
+        setRemoteDays(t.remote_days || []);
         const id = (t.assignee_email || "").trim();
         if (id) {
           try {
@@ -358,10 +391,13 @@ export function TaskModal() {
               <div className="form-grid">
                 <label className="field">
                   <span className="field-label">وضعیت</span>
-                  <select className="input select" value={status} onChange={(e) => setStatus(e.target.value as TaskStatus)}>
-                    <option value="todo">{STATUS_FA.todo}</option>
-                    <option value="doing">{STATUS_FA.doing}</option>
-                    <option value="done">{STATUS_FA.done}</option>
+                  <select className="input select" value={status} onChange={(e) => setStatus(e.target.value)}>
+                    {columns.map((col) => (
+                      <option key={col.key} value={col.key}>{col.title}</option>
+                    ))}
+                    {!columns.some((col) => col.key === status) && (
+                      <option value={status}>{STATUS_FA[status] || status}</option>
+                    )}
                   </select>
                 </label>
                 <label className="field">
@@ -456,6 +492,21 @@ export function TaskModal() {
                   )}
                 </div>
               </label>
+              )}
+
+              {!isNew && remoteDays.length > 0 && (
+                <div className="task-remote">
+                  <span className="field-label">دورکاری</span>
+                  {remoteDays.map((day) => (
+                    <div key={`${day.leave_id}-${day.date}`} className="task-remote-row">
+                      <div className="remote-review-top">
+                        <b>{faDateFull(day.date)}</b>
+                        <span>{fmtMinutesFa(day.minutes)}</span>
+                      </div>
+                      <span className={`chip leave-${day.status}`}>{LEAVE_STATUS_FA[day.status] || day.status}</span>
+                    </div>
+                  ))}
+                </div>
               )}
 
               <label className="field">
@@ -651,12 +702,12 @@ export function TaskModal() {
               {activity.length === 0 && <p className="pane-empty">فعالیتی ثبت نشده است</p>}
               <div className="timeline">
                 {activity.map((a) => (
-                  <div key={a.id} className="timeline-item">
+                  <div key={a.id} className={`timeline-item ${a.action === "status" ? "is-status" : ""}`}>
                     <span className="timeline-dot" />
                     <div>
-                      <b>{a.action}</b>
-                      {a.detail && <span className="timeline-detail">{a.detail}</span>}
-                      <span className="timeline-date">{faDateTime(a.created_at)}</span>
+                      <b>{ACTION_FA[a.action] || a.action}</b>
+                      {a.detail && <span className="timeline-detail">{activityDetail(a.detail)}</span>}
+                      <time className="timeline-date" dateTime={a.created_at}>{faDateTime(a.created_at)}</time>
                     </div>
                   </div>
                 ))}

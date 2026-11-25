@@ -1,8 +1,8 @@
 /** لایه دسترسی به API بک‌اند آینوشن */
 import type {
-  AgentMessage, AiProvider, AttAdminDay, AttAdminMonth, Attachment, AttendanceMe,
-  AuthMethods, Board, BoardMember, Comment, ActivityItem, DailyStats, Filters,
-  InboxData, MeResponse, Priority, Recurrence, Subtask, Tag, Task, TaskStatus,
+  AgentMessage, AiProvider, AttAdminDay, AttAdminMonth, AttMonth, Attachment, AttendanceMe, BoardColumn,
+  AuthMethods, Board, BoardMember, Comment, ActivityItem, DailyStats, DashboardTask, Filters,
+  InboxData, LateRuleDay, LateRulePerson, MeResponse, Priority, Recurrence, Subtask, Tag, Task, TaskStatus,
   TimeLog, TimeLogSummary, UserSearchResult, UserSettings,
 } from "./types";
 
@@ -83,8 +83,15 @@ export const api = {
     req<Task>(`/api/task-boards/${boardId}/tasks/${taskId}`, "PATCH", payload),
   deleteTask: (boardId: number, taskId: number) =>
     req<{ ok: boolean }>(`/api/task-boards/${boardId}/tasks/${taskId}`, "DELETE"),
-  saveLayout: (boardId: number, layout: { todo: number[]; doing: number[]; done: number[] }) =>
+  saveLayout: (boardId: number, layout: { columns: Record<string, number[]> }) =>
     req(`/api/task-boards/${boardId}/layout`, "PUT", layout),
+  boardColumns: (boardId: number) => req<BoardColumn[]>(`/api/task-boards/${boardId}/columns`),
+  addBoardColumn: (boardId: number, title: string) =>
+    req<BoardColumn>(`/api/task-boards/${boardId}/columns`, "POST", { title }),
+  renameBoardColumn: (boardId: number, key: string, title: string) =>
+    req<BoardColumn>(`/api/task-boards/${boardId}/columns/${encodeURIComponent(key)}`, "PATCH", { title }),
+  deleteBoardColumn: (boardId: number, key: string) =>
+    req<{ ok: boolean }>(`/api/task-boards/${boardId}/columns/${encodeURIComponent(key)}`, "DELETE"),
   boardTags: (boardId: number) => req<Tag[]>(`/api/task-boards/${boardId}/tags`),
 
   filterTasks: (filters: Filters, boardId?: number | null) => {
@@ -163,6 +170,7 @@ export const api = {
     req("/api/attendance/overtime", "POST", { minutes, reason, source: "live" }),
   deleteDeduct: (id: number) => req(`/api/attendance/deduct/${id}`, "DELETE"),
   leave: (payload: Record<string, unknown>) => req("/api/attendance/leave", "POST", payload),
+  myBoardTasks: () => req<{ items: DashboardTask[] }>("/api/attendance/my-tasks"),
   leaveStatus: (id: number, status: string) =>
     req(`/api/attendance/leave/${id}/status`, "POST", { status }),
   cancelLeave: (id: number) => req(`/api/attendance/leave/${id}/cancel`, "POST", {}),
@@ -175,6 +183,33 @@ export const api = {
   adminDay: (date: string) =>
     req<AttAdminDay>(`/api/attendance/admin/day?date=${encodeURIComponent(date)}`),
   adminMonth: () => req<AttAdminMonth>("/api/attendance/admin/month"),
+  lateRules: () => req<{ people: LateRulePerson[] }>("/api/attendance/admin/late-rules"),
+  saveLateRules: (
+    user: string,
+    days: { weekday: number; enabled: boolean; grace: string; exit_time: string | null }[],
+  ) =>
+    req<{ ok: boolean; name?: string; days: LateRuleDay[] }>("/api/attendance/admin/late-rules", "PUT", {
+      user,
+      days,
+    }),
+  adminStaffHome: (user: string, jy?: number, jm?: number) => {
+    const q = new URLSearchParams({ user });
+    if (jy && jm) {
+      q.set("jy", String(jy));
+      q.set("jm", String(jm));
+    }
+    return req<AttendanceMe>(`/api/attendance/admin/staff-home?${q}`);
+  },
+  adminStaffMonth: (user: string, year?: number, month?: number, date?: string) => {
+    const q = new URLSearchParams({ user });
+    if (year && month) {
+      q.set("year", String(year));
+      q.set("month", String(month));
+    } else if (date) {
+      q.set("date", date);
+    }
+    return req<AttMonth>(`/api/attendance/admin/staff-month?${q}`);
+  },
 
   /* ── دستیار ── */
   agentHistory: (boardId?: number | null) =>

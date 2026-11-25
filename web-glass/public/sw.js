@@ -1,5 +1,5 @@
 /* آینوشن Service Worker — نسخه گلس ۲ */
-const CACHE_NAME = "inotion-glass-v12";
+const CACHE_NAME = "inotion-glass-v14";
 const STATIC_ASSETS = ["/manifest.json", "/static/icon-geom-192.png", "/static/icon-geom-512.png"];
 
 self.addEventListener("install", (e) => {

@@ -53,6 +53,25 @@ def test_parent_task_reports_subtask_count(tmp_path: Path) -> None:
         r.close()
 
 
+def test_status_change_is_written_in_history(tmp_path: Path) -> None:
+    db = tmp_path / "status-history.db"
+    r = Repository(db)
+    try:
+        tid = r.add_task("گزارش")
+        assert r.update_task(tid, status="done", actor_email="user@example.com")
+        logged = [row for row in r.list_activity(tid) if row["action"] == "status"]
+        assert logged[-1]["detail"] == "از «باید انجام شود» به «انجام شده»"
+        assert str(logged[-1]["created_at"]).endswith("Z")
+        r.apply_board({"todo": [], "doing": [tid], "done": []}, actor_email="user@example.com")
+        again = [row for row in r.list_activity(tid) if row["action"] == "status"]
+        assert again[-1]["detail"] == "از «انجام شده» به «در حال انجام»"
+        before = len(again)
+        r.apply_board({"todo": [], "doing": [tid], "done": []}, actor_email="user@example.com")
+        assert len([row for row in r.list_activity(tid) if row["action"] == "status"]) == before
+    finally:
+        r.close()
+
+
 def test_apply_board_reorders(tmp_path: Path) -> None:
     db = tmp_path / "board.db"
     r = Repository(db)
@@ -155,3 +174,38 @@ def test_assigned_copy_keeps_status_apart(tmp_path: Path) -> None:
     finally:
         other.close()
         owner.close()
+
+
+def test_board_columns_are_per_board_and_keep_tasks(tmp_path: Path) -> None:
+    db = tmp_path / "cols.db"
+    r = Repository(db)
+    try:
+        first = r.create_kanban_board("الف")
+        second = r.create_kanban_board("ب")
+        r.rename_board_column(first, "todo", "صف بررسی")
+        added = r.add_board_column(first, "منتظر")
+        assert added["key"].startswith("c")
+        assert [c["title"] for c in r.list_board_columns(first)] == [
+            "صف بررسی", "در حال انجام", "منتظر", "انجام شده",
+        ]
+        assert [c["title"] for c in r.list_board_columns(second)] == [
+            "باید انجام شود", "در حال انجام", "انجام شده",
+        ]
+        tid = r.add_task("نمونه", status="todo", board_id=first)
+        assert r.get_task(tid)["status"] == "todo"
+        try:
+            r.delete_board_column(first, "todo")
+            raise AssertionError("column with tasks should stay")
+        except ValueError as exc:
+            assert "تسک" in str(exc)
+        try:
+            r.delete_board_column(first, "done")
+            raise AssertionError("done column should stay")
+        except ValueError as exc:
+            assert "پایان" in str(exc)
+        r.delete_board_column(first, added["key"])
+        assert added["key"] not in {c["key"] for c in r.list_board_columns(first)}
+        moved = r.add_task("دوم", status=added["key"], board_id=first)
+        assert r.get_task(moved)["status"] == "todo"
+    finally:
+        r.close()

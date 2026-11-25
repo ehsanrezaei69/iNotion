@@ -35,7 +35,11 @@ export function Sidebar() {
     setAgentOpen, setSettingsOpen, me, toast, refreshBoards,
   } = useApp();
 
+  const ownedCount = boards.filter((b) => !(b.is_owner === 0 || b.is_owner === false)).length;
+  const lastBoard = ownedCount <= 1;
+
   const deleteBoard = async () => {
+    if (lastBoard) return;
     const b = boards.find((x) => Number(x.id) === Number(currentBoardId));
     if (!b) {
       toast("بردی انتخاب نشده است", "error");
@@ -128,7 +132,13 @@ export function Sidebar() {
             <Icon name="share" size={14} />
             اشتراک
           </button>
-          <button className="mini-btn danger" onClick={deleteBoard} title="حذف برد فعلی">
+          <button
+            type="button"
+            className="mini-btn danger"
+            onClick={deleteBoard}
+            disabled={lastBoard}
+            title={lastBoard ? "آخرین برد را نمی‌توان حذف کرد" : "حذف برد فعلی"}
+          >
             <Icon name="trash" size={14} />
             حذف برد
           </button>

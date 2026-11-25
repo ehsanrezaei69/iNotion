@@ -6,7 +6,7 @@ import { JalaliDateInput } from "./JalaliDateInput";
 import { faDateShort, faNum, PRIORITY_FA, STATUS_FA } from "../utils/fa";
 
 export function FilterBar() {
-  const { filters, setFilters, clearFilters, tags } = useApp();
+  const { filters, setFilters, clearFilters, tags, columns } = useApp();
   const [open, setOpen] = useState(false);
   const [box, setBox] = useState(false);
   const [q, setQ] = useState(filters.q);
@@ -101,9 +101,9 @@ export function FilterBar() {
                 aria-label="وضعیت"
               >
                 <option value="">همه وضعیت‌ها</option>
-                <option value="todo">{STATUS_FA.todo}</option>
-                <option value="doing">{STATUS_FA.doing}</option>
-                <option value="done">{STATUS_FA.done}</option>
+                {columns.map((col) => (
+                  <option key={col.key} value={col.key}>{col.title}</option>
+                ))}
               </select>
             </label>
             <label className="filter-field">
@@ -167,7 +167,7 @@ export function FilterBar() {
       {!open && activeCount > 0 && (
         <div className="filter-chips">
           {filters.q && chip(`جستجو: ${filters.q}`, "q")}
-          {filters.status && chip(STATUS_FA[filters.status] || filters.status, "status")}
+          {filters.status && chip(columns.find((col) => col.key === filters.status)?.title || STATUS_FA[filters.status] || filters.status, "status")}
           {filters.priority && chip(PRIORITY_FA[filters.priority] || filters.priority, "priority")}
           {filters.tag && chip(filters.tag, "tag")}
           {filters.due_after && chip(`از ${faDateShort(filters.due_after)}`, "due_after")}
