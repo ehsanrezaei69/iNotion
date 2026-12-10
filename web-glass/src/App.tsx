@@ -16,6 +16,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { QuickAddFab } from "./components/QuickAddFab";
 import { BottomNav, MobileBoardSheet } from "./components/BottomNav";
 import { Toasts } from "./components/Toasts";
+import { BootError, NetBanner } from "./components/NetBanner";
 
 function Aurora() {
   const { bg } = useApp();
@@ -105,6 +106,7 @@ function Shell() {
       <Toasts />
       {/* دکمه شناور دستیار در موبایل وقتی بسته است */}
       <AgentFab />
+      <NetBanner />
     </div>
   );
 }
@@ -122,7 +124,7 @@ function AgentFab() {
 }
 
 export default function App() {
-  const { booted, loggedIn } = useApp();
+  const { booted, loggedIn, bootError } = useApp();
   if (!booted) {
     return (
       <div className="boot">
@@ -137,8 +139,9 @@ export default function App() {
     return (
       <>
         <Aurora />
-        <AuthGate />
+        {bootError ? <BootError /> : <AuthGate />}
         <Toasts />
+        <NetBanner />
       </>
     );
   }

@@ -22,7 +22,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
 export function Header() {
   const {
     view, inbox, openTask, openNewTask, setMobileBoardsOpen, boards,
-    currentBoardId, setSettingsOpen, setPaletteOpen,
+    currentBoardId, setSettingsOpen, setPaletteOpen, readOnly,
   } = useApp();
   const [ddOpen, setDdOpen] = useState(false);
   const [ddPos, setDdPos] = useState({ top: 64, left: 12 });
@@ -171,7 +171,12 @@ export function Header() {
           )}
         </div>
 
-        <button className="btn btn-primary btn-add" onClick={openNewTask}>
+        <button
+          className="btn btn-primary btn-add"
+          onClick={openNewTask}
+          disabled={readOnly}
+          title={readOnly ? "دسترسی شما به این برد فقط مشاهده است" : undefined}
+        >
           <Icon name="plus" size={16} />
           <span className="desktop-only">تسک جدید</span>
         </button>

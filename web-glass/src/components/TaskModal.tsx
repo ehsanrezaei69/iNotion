@@ -1,6 +1,6 @@
 /** مودال تسک — جزئیات کامل: زیرتسک، پیوست، گفتگو، تاریخچه، زمان */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, uploadAttachment } from "../api";
+import { api, attachmentDownloadUrl, uploadAttachment } from "../api";
 import { useApp } from "../store";
 import { Icon } from "./Icon";
 import { JalaliDateInput } from "./JalaliDateInput";
@@ -32,10 +32,14 @@ function activityDetail(detail?: string | null): string {
 }
 
 export function TaskModal() {
-  const { taskModal, closeTaskModal, currentBoardId, tasks, toast, refresh, loadStats, loadInbox, columns: boardColumns } =
-    useApp();
+  const {
+    taskModal, closeTaskModal, currentBoardId, tasks, toast, refresh, loadStats, loadInbox,
+    columns: boardColumns, canEditBoard,
+  } = useApp();
   const isNew = taskModal?.mode === "new";
   const boardId = taskModal?.boardId || currentBoardId;
+  /* نقش viewer روی برد این تسک: سرور هر نوشتن را با 403 رد می‌کند */
+  const readOnly = !canEditBoard(boardId);
   const [columns, setColumns] = useState<BoardColumn[]>(boardColumns);
 
   const [tab, setTab] = useState<Tab>("details");
@@ -153,7 +157,7 @@ export function TaskModal() {
         if (id) {
           try {
             const users = await api.searchUsers(id, 20);
-            const match = users.find((u) => (u.identity || u.email || u.phone) === id);
+            const match = users.find((u) => (u.identity || "").toLowerCase() === id.toLowerCase());
             setAssigneeId(id);
             setAssigneeLabel(match?.name ? `${match.name} · ${id}` : id);
           } catch {
@@ -189,7 +193,7 @@ export function TaskModal() {
   };
 
   const pickUser = (u: UserSearchResult) => {
-    const identity = u.identity || u.email || u.phone || "";
+    const identity = u.identity || "";
     if (!(u.name || "").trim()) {
       toast("این کاربر نام ندارد؛ اول برایش نام تعریف کنید", "error");
       return;
@@ -286,19 +290,24 @@ export function TaskModal() {
       setNewSub("");
       void loadSub();
       void refresh();
-    } catch { toast("زیرتسک ساخته نشد", "error"); }
+    } catch (e) { toast(e instanceof Error ? e.message : "زیرتسک ساخته نشد", "error"); }
+  };
+
+  /* خطای نوشتن (مثلاً 403 برای بینندهٔ برد) نمایش داده شود، نه بی‌صدا */
+  const failToast = (fallback: string) => (e: unknown) => {
+    toast(e instanceof Error ? e.message : fallback, "error");
   };
 
   const toggleSub = async (id: number, done: boolean) => {
     if (!boardId) return;
-    await api.patchTask(boardId, id, { status: done ? "done" : "todo" }).catch(() => {});
+    await api.patchTask(boardId, id, { status: done ? "done" : "todo" }).catch(failToast("ثبت نشد"));
     void loadSub();
     void refresh();
   };
 
   const deleteSub = async (id: number) => {
     if (!boardId) return;
-    await api.deleteTask(boardId, id).catch(() => {});
+    await api.deleteTask(boardId, id).catch(failToast("حذف نشد"));
     void loadSub();
     void refresh();
   };
@@ -353,7 +362,10 @@ export function TaskModal() {
     <div className="modal-veil" onClick={(e) => e.target === e.currentTarget && closeTaskModal()}>
       <div className="modal glass-strong task-modal" role="dialog" aria-modal="true">
         <div className="modal-head">
-          <h3>{isNew ? "تسک جدید" : "ویرایش تسک"}</h3>
+          <h3>
+            {isNew ? "تسک جدید" : readOnly ? "جزئیات تسک" : "ویرایش تسک"}
+            {readOnly && <span className="ro-badge">فقط مشاهده</span>}
+          </h3>
           <button className="icon-btn" onClick={closeTaskModal} aria-label="بستن">
             <Icon name="x" size={17} />
           </button>
@@ -379,6 +391,8 @@ export function TaskModal() {
         <div className="modal-body">
           {(isNew || tab === "details") && (
             <div className="form">
+              {/* بینندهٔ برد: همهٔ کنترل‌ها غیرفعال (لینک‌های دانلود پیوست فعال می‌مانند) */}
+              <fieldset className="ro-fieldset" disabled={readOnly}>
               <input
                 className="input input-title"
                 type="text"
@@ -461,7 +475,7 @@ export function TaskModal() {
                       )}
                       {suggest.map((u, i) => (
                         <button
-                          key={(u.identity || u.email || u.phone || "") + i}
+                          key={(u.identity || "") + i}
                           type="button"
                           className={`suggest-item ${i === suggestIdx ? "active" : ""}`}
                           onMouseDown={(e) => {
@@ -472,7 +486,7 @@ export function TaskModal() {
                           <span className="avatar xs">{(u.name || "؟").charAt(0)}</span>
                           <span className="suggest-name">{u.name || "بدون نام"}</span>
                           <span className="suggest-meta" dir="ltr">
-                            {u.identity || u.email || u.phone}
+                            {u.identity}
                           </span>
                         </button>
                       ))}
@@ -590,28 +604,50 @@ export function TaskModal() {
                       {attachments.map((a) => (
                         <div key={a.id} className="att-item">
                           <Icon name="paperclip" size={14} />
-                          <span className="att-name">{a.filename}</span>
-                          <button
-                            className="icon-btn sm danger"
-                            onClick={async () => {
-                              await api.deleteAttachment(a.id).catch(() => {});
-                              void loadAtt();
-                            }}
-                            aria-label="حذف پیوست"
+                          <a
+                            className="att-name att-link"
+                            href={attachmentDownloadUrl(a)}
+                            download={a.filename}
+                            title={`دانلود ${a.filename}`}
                           >
-                            <Icon name="trash" size={13} />
-                          </button>
+                            {a.filename}
+                          </a>
+                          <a
+                            className="icon-btn sm"
+                            href={attachmentDownloadUrl(a)}
+                            download={a.filename}
+                            aria-label={`دانلود ${a.filename}`}
+                            title="دانلود"
+                          >
+                            <Icon name="download" size={13} />
+                          </a>
+                          {!readOnly && (
+                            <button
+                              className="icon-btn sm danger"
+                              onClick={async () => {
+                                await api.deleteAttachment(a.id).catch(failToast("پیوست حذف نشد"));
+                                void loadAtt();
+                              }}
+                              aria-label="حذف پیوست"
+                            >
+                              <Icon name="trash" size={13} />
+                            </button>
+                          )}
                         </div>
                       ))}
-                      <label className="att-add">
-                        <Icon name="plus" size={14} />
-                        افزودن فایل
-                        <input type="file" hidden onChange={(e) => { void onUpload(e.target.files?.[0]); e.target.value = ""; }} />
-                      </label>
+                      {attachments.length === 0 && readOnly && <p className="pane-empty">پیوستی نیست</p>}
+                      {!readOnly && (
+                        <label className="att-add">
+                          <Icon name="plus" size={14} />
+                          افزودن فایل
+                          <input type="file" hidden onChange={(e) => { void onUpload(e.target.files?.[0]); e.target.value = ""; }} />
+                        </label>
+                      )}
                     </div>
                   </div>
                 </>
               )}
+              </fieldset>
             </div>
           )}
 
@@ -624,6 +660,7 @@ export function TaskModal() {
                       type="button"
                       className={`check ${s.status === "done" ? "on" : ""}`}
                       onClick={() => toggleSub(s.id, s.status !== "done")}
+                      disabled={readOnly}
                       aria-label="تغییر وضعیت"
                     >
                       <span className="check-mark" aria-hidden="true">
@@ -633,13 +670,16 @@ export function TaskModal() {
                       </span>
                     </button>
                     <span className="sub-title">{s.title}</span>
-                    <button className="icon-btn sm danger" onClick={() => deleteSub(s.id)} aria-label="حذف">
-                      <Icon name="trash" size={13} />
-                    </button>
+                    {!readOnly && (
+                      <button className="icon-btn sm danger" onClick={() => deleteSub(s.id)} aria-label="حذف">
+                        <Icon name="trash" size={13} />
+                      </button>
+                    )}
                   </div>
                 ))}
                 {subtasks.length === 0 && <p className="pane-empty">زیرتسکی نیست</p>}
               </div>
+              {!readOnly && (
               <div className="inline-add">
                 <input
                   className="input"
@@ -652,6 +692,7 @@ export function TaskModal() {
                   <Icon name="plus" size={14} />
                 </button>
               </div>
+              )}
             </div>
           )}
 
@@ -668,20 +709,23 @@ export function TaskModal() {
                       </div>
                       <p>{c.body}</p>
                     </div>
-                    <button
-                      className="icon-btn sm danger"
-                      onClick={async () => {
-                        await api.deleteComment(c.id).catch(() => {});
-                        void loadComments();
-                      }}
-                      aria-label="حذف نظر"
-                    >
-                      <Icon name="trash" size={13} />
-                    </button>
+                    {!readOnly && (
+                      <button
+                        className="icon-btn sm danger"
+                        onClick={async () => {
+                          await api.deleteComment(c.id).catch(failToast("نظر حذف نشد"));
+                          void loadComments();
+                        }}
+                        aria-label="حذف نظر"
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    )}
                   </div>
                 ))}
                 {comments.length === 0 && <p className="pane-empty">هنوز گفتگویی نیست</p>}
               </div>
+              {!readOnly && (
               <div className="inline-add">
                 <input
                   className="input"
@@ -694,6 +738,7 @@ export function TaskModal() {
                   <Icon name="send" size={14} />
                 </button>
               </div>
+              )}
             </div>
           )}
 
@@ -751,6 +796,7 @@ export function TaskModal() {
                 ))}
                 {timeLogs.length === 0 && <p className="pane-empty">زمانی ثبت نشده است</p>}
               </div>
+              {!readOnly && (
               <div className="inline-add">
                 <input
                   className="input time-min"
@@ -768,22 +814,25 @@ export function TaskModal() {
                 />
                 <button className="btn btn-glass btn-sm" onClick={addLog}>ثبت</button>
               </div>
+              )}
             </div>
           )}
         </div>
 
         <div className="modal-foot">
-          <button className="btn btn-primary" onClick={save} disabled={busy}>
-            <Icon name="check" size={16} />
-            {isNew ? "ساخت تسک" : "ذخیره تغییرات"}
-          </button>
-          {!isNew && (
+          {!readOnly && (
+            <button className="btn btn-primary" onClick={save} disabled={busy}>
+              <Icon name="check" size={16} />
+              {isNew ? "ساخت تسک" : "ذخیره تغییرات"}
+            </button>
+          )}
+          {!isNew && !readOnly && (
             <button className="btn btn-danger-ghost" onClick={remove}>
               <Icon name="trash" size={15} />
               حذف
             </button>
           )}
-          <button className="btn btn-ghost" onClick={closeTaskModal}>انصراف</button>
+          <button className="btn btn-ghost" onClick={closeTaskModal}>{readOnly ? "بستن" : "انصراف"}</button>
         </div>
       </div>
     </div>

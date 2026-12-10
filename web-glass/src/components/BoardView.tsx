@@ -42,7 +42,7 @@ function columnDot(col: BoardColumn, index: number): string {
 }
 
 function KanbanColumn({
-  id, title, dot, items, mobileTab, onOpen,
+  id, title, dot, items, mobileTab, onOpen, readOnly,
 }: {
   id: TaskStatus;
   title: string;
@@ -50,6 +50,7 @@ function KanbanColumn({
   items: Task[];
   mobileTab: TaskStatus;
   onOpen: (t: Task) => void;
+  readOnly: boolean;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: `col-${id}` });
   return (
@@ -68,7 +69,7 @@ function KanbanColumn({
         <SortableContext items={items.map((t) => t.id)} strategy={verticalListSortingStrategy}>
           <div className="kcol-cards" data-status={id}>
             {items.map((t) => (
-              <KanbanCard key={t.id} task={t} onOpen={() => onOpen(t)} />
+              <KanbanCard key={t.id} task={t} onOpen={() => onOpen(t)} dragDisabled={readOnly} />
             ))}
             {items.length === 0 && <div className="kcol-empty">تسکی اینجا نیست</div>}
           </div>
@@ -81,7 +82,7 @@ function KanbanColumn({
 export function BoardView() {
   const {
     tasks, setTasks, currentBoardId, filters, toast, openTask, stats, me,
-    attCache, setAttCache, setView, kanbanTab, setKanbanTab, isAdmin, columns,
+    attCache, setAttCache, setView, kanbanTab, setKanbanTab, isAdmin, columns, refresh, readOnly,
   } = useApp();
   const mobileTab = kanbanTab;
   const setMobileTab = setKanbanTab;
@@ -128,7 +129,7 @@ export function BoardView() {
   const onDragEnd = async (e: DragEndEvent) => {
     setActiveId(null);
     const { active, over } = e;
-    if (!over || !currentBoardId) return;
+    if (!over || !currentBoardId || readOnly) return;
     if (hasFilters) {
       toast("برای ذخیره ترتیب، فیلترها را پاک کنید", "info");
       return;
@@ -166,8 +167,10 @@ export function BoardView() {
       await api.saveLayout(currentBoardId, {
         columns: Object.fromEntries(columns.map((col) => [col.key, (next[col.key] || []).map((t) => t.id)])),
       });
-    } catch {
-      toast("خطا در ذخیره ترتیب", "error");
+    } catch (e) {
+      /* مثلاً 403 برای بینندهٔ برد یا 400 برای ستون نامعتبر: پیام سرور + بازگرداندن چیدمان */
+      toast(e instanceof Error && e.message ? e.message : "خطا در ذخیره ترتیب", "error");
+      void refresh();
     }
   };
 
@@ -295,7 +298,14 @@ export function BoardView() {
       )}
 
       <div className="kanban-tools">
-        <BoardListsButton />
+        {readOnly ? (
+          <span className="ro-badge" title="دسترسی شما به این برد فقط مشاهده است">
+            <Icon name="eye" size={13} />
+            فقط مشاهده
+          </span>
+        ) : (
+          <BoardListsButton />
+        )}
       </div>
 
       <div className={`kanban-tabs mobile-only ${columns.length > 3 ? "is-scroll" : ""}`} role="tablist">
@@ -330,6 +340,7 @@ export function BoardView() {
               dot={columnDot(c, index)}
               items={cols[c.key] || []}
               mobileTab={mobileTab}
+              readOnly={readOnly}
               onOpen={(t) => openTask(t.id, t.board_id || currentBoardId)}
             />
           ))}

@@ -247,11 +247,15 @@ export function BoardView() {
     setTasks([...merged, ...others]);
 
     try {
-      await api.saveLayout(currentBoardId, {
-        todo: next.todo.map((t) => t.id),
-        doing: next.doing.map((t) => t.id),
-        done: next.done.map((t) => t.id),
-      });
+      await api.saveLayout(
+        currentBoardId,
+        {
+          todo: next.todo.map((t) => t.id),
+          doing: next.doing.map((t) => t.id),
+          done: next.done.map((t) => t.id),
+        },
+        tasks.filter((t) => !t.parent_id),
+      );
     } catch {
       toast("خطا در ذخیره ترتیب", "error");
     }

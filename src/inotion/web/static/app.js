@@ -279,22 +279,22 @@ async function loadInboxDropdown() {
     if (data.overdue?.length) {
       html += '<div class="inbox-section-title">⚠️ عقب‌افتاده</div>';
       html += data.overdue.slice(0, 5).map(t => `
-        <div class="inbox-item" onclick="openTask(${t.id}, ${t.board_id || 'null'});toggleInboxDropdown()">
+        <div class="inbox-item" data-click="open-task" data-task-id="${escHtml(t.id)}" data-board-id="${escHtml(t.board_id || "")}" data-close-inbox="1">
           <div class="inbox-item-dot overdue"></div>
           <div class="inbox-item-text">
             <div class="inbox-item-title">${escHtml(t.title)}</div>
-            <div class="inbox-item-meta">${t.due_at?.slice(0,10) || ""}</div>
+            <div class="inbox-item-meta">${escHtml(t.due_at?.slice(0,10) || "")}</div>
           </div>
         </div>`).join("");
     }
     if (data.due_today?.length) {
       html += '<div class="inbox-section-title">☀️ امروز</div>';
       html += data.due_today.slice(0, 5).map(t => `
-        <div class="inbox-item" onclick="openTask(${t.id}, ${t.board_id || 'null'});toggleInboxDropdown()">
+        <div class="inbox-item" data-click="open-task" data-task-id="${escHtml(t.id)}" data-board-id="${escHtml(t.board_id || "")}" data-close-inbox="1">
           <div class="inbox-item-dot today"></div>
           <div class="inbox-item-text">
             <div class="inbox-item-title">${escHtml(t.title)}</div>
-            <div class="inbox-item-meta">${t.priority}</div>
+            <div class="inbox-item-meta">${escHtml(t.priority)}</div>
           </div>
         </div>`).join("");
     }
@@ -440,11 +440,11 @@ async function loadAttendanceBar() {
     currentUserIsAdmin = Boolean(attCache.is_admin);
     const day = attCache.day;
     let status = "هنوز ورود نزدی";
-    if (day?.check_in_at && !day.check_out_at) status = `وارد شدی ${attClock(day.check_in_at)} ${attSourceBadge(day.check_in_source)}`;
-    else if (day?.check_in_at && day.check_out_at) status = `خروج ${attClock(day.check_out_at)} · خالص ${day.net_label}`;
+    if (day?.check_in_at && !day.check_out_at) status = `وارد شدی ${escHtml(attClock(day.check_in_at))} ${attSourceBadge(day.check_in_source)}`;
+    else if (day?.check_in_at && day.check_out_at) status = `خروج ${escHtml(attClock(day.check_out_at))} · خالص ${escHtml(day.net_label)}`;
     else if (attCache.on_remote) status = "امروز دورکاری تأییدشده";
     else if (attCache.on_leave) status = "امروز مرخصی تأییدشده داری";
-    else if (attCache.off_day) status = `امروز تعطیل است (${attCache.off_reason || "پنجشنبه / جمعه / رسمی"})`;
+    else if (attCache.off_day) status = `امروز تعطیل است (${escHtml(attCache.off_reason || "پنجشنبه / جمعه / رسمی")})`;
     const warn = attCache.open_yesterday
       ? `<div style="color:var(--warning);font-size:12px;margin-top:4px">دیروز خروج نزدی${attCache.can_close_yesterday_live ? " — تا ۱۲ ظهر می‌توانی زنده ببندی" : " — فرصت زنده تمام شد؛ ثبت دستی بزن"}</div>`
       : "";
@@ -540,7 +540,7 @@ function renderAttCalendars() {
     const dt = new Date(g.gy, g.gm - 1, g.gd);
     const off = dt.getDay() === 4 || dt.getDay() === 5;
     const sel = g.gy === gy && g.gm === gm && g.gd === gd;
-    jCells.push(`<button type="button" class="${sel ? "selected" : ""} ${off ? "off" : ""}" onclick="attPickYmd('${ymd}')">${d}</button>`);
+    jCells.push(`<button type="button" class="${sel ? "selected" : ""} ${off ? "off" : ""}" data-click="att-pick-ymd" data-ymd="${escHtml(ymd)}">${d}</button>`);
   }
   jBox.innerHTML = jCells.join("");
   const gFirst = new Date(gy, gm - 1, 1);
@@ -554,7 +554,7 @@ function renderAttCalendars() {
     const ymd = attYmd(gy, gm, d);
     const off = dt.getDay() === 4 || dt.getDay() === 5;
     const sel = d === gd;
-    gCells.push(`<button type="button" class="${sel ? "selected" : ""} ${off ? "off" : ""}" onclick="attPickYmd('${ymd}')">${d}</button>`);
+    gCells.push(`<button type="button" class="${sel ? "selected" : ""} ${off ? "off" : ""}" data-click="att-pick-ymd" data-ymd="${escHtml(ymd)}">${d}</button>`);
   }
   gBox.innerHTML = gCells.join("");
   const hh = String(el("att-dt-hour").value || attDtState.hour).padStart(2, "0");
@@ -651,7 +651,7 @@ function renderAttLeaveCal() {
     const off = dt.getDay() === 4 || dt.getDay() === 5;
     const isStart = ymd === start, isEnd = ymd === (end || start);
     const inRange = start && end && ymd > start && ymd < end;
-    cells.push(`<button type="button" class="${isStart || isEnd ? "selected" : ""} ${inRange ? "in-range" : ""} ${off ? "off" : ""}" onclick="attLeavePick('${ymd}')">${d}</button>`);
+    cells.push(`<button type="button" class="${isStart || isEnd ? "selected" : ""} ${inRange ? "in-range" : ""} ${off ? "off" : ""}" data-click="att-leave-pick" data-ymd="${escHtml(ymd)}">${d}</button>`);
   }
   el("att-leave-cal").innerHTML = cells.join("");
   renderAttLeaveRange();
@@ -695,16 +695,16 @@ function renderMyAttendancePanel(data) {
   const day = data.day;
   const kpis = day ? `
     <div class="att-kpis">
-      <div class="att-kpi"><b>${attClock(day.check_in_at)} ${attSourceBadge(day.check_in_source)}</b><small>ورود</small></div>
-      <div class="att-kpi"><b>${attClock(day.check_out_at)} ${attSourceBadge(day.check_out_source)}</b><small>خروج</small></div>
-      <div class="att-kpi"><b>${day.late_minutes || 0} د</b><small>تأخیر بعد ۹</small></div>
-      <div class="att-kpi"><b>${day.late_penalty_minutes || 0} د</b><small>کسر تأخیر</small></div>
-      <div class="att-kpi"><b>${day.extra_deduct_minutes || 0} د</b><small>کسر روزانه</small></div>
-      <div class="att-kpi"><b>${day.net_label || "0:00"}</b><small>خالص حضور</small></div>
+      <div class="att-kpi"><b>${escHtml(attClock(day.check_in_at))} ${attSourceBadge(day.check_in_source)}</b><small>ورود</small></div>
+      <div class="att-kpi"><b>${escHtml(attClock(day.check_out_at))} ${attSourceBadge(day.check_out_source)}</b><small>خروج</small></div>
+      <div class="att-kpi"><b>${escHtml(day.late_minutes || 0)} د</b><small>تأخیر بعد ۹</small></div>
+      <div class="att-kpi"><b>${escHtml(day.late_penalty_minutes || 0)} د</b><small>کسر تأخیر</small></div>
+      <div class="att-kpi"><b>${escHtml(day.extra_deduct_minutes || 0)} د</b><small>کسر روزانه</small></div>
+      <div class="att-kpi"><b>${escHtml(day.net_label || "0:00")}</b><small>خالص حضور</small></div>
     </div>` : `<p class="empty-state">هنوز ورود امروز ثبت نشده.</p>`;
   const deds = (day?.deductions || []).map(x =>
-    `<li>${x.minutes} دقیقه — ${escHtml(x.reason)} ${attSourceBadge(x.source)}
-      <button class="btn-icon" onclick="attendanceDeleteDeduct(${x.id})">✕</button></li>`
+    `<li>${escHtml(x.minutes)} دقیقه — ${escHtml(x.reason)} ${attSourceBadge(x.source)}
+      <button class="btn-icon" data-click="att-delete-deduct" data-id="${escHtml(x.id)}">✕</button></li>`
   ).join("");
   const hist = (data.history || []).map(h => {
     const pending = (data.pending_corrections || []).filter(c => c.work_date === h.work_date);
@@ -712,27 +712,27 @@ function renderMyAttendancePanel(data) {
     const pout = pending.find(c => c.field === "check_out");
     return `
     <tr>
-      <td>${h.date?.short || attDateShort(h.work_date)}</td>
-      <td class="att-edit-cell" onclick="attendanceManual('in','${h.work_date}')">${attClock(h.check_in_at)} ${attSourceBadge(h.check_in_source)}${pin ? '<div class="att-pending">اصلاح در انتظار</div>' : ""}</td>
-      <td class="att-edit-cell" onclick="attendanceManual('out','${h.work_date}')">${attClock(h.check_out_at)} ${attSourceBadge(h.check_out_source)}${pout ? '<div class="att-pending">اصلاح در انتظار</div>' : ""}</td>
-      <td>${h.late_penalty_minutes || 0}</td>
-      <td>${h.net_label || "—"}</td>
+      <td>${escHtml(h.date?.short || attDateShort(h.work_date))}</td>
+      <td class="att-edit-cell" data-click="att-manual" data-kind="in" data-work-date="${escHtml(h.work_date || "")}">${escHtml(attClock(h.check_in_at))} ${attSourceBadge(h.check_in_source)}${pin ? '<div class="att-pending">اصلاح در انتظار</div>' : ""}</td>
+      <td class="att-edit-cell" data-click="att-manual" data-kind="out" data-work-date="${escHtml(h.work_date || "")}">${escHtml(attClock(h.check_out_at))} ${attSourceBadge(h.check_out_source)}${pout ? '<div class="att-pending">اصلاح در انتظار</div>' : ""}</td>
+      <td>${escHtml(h.late_penalty_minutes || 0)}</td>
+      <td>${escHtml(h.net_label || "—")}</td>
     </tr>`;
   }).join("");
   const leaves = (data.leaves || []).map(l =>
-    `<li>${attDateShort(l.start_date)} تا ${attDateShort(l.end_date)} · ${attLeaveTypeFa(l.leave_type)} · ${attLeaveStatusFa(l.status)}</li>`
+    `<li>${escHtml(attDateShort(l.start_date))} تا ${escHtml(attDateShort(l.end_date))} · ${escHtml(attLeaveTypeFa(l.leave_type))} · ${escHtml(attLeaveStatusFa(l.status))}</li>`
   ).join("") || "<li>مرخصی ثبت‌شده‌ای نیست</li>";
   const month = data.month;
   const monthCard = month ? `
     <div class="att-card">
-      <h3>جمع ساعت ${month.label || "همین ماه"}</h3>
+      <h3>جمع ساعت ${escHtml(month.label || "همین ماه")}</h3>
       <div class="att-kpis">
-        <div class="att-kpi"><b>${month.net_label}</b><small>خالص ثبت‌شده</small></div>
-        <div class="att-kpi"><b>${month.expected_label}</b><small>موظف (${month.workdays} روز × ۸٫۸ ساعت)</small></div>
-        <div class="att-kpi"><b>${month.late_penalty_minutes} د</b><small>جمع کسر تأخیر</small></div>
+        <div class="att-kpi"><b>${escHtml(month.net_label)}</b><small>خالص ثبت‌شده</small></div>
+        <div class="att-kpi"><b>${escHtml(month.expected_label)}</b><small>موظف (${escHtml(month.workdays)} روز × ۸٫۸ ساعت)</small></div>
+        <div class="att-kpi"><b>${escHtml(month.late_penalty_minutes)} د</b><small>جمع کسر تأخیر</small></div>
         <div class="att-kpi"><b>۰</b><small>اضافه‌کار نداریم</small></div>
       </div>
-      <p style="font-size:12px;color:var(--text-muted)">روز کاری ${month.workdays} · پنجشنبه/جمعه ${month.weekend_days || 0} · تعطیل رسمی ${month.holiday_days || 0}. خروج زودتر و ناهار کسر نمی‌شود.</p>
+      <p style="font-size:12px;color:var(--text-muted)">روز کاری ${escHtml(month.workdays)} · پنجشنبه/جمعه ${escHtml(month.weekend_days || 0)} · تعطیل رسمی ${escHtml(month.holiday_days || 0)}. خروج زودتر و ناهار کسر نمی‌شود.</p>
     </div>` : "";
   return `
     ${monthCard}
@@ -805,44 +805,45 @@ async function renderAdminAttendance(box, date) {
     const day = r.day || {};
     return `<tr>
       <td>${escHtml(r.name || "")}<div class="att-bar-meta">${escHtml(r.phone || r.identity || "")}</div></td>
-      <td class="att-status-${r.status}">${attStatusFa(r.status)}</td>
-      <td>${attClock(day.check_in_at)} ${attSourceBadge(day.check_in_source)}</td>
-      <td>${attClock(day.check_out_at)} ${attSourceBadge(day.check_out_source)}</td>
-      <td>${day.late_minutes || 0} / ${day.late_penalty_minutes || 0}</td>
-      <td>${day.extra_deduct_minutes || 0}</td>
-      <td>${day.net_label || "—"}</td>
+      <td class="att-status-${escHtml(r.status)}">${escHtml(attStatusFa(r.status))}</td>
+      <td>${escHtml(attClock(day.check_in_at))} ${attSourceBadge(day.check_in_source)}</td>
+      <td>${escHtml(attClock(day.check_out_at))} ${attSourceBadge(day.check_out_source)}</td>
+      <td>${escHtml(day.late_minutes || 0)} / ${escHtml(day.late_penalty_minutes || 0)}</td>
+      <td>${escHtml(day.extra_deduct_minutes || 0)}</td>
+      <td>${escHtml(day.net_label || "—")}</td>
     </tr>`;
   }).join("");
   const pending = (d.pending_leaves || []).map(l => `
     <div class="share-member-row">
       <div><strong>${escHtml(l.name || l.user_identity)}</strong>
-        <div class="assignee-suggest-meta">${attLeaveTypeFa(l.leave_type)} · ${attDateShort(l.start_date)} تا ${attDateShort(l.end_date)} · ${escHtml(l.reason || "")}</div>
+        <div class="assignee-suggest-meta">${escHtml(attLeaveTypeFa(l.leave_type))} · ${escHtml(attDateShort(l.start_date))} تا ${escHtml(attDateShort(l.end_date))} · ${escHtml(l.reason || "")}</div>
       </div>
       <div>
-        <button class="btn btn-sm btn-primary" onclick="attendanceLeaveStatus(${l.id},'approved')">تأیید</button>
-        <button class="btn btn-sm btn-ghost" onclick="attendanceLeaveStatus(${l.id},'rejected')">رد</button>
+        <button class="btn btn-sm btn-primary" data-click="att-leave-status" data-id="${escHtml(l.id)}" data-status="approved">تأیید</button>
+        <button class="btn btn-sm btn-ghost" data-click="att-leave-status" data-id="${escHtml(l.id)}" data-status="rejected">رد</button>
       </div>
     </div>`).join("") || '<p class="empty-state">درخواست معلقی نیست</p>';
   const pendingCorr = (d.pending_corrections || []).map(c => `
     <div class="share-member-row">
       <div><strong>${escHtml(c.name || c.user_identity)}</strong>
-        <div class="assignee-suggest-meta">${c.field === "check_in" ? "ورود" : "خروج"} · ${attDateShort(c.work_date)} · ${attClock(c.proposed_at)} ${escHtml(c.reason || "")}</div>
+        <div class="assignee-suggest-meta">${c.field === "check_in" ? "ورود" : "خروج"} · ${escHtml(attDateShort(c.work_date))} · ${escHtml(attClock(c.proposed_at))} ${escHtml(c.reason || "")}</div>
       </div>
       <div>
-        <button class="btn btn-sm btn-primary" onclick="attendanceCorrectionStatus(${c.id},'approved')">تأیید</button>
-        <button class="btn btn-sm btn-ghost" onclick="attendanceCorrectionStatus(${c.id},'rejected')">رد</button>
+        <button class="btn btn-sm btn-primary" data-click="att-correction-status" data-id="${escHtml(c.id)}" data-status="approved">تأیید</button>
+        <button class="btn btn-sm btn-ghost" data-click="att-correction-status" data-id="${escHtml(c.id)}" data-status="rejected">رد</button>
       </div>
     </div>`).join("") || '<p class="empty-state">اصلاح معلقی نیست</p>';
+  const counts = d.counts || {};
   box.innerHTML = `
     <div class="att-card">
       <h3>گزارش تیم (فقط ادمین)</h3>
       <div class="att-admin-toolbar">
-        <button class="btn btn-sm btn-outline" onclick="openAttAdminDate('${d.date}')">${d.date_info?.label || attDateFa(d.date)}</button>
-        <span class="chip">حاضر ${d.counts.present}</span>
-        <span class="chip chip-high">غایب ${d.counts.absent}</span>
-        <span class="chip">مرخصی ${d.counts.leave}</span>
-        <span class="chip">دورکاری ${d.counts.remote || 0}</span>
-        <span class="chip chip-medium">بدون خروج ${d.counts.open}</span>
+        <button class="btn btn-sm btn-outline" data-click="att-admin-date" data-date="${escHtml(d.date || "")}">${escHtml(d.date_info?.label || attDateFa(d.date))}</button>
+        <span class="chip">حاضر ${escHtml(counts.present)}</span>
+        <span class="chip chip-high">غایب ${escHtml(counts.absent)}</span>
+        <span class="chip">مرخصی ${escHtml(counts.leave)}</span>
+        <span class="chip">دورکاری ${escHtml(counts.remote || 0)}</span>
+        <span class="chip chip-medium">بدون خروج ${escHtml(counts.open)}</span>
       </div>
       <div style="overflow-x:auto"><table class="att-table">
         <thead><tr><th>کارمند</th><th>وضعیت</th><th>ورود</th><th>خروج</th><th>تأخیر / کسر</th><th>کسر روزانه</th><th>خالص</th></tr></thead>
@@ -888,14 +889,14 @@ async function renderAdminMonth(box) {
   const rows = (d.rows || []).map(r => `
     <tr>
       <td>${escHtml(r.name || "")}<div class="att-bar-meta">${escHtml(r.phone || r.identity || "")}</div></td>
-      <td>${r.closed_days || 0} / ${r.workdays || 0}</td>
-      <td>${r.net_label || "0:00"}</td>
-      <td>${r.expected_label || "—"}</td>
-      <td>${r.late_penalty_minutes || 0}</td>
+      <td>${escHtml(r.closed_days || 0)} / ${escHtml(r.workdays || 0)}</td>
+      <td>${escHtml(r.net_label || "0:00")}</td>
+      <td>${escHtml(r.expected_label || "—")}</td>
+      <td>${escHtml(r.late_penalty_minutes || 0)}</td>
       <td>۰</td>
     </tr>`).join("");
   box.innerHTML = `
-    <h3>جمع ساعت ${d.label || `${d.year}/${d.month}`} (بدون اضافه‌کار)</h3>
+    <h3>جمع ساعت ${escHtml(d.label || `${d.year}/${d.month}`)} (بدون اضافه‌کار)</h3>
     <div style="overflow-x:auto"><table class="att-table">
       <thead><tr><th>کارمند</th><th>روز بسته‌شده</th><th>خالص</th><th>موظف</th><th>کسر تأخیر</th><th>اضافه‌کار</th></tr></thead>
       <tbody>${rows || '<tr><td colspan="6">خالی</td></tr>'}</tbody>
@@ -962,10 +963,10 @@ function renderCpResults() {
     return;
   }
   container.innerHTML = cpItems.map((c, i) => `
-    <div class="cp-item${i === cpActiveIndex ? " active" : ""}" onclick="executeCpItem(${i})">
-      <span class="cp-item-icon">${c.icon}</span>
+    <div class="cp-item${i === cpActiveIndex ? " active" : ""}" data-click="cp-exec" data-idx="${i}">
+      <span class="cp-item-icon">${escHtml(c.icon)}</span>
       <span class="cp-item-label">${escHtml(c.label)}</span>
-      ${c.shortcut ? `<span class="cp-item-shortcut">${c.shortcut}</span>` : ""}
+      ${c.shortcut ? `<span class="cp-item-shortcut">${escHtml(c.shortcut)}</span>` : ""}
     </div>`).join("");
 }
 
@@ -1014,7 +1015,7 @@ function previewNlp(text) {
   const preview = el("nlp-preview");
   const tags = [];
   if (parsed.priority === "high") tags.push(`<span class="nlp-tag">🔴 مهم</span>`);
-  if (parsed.due_at) tags.push(`<span class="nlp-tag">📅 ${parsed.due_at}</span>`);
+  if (parsed.due_at) tags.push(`<span class="nlp-tag">📅 ${escHtml(parsed.due_at)}</span>`);
   if (tags.length) {
     preview.innerHTML = tags.join("");
     preview.classList.remove("hidden");
@@ -1203,7 +1204,7 @@ function renderBoardSelect() {
     sel.innerHTML = boards.map(b => {
       const shared = b.is_owner === 0 || b.is_owner === false;
       const mark = shared ? " 👁" : "";
-      return `<option value="${b.id}">${escHtml(boardDisplayName(b))}${mark}</option>`;
+      return `<option value="${escHtml(b.id)}">${escHtml(boardDisplayName(b))}${mark}</option>`;
     }).join("");
     if (currentBoardId) sel.value = String(currentBoardId);
   }
@@ -1230,10 +1231,10 @@ function openMobileBoardPicker() {
       const meta = shared ? "مشترک · ویرایشگر/بیننده" : "برد من";
       const count = typeof b.task_count === "number" ? `${b.task_count} تسک` : "";
       return `<button type="button" class="mobile-board-item ${active ? "active" : ""}"
-        onclick="pickMobileBoard(${b.id})">
+        data-click="pick-mobile-board" data-board-id="${escHtml(b.id)}">
         <div>
           <strong>${escHtml(boardDisplayName(b))}</strong>
-          <div class="mobile-board-meta">${escHtml(meta)}${count ? " · " + count : ""}</div>
+          <div class="mobile-board-meta">${escHtml(meta)}${count ? " · " + escHtml(count) : ""}</div>
         </div>
         <span>${active ? "✓" : ""}</span>
       </button>`;
@@ -1300,7 +1301,7 @@ async function refreshShareMembers() {
       <div><strong>${escHtml(name)}</strong><div class="assignee-suggest-meta">${escHtml(id)}</div></div>
       <div style="display:flex;gap:8px;align-items:center">
         <span class="status-badge status-todo">${escHtml(role)}</span>
-        ${m.role === "owner" ? "" : `<button type="button" class="btn btn-sm btn-ghost" onclick="unshareBoardUser('${escHtml(id)}')">حذف</button>`}
+        ${m.role === "owner" ? "" : `<button type="button" class="btn btn-sm btn-ghost" data-click="unshare-user" data-user="${escHtml(id)}">حذف</button>`}
       </div>
     </div>`;
   }).join("");
@@ -1325,7 +1326,7 @@ async function searchUsersForShare(query) {
     box.innerHTML = shareSuggestItems.map((u, i) => {
       const identity = u.identity || u.email || u.phone || "";
       return `<button type="button" class="assignee-suggest-item"
-        onmousedown="event.preventDefault(); pickShareUser(${i})">
+        data-mousedown="pick-share-user" data-idx="${i}">
         <span class="assignee-suggest-name">${escHtml(u.name || "بدون نام")}</span>
         <span class="assignee-suggest-meta">${escHtml(identity)}</span>
       </button>`;
@@ -1417,7 +1418,7 @@ async function loadTagsForFilter() {
   const tags = await res.json();
   const sel = el("filter-tag");
   sel.innerHTML = '<option value="">همه برچسب‌ها</option>' +
-    tags.map(t => `<option value="${t.name}" style="color:${t.color}">${t.name}</option>`).join("");
+    tags.map(t => `<option value="${escHtml(t.name)}" style="color:${safeColor(t.color, "inherit")}">${escHtml(t.name)}</option>`).join("");
 }
 
 function showNewBoardModal() { el("new-board-modal").classList.remove("hidden"); el("new-board-title").focus(); }
@@ -1566,12 +1567,13 @@ function clearFilters() {
 
 function renderFilterChips() {
   const chips = [];
-  if (currentFilters.q) chips.push(`<span class="chip" onclick="clearFilter('q')">🔍 ${currentFilters.q} ✕</span>`);
-  if (currentFilters.status) chips.push(`<span class="chip" onclick="clearFilter('status')">وضعیت: ${currentFilters.status} ✕</span>`);
-  if (currentFilters.priority) chips.push(`<span class="chip chip-${currentFilters.priority}" onclick="clearFilter('priority')">اولویت: ${currentFilters.priority} ✕</span>`);
-  if (currentFilters.tag) chips.push(`<span class="chip" onclick="clearFilter('tag')">برچسب: ${currentFilters.tag} ✕</span>`);
-  if (currentFilters.due_after) chips.push(`<span class="chip" onclick="clearFilter('due_after')">از: ${currentFilters.due_after} ✕</span>`);
-  if (currentFilters.due_before) chips.push(`<span class="chip" onclick="clearFilter('due_before')">تا: ${currentFilters.due_before} ✕</span>`);
+  const f = currentFilters;
+  if (f.q) chips.push(`<span class="chip" data-click="clear-filter" data-key="q">🔍 ${escHtml(f.q)} ✕</span>`);
+  if (f.status) chips.push(`<span class="chip" data-click="clear-filter" data-key="status">وضعیت: ${escHtml(f.status)} ✕</span>`);
+  if (f.priority) chips.push(`<span class="chip chip-${escHtml(f.priority)}" data-click="clear-filter" data-key="priority">اولویت: ${escHtml(f.priority)} ✕</span>`);
+  if (f.tag) chips.push(`<span class="chip" data-click="clear-filter" data-key="tag">برچسب: ${escHtml(f.tag)} ✕</span>`);
+  if (f.due_after) chips.push(`<span class="chip" data-click="clear-filter" data-key="due_after">از: ${escHtml(f.due_after)} ✕</span>`);
+  if (f.due_before) chips.push(`<span class="chip" data-click="clear-filter" data-key="due_before">تا: ${escHtml(f.due_before)} ✕</span>`);
   el("active-filter-chips").innerHTML = chips.join("");
 }
 
@@ -1610,17 +1612,21 @@ function renderKanbanCard(t) {
   const dueCls = due ? getDueCls(due) : "";
   const tags = t.tags ? t.tags.split(", ").filter(Boolean) : [];
   const colors = t.tag_colors ? t.tag_colors.split(", ") : [];
-  const tagHtml = tags.map((n, i) =>
-    `<span class="tag-chip" style="background:${colors[i] || '#6366f1'}20;border-color:${colors[i] || '#6366f1'};color:${colors[i] || '#6366f1'}">${n}</span>`
-  ).join("");
-  const recIcon = t.recurrence ? ` <span title="${t.recurrence}">🔄</span>` : "";
+  const tagHtml = tags.map((n, i) => {
+    const c = safeColor(colors[i]);
+    // ~12% alpha tint: #rrggbb → #rrggbb20, #rgb → #rgb2; colours that already carry alpha stay as-is.
+    const bg = c.length === 7 ? `${c}20` : c.length === 4 ? `${c}2` : c;
+    return `<span class="tag-chip" style="background:${bg};border-color:${c};color:${c}">${escHtml(n)}</span>`;
+  }).join("");
+  const recIcon = t.recurrence ? ` <span title="${escHtml(t.recurrence)}">🔄</span>` : "";
+  const prio = escHtml(t.priority);
   return `
-    <div class="kanban-card prio-${t.priority}" data-id="${t.id}" onclick="openTask(${t.id}, ${t.board_id || 'null'})">
+    <div class="kanban-card prio-${prio}" data-id="${escHtml(t.id)}" data-click="open-task" data-task-id="${escHtml(t.id)}" data-board-id="${escHtml(t.board_id || "")}">
       <div class="card-title">${escHtml(t.title)}${recIcon}</div>
       <div class="card-meta">
-        <span class="badge badge-${t.priority}">${t.priority}</span>
-        ${due ? `<span class="due-badge ${dueCls}">${due}</span>` : ""}
-        ${t.assignee_email ? `<span class="assignee-chip" title="${t.assignee_email}">👤</span>` : ""}
+        <span class="badge badge-${prio}">${prio}</span>
+        ${due ? `<span class="due-badge ${dueCls}">${escHtml(due)}</span>` : ""}
+        ${t.assignee_email ? `<span class="assignee-chip" title="${escHtml(t.assignee_email)}">👤</span>` : ""}
       </div>
       ${tagHtml ? `<div class="card-tags">${tagHtml}</div>` : ""}
     </div>`;
@@ -1664,13 +1670,13 @@ function renderTaskList(tasks) {
         ${tasks.map(t => {
           const due = t.due_at ? t.due_at.slice(0, 10) : "—";
           const dueCls = t.due_at ? getDueCls(t.due_at.slice(0, 10)) : "";
-          return `<tr class="task-row" onclick="openTask(${t.id}, ${t.board_id || 'null'})">
+          return `<tr class="task-row" data-click="open-task" data-task-id="${escHtml(t.id)}" data-board-id="${escHtml(t.board_id || "")}">
             <td>${escHtml(t.title)}${t.recurrence ? ' 🔄' : ''}</td>
-            <td><span class="status-badge status-${t.status}">${t.status}</span></td>
-            <td><span class="badge badge-${t.priority}">${t.priority}</span></td>
-            <td class="${dueCls}">${due}</td>
-            <td>${t.tags || "—"}</td>
-            <td>${t.board_title || "—"}</td>
+            <td><span class="status-badge status-${escHtml(t.status)}">${escHtml(t.status)}</span></td>
+            <td><span class="badge badge-${escHtml(t.priority)}">${escHtml(t.priority)}</span></td>
+            <td class="${dueCls}">${escHtml(due)}</td>
+            <td>${escHtml(t.tags || "—")}</td>
+            <td>${escHtml(t.board_title || "—")}</td>
           </tr>`;
         }).join("")}
       </tbody>
@@ -1699,7 +1705,7 @@ function renderCalendar(tasks) {
     const dayTasks = byDay[dateStr] || [];
     html += `<div class="cal-cell${isToday ? " cal-today" : ""}">
       <div class="cal-day-num">${d}</div>
-      ${dayTasks.map(t => `<div class="cal-task prio-${t.priority}" onclick="openTask(${t.id}, ${t.board_id || 'null'})">${escHtml(t.title)}</div>`).join("")}
+      ${dayTasks.map(t => `<div class="cal-task prio-${escHtml(t.priority)}" data-click="open-task" data-task-id="${escHtml(t.id)}" data-board-id="${escHtml(t.board_id || "")}">${escHtml(t.title)}</div>`).join("")}
     </div>`;
   }
   el("calendar-grid").innerHTML = html;
@@ -1841,7 +1847,7 @@ function renderAssigneeSuggest(users) {
     const identity = u.identity || u.email || u.phone || "";
     const name = u.name || "بدون نام";
     return `<button type="button" class="assignee-suggest-item" data-idx="${i}"
-      onmousedown="event.preventDefault(); pickAssignee(${i})">
+      data-mousedown="pick-assignee">
       <span class="assignee-suggest-name">${escHtml(name)}</span>
       <span class="assignee-suggest-meta">${escHtml(identity)}${u.username ? " · @" + escHtml(u.username) : ""}</span>
     </button>`;
@@ -1952,9 +1958,9 @@ async function loadSubtasks(taskId) {
   el("subtask-list").innerHTML = subtasks.map(s => `
     <div class="subtask-item">
       <input type="checkbox" ${s.status === "done" ? "checked" : ""}
-        onchange="toggleSubtask(${s.id}, this.checked)" />
+        data-change="toggle-subtask" data-id="${escHtml(s.id)}" />
       <span>${escHtml(s.title)}</span>
-      <button class="btn-icon" onclick="deleteSubtask(${s.id})">🗑️</button>
+      <button class="btn-icon" data-click="delete-subtask" data-id="${escHtml(s.id)}">🗑️</button>
     </div>`).join("");
 }
 
@@ -1986,8 +1992,8 @@ async function loadAttachments(taskId) {
   const atts = res.ok ? await res.json() : [];
   el("attachment-list").innerHTML = atts.map(a => `
     <div class="attachment-item">
-      <span>📎 ${escHtml(a.filename)}</span>
-      <button class="btn-icon" onclick="deleteAtt(${a.id})">🗑️</button>
+      <span>📎 <a href="/api/attachments/${escHtml(toId(a.id))}/download" download="${escHtml(a.filename)}" title="دانلود">${escHtml(a.filename)}</a></span>
+      <button class="btn-icon" data-click="delete-att" data-id="${escHtml(a.id)}">🗑️</button>
     </div>`).join("");
 }
 
@@ -2014,10 +2020,10 @@ async function loadComments(taskId) {
   const comments = res.ok ? await res.json() : [];
   el("comment-list").innerHTML = comments.map(c => `
     <div class="comment-item">
-      <span class="comment-author">${c.author_email}</span>
+      <span class="comment-author">${escHtml(c.author_email)}</span>
       <span class="comment-body">${escHtml(c.body)}</span>
-      <span class="comment-date">${c.created_at.slice(0, 16)}</span>
-      <button class="btn-icon" onclick="deleteCommentItem(${c.id})">🗑️</button>
+      <span class="comment-date">${escHtml((c.created_at || "").slice(0, 16))}</span>
+      <button class="btn-icon" data-click="delete-comment" data-id="${escHtml(c.id)}">🗑️</button>
     </div>`).join("");
 }
 
@@ -2044,9 +2050,9 @@ async function loadActivity(taskId) {
   const actionFa = { created: "ایجاد شد", updated: "ویرایش شد", status: "تغییر وضعیت", commented: "گفتگو", logged_time: "ثبت زمان" };
   el("activity-list").innerHTML = acts.map(a => `
     <div class="activity-item">
-      <span class="activity-action">${actionFa[a.action] || a.action}</span>
-      <span class="activity-detail">${escHtml((a.detail || "").replaceAll("doing", "در حال انجام").replaceAll("todo", "باید انجام شود").replaceAll("done", "انجام شده"))}</span>
-      <span class="activity-date">${a.created_at.slice(0, 16).replace("T", " ")}</span>
+      <span class="activity-action">${escHtml(actionFa[a.action] || a.action)}</span>
+      <span class="activity-detail">${escHtml(String(a.detail || "").replaceAll("doing", "در حال انجام").replaceAll("todo", "باید انجام شود").replaceAll("done", "انجام شده"))}</span>
+      <span class="activity-date">${escHtml((a.created_at || "").slice(0, 16).replace("T", " "))}</span>
     </div>`).join("") || '<p class="empty-state">هیچ فعالیتی ثبت نشده.</p>';
 }
 
@@ -2075,7 +2081,7 @@ async function loadTimeLogs(taskId) {
   el("timelog-summary").innerHTML = `
     <div class="activity-item">
       <span class="activity-action">مجموع</span>
-      <span class="activity-detail">${fmtMinutes(sum.total_minutes)}</span>
+      <span class="activity-detail">${escHtml(fmtMinutes(sum.total_minutes))}</span>
     </div>
     ${byUser ? `<div style="margin-top:6px">${byUser}</div>` : ""}
   `;
@@ -2084,8 +2090,8 @@ async function loadTimeLogs(taskId) {
   el("timelog-list").innerHTML = items.map(i => `
     <div class="comment-item">
       <span class="comment-author">${escHtml(i.actor_email || "anonymous")}</span>
-      <span class="comment-body">${fmtMinutes(i.minutes_spent)}${i.note ? ` — ${escHtml(i.note)}` : ""}</span>
-      <span class="comment-date">${(i.created_at || "").slice(0, 16)}</span>
+      <span class="comment-body">${escHtml(fmtMinutes(i.minutes_spent))}${i.note ? ` — ${escHtml(i.note)}` : ""}</span>
+      <span class="comment-date">${escHtml((i.created_at || "").slice(0, 16))}</span>
     </div>`).join("") || '<p class="empty-state">هنوز زمانی ثبت نشده.</p>';
 }
 
@@ -2282,7 +2288,75 @@ function toast(msg, type = "success", duration = 3500) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function el(id) { return document.getElementById(id); }
-function escHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+/** Escape any value for HTML text AND quoted attribute contexts. */
+function escHtml(s) {
+  if (s === null || s === undefined) return "";
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Only allow plain hex colours (#rgb … #rrggbbaa) into style attributes. */
+function safeColor(c, fallback = "#6366f1") {
+  const v = String(c || "").trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(v) ? v : fallback;
+}
+
+/** Positive integer id or null (for ids read back from data-* attributes). */
+function toId(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+// ── Delegated UI actions (no user data inside inline on* handlers) ───────────
+// Rendered HTML carries data-click / data-mousedown / data-change="<action>"
+// plus escaped data-* arguments; these handlers read them back as plain values.
+const UI_ACTIONS = {
+  click: {
+    "open-task": (n) => {
+      const id = toId(n.dataset.taskId);
+      if (id) openTask(id, toId(n.dataset.boardId));
+      if (n.dataset.closeInbox) toggleInboxDropdown();
+    },
+    "att-pick-ymd": (n) => attPickYmd(n.dataset.ymd || ""),
+    "att-leave-pick": (n) => attLeavePick(n.dataset.ymd || ""),
+    "att-delete-deduct": (n) => { const id = toId(n.dataset.id); if (id) attendanceDeleteDeduct(id); },
+    "att-manual": (n) => attendanceManual(n.dataset.kind === "out" ? "out" : "in", n.dataset.workDate || undefined),
+    "att-leave-status": (n) => { const id = toId(n.dataset.id); if (id) attendanceLeaveStatus(id, n.dataset.status === "approved" ? "approved" : "rejected"); },
+    "att-correction-status": (n) => { const id = toId(n.dataset.id); if (id) attendanceCorrectionStatus(id, n.dataset.status === "approved" ? "approved" : "rejected"); },
+    "att-admin-date": (n) => openAttAdminDate(n.dataset.date || ""),
+    "cp-exec": (n) => executeCpItem(Number(n.dataset.idx)),
+    "pick-mobile-board": (n) => { const id = toId(n.dataset.boardId); if (id) pickMobileBoard(id); },
+    "unshare-user": (n) => unshareBoardUser(n.dataset.user || ""),
+    "clear-filter": (n) => {
+      const k = n.dataset.key || "";
+      if (Object.prototype.hasOwnProperty.call(currentFilters, k)) clearFilter(k);
+    },
+    "delete-subtask": (n) => { const id = toId(n.dataset.id); if (id) deleteSubtask(id); },
+    "delete-att": (n) => { const id = toId(n.dataset.id); if (id) deleteAtt(id); },
+    "delete-comment": (n) => { const id = toId(n.dataset.id); if (id) deleteCommentItem(id); },
+  },
+  mousedown: {
+    "pick-share-user": (n, e) => { e.preventDefault(); pickShareUser(Number(n.dataset.idx)); },
+    "pick-assignee": (n, e) => { e.preventDefault(); pickAssignee(Number(n.dataset.idx)); },
+  },
+  change: {
+    "toggle-subtask": (n) => { const id = toId(n.dataset.id); if (id) toggleSubtask(id, Boolean(n.checked)); },
+  },
+};
+
+for (const type of Object.keys(UI_ACTIONS)) {
+  document.addEventListener(type, (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const node = target?.closest(`[data-${type}]`);
+    if (!node) return;
+    const fn = UI_ACTIONS[type][node.getAttribute(`data-${type}`)];
+    if (fn) fn(node, e);
+  });
+}
 
 async function apiFetch(url, method = "GET", body = null) {
   const opts = { method, headers: {} };
