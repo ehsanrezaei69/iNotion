@@ -29,6 +29,23 @@ def db_path() -> Path:
     return data_dir() / "inotion.db"
 
 
+def legacy_attachments_dir() -> Path:
+    """مسیر قدیمی پیوست‌ها (داخل کانتینر روی volume نیست و با rebuild پاک می‌شود)."""
+    return data_dir() / "attachments"
+
+
+def attachments_dir() -> Path:
+    """INOTION_ATTACHMENTS_DIR، وگرنه کنار INOTION_DB (روی volume)، وگرنه مسیر قدیمی."""
+    env = os.environ.get("INOTION_ATTACHMENTS_DIR", "").strip()
+    if env:
+        p = Path(env).expanduser()
+    else:
+        db = os.environ.get("INOTION_DB", "").strip()
+        p = Path(db).expanduser().parent / "attachments" if db else legacy_attachments_dir()
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def default_timezone() -> str:
     return os.environ.get("INOTION_TZ", "Asia/Tehran")
 

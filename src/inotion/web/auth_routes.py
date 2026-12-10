@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import hmac
 import hashlib
+import logging
+import math
 import os
 import secrets
 import smtplib
 import base64
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -23,6 +29,141 @@ from inotion.web.ir_phone import normalize_ir_mobile, normalize_otp_code
 from inotion.web import pishgam_otp
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+MSG_TOO_MANY = "تعداد درخواست‌ها زیاد است؛ چند دقیقه بعد دوباره تلاش کنید"
+MSG_OTP_LOCKED = "تعداد تلاش بیش از حد است؛ کد جدید بگیرید"
+MSG_SMS_FAILED = "ارسال پیامک ناموفق بود؛ کمی بعد دوباره تلاش کنید"
+MSG_EMAIL_FAILED = "ارسال ایمیل ناموفق بود؛ کمی بعد دوباره تلاش کنید"
+OTP_MAX_ATTEMPTS = 5
+
+# (limit, window_seconds)
+REQUEST_PER_IDENTITY = (5, 600)
+REQUEST_PER_IP = (20, 600)
+VERIFY_PER_IP = (10, 300)
+VERIFY_PER_IDENTITY = (10, 300)
+
+
+# ── Rate limiting (in-process, per worker) ────────────────────────────────────
+
+class RateLimiter:
+    """پنجرهٔ لغزان ساده در حافظهٔ پروسه؛ بدون وابستگی خارجی."""
+
+    def __init__(self, max_keys: int = 50_000) -> None:
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+        self._max_keys = max_keys
+
+    @staticmethod
+    def _prune(q: deque[float], window: float, now: float) -> None:
+        while q and now - q[0] >= window:
+            q.popleft()
+
+    def retry_after(self, key: str, limit: int, window: float) -> int | None:
+        """اگر سقف پر شده، ثانیه‌های باقی‌مانده تا آزاد شدن؛ وگرنه None. چیزی ثبت نمی‌کند."""
+        now = time.monotonic()
+        with self._lock:
+            q = self._hits.get(key)
+            if not q:
+                return None
+            self._prune(q, window, now)
+            if len(q) < limit:
+                return None
+            return max(1, math.ceil(window - (now - q[0])))
+
+    def hit(self, key: str, window: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._hits) >= self._max_keys:
+                self._sweep(now, window)
+            q = self._hits.setdefault(key, deque())
+            self._prune(q, window, now)
+            q.append(now)
+
+    def _sweep(self, now: float, window: float) -> None:
+        for k in list(self._hits):
+            q = self._hits[k]
+            self._prune(q, window, now)
+            if not q:
+                del self._hits[k]
+        if len(self._hits) >= self._max_keys:
+            self._hits.clear()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+_DEFAULT_LIMITER = RateLimiter()
+
+Rule = tuple[str, int, int]
+
+
+def _limiter(request: Request) -> RateLimiter:
+    lim = getattr(request.app.state, "auth_rate_limiter", None)
+    return lim if isinstance(lim, RateLimiter) else _DEFAULT_LIMITER
+
+
+def client_ip(request: Request) -> str:
+    """X-Real-IP (nginx آن را از IP واقعی کاربر پشت CDN پر می‌کند)، وگرنه IP اتصال."""
+    real = (request.headers.get("x-real-ip") or "").strip()
+    if real:
+        return real[:64]
+    return request.client.host if request.client else "unknown"
+
+
+def _rl_check(request: Request, rules: list[Rule]) -> None:
+    lim = _limiter(request)
+    waits = [w for key, limit, window in rules if (w := lim.retry_after(key, limit, window))]
+    if waits:
+        raise HTTPException(
+            status_code=429,
+            detail=MSG_TOO_MANY,
+            headers={"Retry-After": str(max(waits))},
+        )
+
+
+def _rl_record(request: Request, rules: list[Rule]) -> None:
+    lim = _limiter(request)
+    for key, _limit, window in rules:
+        lim.hit(key, window)
+
+
+def _request_rules(request: Request, kind: str, ident: str) -> list[Rule]:
+    ip = client_ip(request)
+    return [
+        (f"{kind}:req:id:{ident}", *REQUEST_PER_IDENTITY),
+        (f"{kind}:req:ip:{ip}", *REQUEST_PER_IP),
+    ]
+
+
+def _verify_rules(request: Request, ident: str) -> list[Rule]:
+    ip = client_ip(request)
+    return [
+        (f"verify:ip:{ip}", *VERIFY_PER_IP),
+        (f"verify:id:{ident}", *VERIFY_PER_IDENTITY),
+    ]
+
+
+class _AuthFailure(HTTPException):
+    """خطای ورود که در سقف تلاش‌های ناموفق شمرده می‌شود."""
+
+
+def _guard_failures(request: Request, rules: list[Rule], fn: Callable[[], T]) -> T:
+    """فقط تلاش‌های ناموفق شمرده می‌شوند تا ورود هم‌زمان یک دفتر پشت یک IP قفل نشود."""
+    _rl_check(request, rules)
+    try:
+        return fn()
+    except _AuthFailure:
+        _rl_record(request, rules)
+        raise
+
+
+def _mask(ident: str) -> str:
+    s = ident or ""
+    return (s[:4] + "***" + s[-2:]) if len(s) > 6 else "***"
 
 
 def session_owner_id(request: Request) -> str | None:
@@ -179,6 +320,41 @@ class ManualUserCreateBody(BaseModel):
     admin_token: str = Field(..., min_length=8, max_length=256)
 
 
+def _check_challenge(r: Repository, ident: str, code: str) -> None:
+    """کد را با چالش ذخیره‌شده مقایسه می‌کند؛ بعد از ۵ تلاش اشتباه چالش پاک می‌شود.
+
+    موفق → بدون خطا برمی‌گردد (چالش هنوز پاک نشده). ناموفق → _AuthFailure.
+    """
+    row = r.get_otp_challenge(ident)
+    if not row:
+        raise _AuthFailure(status_code=400, detail="no code — request OTP first")
+    if int(row.get("attempts") or 0) >= OTP_MAX_ATTEMPTS:
+        r.delete_otp_challenge(ident)
+        raise _AuthFailure(status_code=429, detail=MSG_OTP_LOCKED)
+    try:
+        expired = datetime.now(timezone.utc) > _parse_iso_utc(str(row["expires_at"]))
+    except (TypeError, ValueError):
+        raise _AuthFailure(status_code=400, detail="invalid challenge") from None
+    if expired:
+        r.delete_otp_challenge(ident)
+        raise _AuthFailure(status_code=400, detail="code expired")
+    if not hmac.compare_digest(str(row["code_hash"]), _hash_otp(ident, code)):
+        attempts = r.register_otp_failure(int(row["id"]))
+        if attempts >= OTP_MAX_ATTEMPTS:
+            r.delete_otp_challenge(ident)
+            raise _AuthFailure(status_code=429, detail=MSG_OTP_LOCKED)
+        raise _AuthFailure(status_code=400, detail="wrong code")
+
+
+def _master_otp_allowed(phone: str) -> bool:
+    """کد مستر فقط برای شماره‌های INOTION_MASTER_OTP_PHONES و هرگز برای مدیرها."""
+    from inotion.web.attendance import identity_is_admin  # noqa: PLC0415
+
+    if phone not in settings_web.master_otp_phones():
+        return False
+    return not identity_is_admin(phone, phone, settings_web.attendance_admin_phones_raw())
+
+
 @router.post("/sms/request")
 def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]:
     if not settings_web.auth_enabled():
@@ -191,6 +367,8 @@ def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]
     allow = settings_web.allowed_phones()
     if allow is not None and phone not in allow:
         raise HTTPException(status_code=403, detail="phone not allowed")
+    rules = _request_rules(request, "sms", phone)
+    _rl_check(request, rules)
 
     r = Repository()
     try:
@@ -206,6 +384,7 @@ def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]
             except (TypeError, ValueError):
                 pass
 
+        _rl_record(request, rules)
         code = f"{secrets.randbelow(900_000) + 100_000:06d}"
         chash = _hash_otp(phone, code)
         exp = datetime.now(timezone.utc) + timedelta(minutes=_otp_ttl_minutes())
@@ -216,12 +395,13 @@ def sms_request_otp(request: Request, body: SmsOtpRequestBody) -> dict[str, Any]
 
     ok, detail = pishgam_otp.send_otp_sms(mobile=phone, code=code)
     if not ok:
+        logger.warning("SMS OTP send failed for %s: %s", _mask(phone), detail)
         r2 = Repository()
         try:
             r2.delete_otp_challenge(phone)
         finally:
             r2.close()
-        raise HTTPException(status_code=502, detail=detail)
+        raise HTTPException(status_code=502, detail=MSG_SMS_FAILED)
     return {"ok": True}
 
 
@@ -241,58 +421,46 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
     code = normalize_otp_code(body.code)
     name_in = (body.name or "").strip() or None
 
-    def _finish_sms_login(r: Repository) -> None:
+    def _require_name(r: Repository) -> None:
+        # قبل از پاک کردن چالش؛ وگرنه تلاش دوباره با نام «no code» می‌گیرد.
         existing = r.get_user_by_email(phone)
         has_name = bool(existing and (existing.get("name") or "").strip())
         if not has_name and not name_in:
             raise HTTPException(status_code=400, detail="نام کامل الزامی است")
-        r.upsert_user_phone(phone, name=name_in)
 
-    # Same master OTP fallback as Filimo_Analytics (works without SMS challenge).
-    master = os.environ.get("INOTION_MASTER_OTP", os.environ.get("MASTER_OTP", "")).strip()
-    if master and len(code) == len(master) and hmac.compare_digest(code, master):
+    def _verify() -> str | None:
+        master = settings_web.master_otp_code()
         r = Repository()
         try:
+            if (
+                master
+                and len(code) == len(master)
+                and hmac.compare_digest(code.encode("utf-8"), master.encode("utf-8"))
+                and _master_otp_allowed(phone)
+            ):
+                _require_name(r)
+                r.delete_otp_challenge(phone)
+                r.upsert_user_phone(phone, name=name_in)
+                user = r.get_user_by_login(phone)
+                return str(user["email"]) if user else phone
+            _check_challenge(r, phone, code)
+            _require_name(r)
             r.delete_otp_challenge(phone)
-            _finish_sms_login(r)
-            user = r.get_user_by_login(phone)
-            canonical = str(user["email"]) if user else phone
+            r.upsert_user_phone(phone, name=name_in)
+            return None
         finally:
             r.close()
-        request.session.clear()
-        request.session["phone"] = phone
-        request.session["email"] = canonical
-        return {"ok": True}
 
-    r = Repository()
-    try:
-        row = r.get_otp_challenge(phone)
-        if not row:
-            raise HTTPException(status_code=400, detail="no code — request OTP first")
-        try:
-            if datetime.now(timezone.utc) > _parse_iso_utc(str(row["expires_at"])):
-                r.delete_otp_challenge(phone)
-                raise HTTPException(status_code=400, detail="code expired")
-        except HTTPException:
-            raise
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="invalid challenge") from None
-
-        if not hmac.compare_digest(str(row["code_hash"]), _hash_otp(phone, code)):
-            raise HTTPException(status_code=400, detail="wrong code")
-
-        r.delete_otp_challenge(phone)
-        _finish_sms_login(r)
-    finally:
-        r.close()
-
+    canonical = _guard_failures(request, _verify_rules(request, phone), _verify)
     request.session.clear()
     request.session["phone"] = phone
+    if canonical:
+        request.session["email"] = canonical
     return {"ok": True}
 
 
 @router.post("/email/request")
-def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
+def email_request_otp(request: Request, body: EmailOtpRequestBody) -> dict[str, Any]:
     if not settings_web.auth_enabled():
         raise HTTPException(status_code=503, detail="auth disabled")
     if not settings_web.auth_method_enabled("email"):
@@ -303,6 +471,8 @@ def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
     allow = settings_web.allowed_emails()
     if allow is not None and email not in allow:
         raise HTTPException(status_code=403, detail="email not allowed")
+    rules = _request_rules(request, "email", email)
+    _rl_check(request, rules)
     r = Repository()
     try:
         row = r.get_otp_challenge(email)
@@ -313,6 +483,7 @@ def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
                     raise HTTPException(status_code=429, detail="too soon — wait before requesting a new code")
             except (TypeError, ValueError):
                 pass
+        _rl_record(request, rules)
         code = f"{secrets.randbelow(900_000) + 100_000:06d}"
         chash = _hash_otp(email, code)
         exp = datetime.now(timezone.utc) + timedelta(minutes=_otp_ttl_minutes())
@@ -324,12 +495,13 @@ def email_request_otp(body: EmailOtpRequestBody) -> dict[str, Any]:
     try:
         _send_email_otp(email, code)
     except Exception as exc:  # noqa: BLE001
+        logger.exception("email OTP send failed for %s", _mask(email))
         r2 = Repository()
         try:
             r2.delete_otp_challenge(email)
         finally:
             r2.close()
-        raise HTTPException(status_code=502, detail=f"email send failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail=MSG_EMAIL_FAILED) from exc
     return {"ok": True}
 
 
@@ -341,23 +513,23 @@ def email_verify_otp(request: Request, body: EmailOtpVerifyBody) -> dict[str, An
         raise HTTPException(status_code=503, detail="Email auth not enabled")
     email = body.email.strip().lower()
     code = normalize_otp_code(body.code)
-    r = Repository()
-    try:
-        row = r.get_otp_challenge(email)
-        if not row:
-            raise HTTPException(status_code=400, detail="no code — request OTP first")
-        if datetime.now(timezone.utc) > _parse_iso_utc(str(row["expires_at"])):
+
+    def _verify() -> None:
+        r = Repository()
+        try:
+            _check_challenge(r, email, code)
             r.delete_otp_challenge(email)
-            raise HTTPException(status_code=400, detail="code expired")
-        if not hmac.compare_digest(str(row["code_hash"]), _hash_otp(email, code)):
-            raise HTTPException(status_code=400, detail="wrong code")
-        r.delete_otp_challenge(email)
-        r.upsert_user_email(email)
-    finally:
-        r.close()
+            r.upsert_user_email(email)
+        finally:
+            r.close()
+
+    _guard_failures(request, _verify_rules(request, email), _verify)
     request.session.clear()
     request.session["email"] = email
     return {"ok": True}
+
+
+_DUMMY_PASSWORD_HASH = _hash_password(secrets.token_urlsafe(16))
 
 
 @router.post("/password/login")
@@ -367,17 +539,21 @@ def password_login(request: Request, body: PasswordLoginBody) -> dict[str, Any]:
     if not settings_web.auth_method_enabled("password"):
         raise HTTPException(status_code=503, detail="Password auth not enabled")
     email = body.email.strip().lower()
-    r = Repository()
-    try:
-        row = r.get_user_by_login(email)
-        if not row:
-            raise HTTPException(status_code=401, detail="invalid credentials")
-        if not _verify_password(body.password, row.get("password_hash")):
-            raise HTTPException(status_code=401, detail="invalid credentials")
-        canonical = str(row["email"])
-        phone = str(row["phone"]) if row.get("phone") else None
-    finally:
-        r.close()
+
+    def _login() -> tuple[str, str | None]:
+        r = Repository()
+        try:
+            row = r.get_user_by_login(email)
+            if not row:
+                _verify_password(body.password, _DUMMY_PASSWORD_HASH)  # زمان پاسخ یکسان
+                raise _AuthFailure(status_code=401, detail="invalid credentials")
+            if not _verify_password(body.password, row.get("password_hash")):
+                raise _AuthFailure(status_code=401, detail="invalid credentials")
+            return str(row["email"]), (str(row["phone"]) if row.get("phone") else None)
+        finally:
+            r.close()
+
+    canonical, phone = _guard_failures(request, _verify_rules(request, email), _login)
     request.session.clear()
     # Always bind session to canonical identity (phone account after merge).
     request.session["email"] = canonical
@@ -387,7 +563,7 @@ def password_login(request: Request, body: PasswordLoginBody) -> dict[str, Any]:
 
 
 @router.post("/manual/create-user")
-def manual_create_user(body: ManualUserCreateBody) -> dict[str, Any]:
+def manual_create_user(request: Request, body: ManualUserCreateBody) -> dict[str, Any]:
     """
     Emergency/manual provisioning when email OTP delivery fails.
     Protected by INOTION_ADMIN_BOOTSTRAP_TOKEN.
@@ -395,8 +571,13 @@ def manual_create_user(body: ManualUserCreateBody) -> dict[str, Any]:
     expected = os.environ.get("INOTION_ADMIN_BOOTSTRAP_TOKEN", "").strip()
     if not expected:
         raise HTTPException(status_code=503, detail="admin bootstrap token is not configured")
-    if not hmac.compare_digest(expected, body.admin_token.strip()):
-        raise HTTPException(status_code=403, detail="forbidden")
+
+    def _check_token() -> None:
+        given = body.admin_token.strip().encode("utf-8")
+        if not hmac.compare_digest(expected.encode("utf-8"), given):
+            raise _AuthFailure(status_code=403, detail="forbidden")
+
+    _guard_failures(request, [(f"bootstrap:ip:{client_ip(request)}", *VERIFY_PER_IP)], _check_token)
     email = body.email.strip().lower()
     if "@" not in email:
         raise HTTPException(status_code=400, detail="invalid email")

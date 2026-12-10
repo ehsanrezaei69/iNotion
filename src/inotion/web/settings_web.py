@@ -40,8 +40,47 @@ def auth_method_enabled(name: Literal["sms", "google", "email", "password"]) -> 
     return name in auth_methods()
 
 
+DEFAULT_SESSION_SECRET = "dev-only-change-INOTION_SESSION_SECRET"
+MIN_SESSION_SECRET_LEN = 32
+# مقدارهای نمونهٔ مستندات/فایل env که نباید در تولید بمانند
+_PLACEHOLDER_SECRETS = {
+    DEFAULT_SESSION_SECRET,
+    "حداقل-۳۲-کاراکتر-تصادفی-قوی-تغییر-بده",
+}
+
+
 def session_secret() -> str:
-    return os.environ.get("INOTION_SESSION_SECRET", "dev-only-change-INOTION_SESSION_SECRET")
+    return os.environ.get("INOTION_SESSION_SECRET", DEFAULT_SESSION_SECRET)
+
+
+def session_secret_is_weak() -> bool:
+    s = session_secret().strip()
+    return s in _PLACEHOLDER_SECRETS or len(s) < MIN_SESSION_SECRET_LEN
+
+
+def session_max_age_seconds() -> int:
+    return 30 * 24 * 3600
+
+
+def master_otp_code() -> str:
+    return os.environ.get("INOTION_MASTER_OTP", os.environ.get("MASTER_OTP", "")).strip()
+
+
+def master_otp_phones() -> set[str]:
+    """شماره‌هایی که کد مستر فقط برای آن‌ها کار می‌کند. خالی یعنی کد مستر خاموش است."""
+    from inotion.web.ir_phone import normalize_ir_mobile  # noqa: PLC0415
+
+    raw = os.environ.get("INOTION_MASTER_OTP_PHONES", "").strip()
+    out: set[str] = set()
+    for part in raw.split(","):
+        n = normalize_ir_mobile(part.strip()) if part.strip() else None
+        if n:
+            out.add(n)
+    return out
+
+
+def docs_enabled() -> bool:
+    return os.environ.get("INOTION_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
 
 
 def otp_pepper() -> str:
@@ -83,6 +122,18 @@ def pishgam_token() -> str | None:
     return t or None
 
 
+PISHGAM_REQUIRED_ENV = (
+    "INOTION_PISHGAM_TOKEN",
+    "INOTION_PISHGAM_OTP_ID",
+    "INOTION_PISHGAM_SENDER_NUMBER",
+)
+
+
+def missing_pishgam_env() -> list[str]:
+    """متغیرهایی که pishgam_otp.send_otp_sms لازم دارد و تنظیم نشده‌اند."""
+    return [k for k in PISHGAM_REQUIRED_ENV if not os.environ.get(k, "").strip()]
+
+
 def oauth_scopes() -> list[str]:
     return [
         "openid",
@@ -96,6 +147,9 @@ def cors_allow_regex() -> str:
     custom = os.environ.get("INOTION_CORS_ORIGIN_REGEX", "").strip()
     if custom:
         return custom
+    if cookie_secure():
+        # تولید: فقط دامنهٔ اصلی؛ localhost با کوکی نشست مجاز نیست.
+        return r"https://task\.a1pardis\.ir"
     return r"https?://(127\.0\.0\.1|localhost|task\.a1pardis\.ir)(:\d+)?"
 
 

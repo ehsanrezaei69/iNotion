@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import logging
+import os
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
+
+logger = logging.getLogger(__name__)
+
+# init_schema می‌نویسد و قفل نوشتن SQLite را می‌گیرد؛ برای هر فایل در هر پروسه یک بار کافی است.
+_SCHEMA_READY: set[tuple[str, int, int]] = set()
+_SCHEMA_LOCK = threading.Lock()
 
 
 def _now_iso() -> str:
@@ -26,6 +35,30 @@ def connect(db_file: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     return conn
+
+
+def _schema_key(db_file: Path) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(db_file)
+    except OSError:
+        return None
+    # inode را هم در کلید می‌گذاریم تا اگر فایل پاک و دوباره ساخته شد، اسکیما دوباره اجرا شود.
+    return (str(Path(db_file).resolve()), int(st.st_dev), int(st.st_ino))
+
+
+def ensure_schema(conn: sqlite3.Connection, db_file: Path) -> None:
+    """init_schema فقط یک بار برای هر فایل دیتابیس در هر پروسه."""
+    key = _schema_key(db_file)
+    if key is not None and key in _SCHEMA_READY:
+        return
+    with _SCHEMA_LOCK:
+        key = _schema_key(db_file)
+        if key is not None and key in _SCHEMA_READY:
+            return
+        init_schema(conn)
+        key = _schema_key(db_file)
+        if key is not None:
+            _SCHEMA_READY.add(key)
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -75,7 +108,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             title TEXT NOT NULL,
             body TEXT,
             status TEXT NOT NULL DEFAULT 'todo'
-                CHECK (status IN ('todo', 'doing', 'done')),
+                CHECK (length(trim(status)) > 0),
             due_at TEXT,
             calendar_event_id TEXT,
             position INTEGER NOT NULL DEFAULT 0,
@@ -110,6 +143,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             filename TEXT NOT NULL,
             stored_path TEXT NOT NULL,
             size_bytes INTEGER,
+            uploaded_by TEXT,
+            content_type TEXT,
             created_at TEXT NOT NULL
         );
 
@@ -161,6 +196,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             phone TEXT NOT NULL,
             code_hash TEXT NOT NULL,
             expires_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
 
@@ -288,6 +324,12 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone);
         """
     )
+
+    otp_cols = {r[1] for r in conn.execute("PRAGMA table_info(otp_challenges)").fetchall()}
+    _add_col(conn, otp_cols, "otp_challenges", "attempts", "INTEGER NOT NULL DEFAULT 0")
+    att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attachments)").fetchall()}
+    _add_col(conn, att_cols, "attachments", "uploaded_by", "TEXT")
+    _add_col(conn, att_cols, "attachments", "content_type", "TEXT")
 
     # step 2: add missing columns to boards BEFORE creating board-related indices
     bc = {r[1] for r in conn.execute("PRAGMA table_info(boards)").fetchall()}
@@ -608,8 +650,18 @@ def _seed_board_columns(conn: sqlite3.Connection) -> None:
             )
 
 
+def _fk_violations(conn: sqlite3.Connection) -> int:
+    return len(conn.execute("PRAGMA foreign_key_check").fetchall())
+
+
 def _drop_task_status_enum(conn: sqlite3.Connection) -> None:
-    """وضعیت تسک دیگر به سه مقدار ثابت محدود نیست؛ هر لیست برد کلید خودش را دارد."""
+    """وضعیت تسک دیگر به سه مقدار ثابت محدود نیست؛ هر لیست برد کلید خودش را دارد.
+
+    بازسازی جدول tasks طبق روش ۱۲ مرحله‌ای SQLite. «PRAGMA foreign_keys = OFF» داخل
+    تراکنش باز بی‌اثر است؛ اگر روشن بماند DROP TABLE tasks همهٔ کامنت‌ها، پیوست‌ها،
+    یادآورها، فعالیت‌ها، زمان‌ها و برچسب‌ها را cascade پاک می‌کند. پس اول تراکنش باز را
+    commit می‌کنیم، FK را خاموش و بررسی می‌کنیم، و بازسازی را در یک تراکنش صریح انجام می‌دهیم.
+    """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
     ).fetchone()
@@ -625,30 +677,52 @@ def _drop_task_status_enum(conn: sqlite3.Connection) -> None:
     )
     if new_sql == sql:
         return
-    new_sql = new_sql.replace("CREATE TABLE tasks", "CREATE TABLE tasks__cols", 1)
-    if not new_sql.rstrip().endswith(";"):
-        new_sql = new_sql.rstrip() + ";"
+    new_sql = re.sub(
+        r"^\s*CREATE\s+TABLE\s+(?:\"tasks\"|tasks)\b", "CREATE TABLE tasks__cols", new_sql, count=1,
+        flags=re.IGNORECASE,
+    )
+    if "tasks__cols" not in new_sql:
+        raise RuntimeError("tasks rebuild: unexpected CREATE TABLE statement")
     names = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()]
-    colsql = ", ".join(names)
+    colsql = ", ".join(f'"{n}"' for n in names)
+
+    if conn.in_transaction:
+        conn.commit()
     conn.execute("PRAGMA foreign_keys = OFF")
+    fk_state = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    if int(fk_state) != 0:
+        raise RuntimeError("tasks rebuild aborted: could not disable foreign keys")
     try:
-        conn.executescript(
-            f"""
-            {new_sql};
-            INSERT INTO tasks__cols ({colsql}) SELECT {colsql} FROM tasks;
-            DROP TABLE tasks;
-            ALTER TABLE tasks__cols RENAME TO tasks;
-            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-            CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
-            CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position);
-            CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email);
-            CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_email);
-            """
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            before = _fk_violations(conn)
+            conn.execute("DROP TABLE IF EXISTS tasks__cols")
+            conn.execute(new_sql)
+            conn.execute(f"INSERT INTO tasks__cols ({colsql}) SELECT {colsql} FROM tasks")
+            conn.execute("DROP TABLE tasks")
+            conn.execute("ALTER TABLE tasks__cols RENAME TO tasks")
+            for stmt in (
+                "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_email)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(board_id)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)",
+                "CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_email)",
+            ):
+                conn.execute(stmt)
+            after = _fk_violations(conn)
+            if after > before:
+                raise RuntimeError(
+                    f"tasks rebuild aborted: foreign_key_check found {after - before} new violations"
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+    logger.info("tasks table rebuilt without fixed status CHECK")
 
 
 def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
