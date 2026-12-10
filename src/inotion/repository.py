@@ -7,9 +7,10 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from inotion.db import connect, ensure_schema
-from inotion.paths import db_path
+from inotion.paths import db_path, default_timezone
 
 
 def _utc_now_iso() -> str:
@@ -40,8 +41,17 @@ _DEFAULT_COLUMNS = (
 _MAX_BOARD_COLUMNS = 8
 
 
+def _local_today() -> date:
+    """«امروز» به وقت محلی تیم (INOTION_TZ، پیش‌فرض Asia/Tehran)، نه UTC سرور."""
+    try:
+        tz = ZoneInfo(default_timezone() or "Asia/Tehran")
+    except Exception:  # noqa: BLE001
+        tz = ZoneInfo("Asia/Tehran")
+    return datetime.now(tz).date()
+
+
 def _today_str() -> str:
-    return date.today().isoformat()
+    return _local_today().isoformat()
 
 
 class Repository:
@@ -150,6 +160,37 @@ class Repository:
             ).fetchone()
             return shared is not None
         return self.board_exists(bid)
+
+    def board_role(self, board_id: int) -> str | None:
+        """'owner' | 'editor' | 'viewer' | None (بدون دسترسی)."""
+        bid = int(board_id)
+        if not self._owner:
+            return "owner" if self.board_exists(bid) else None
+        row = self._conn.execute(
+            "SELECT owner_email FROM boards WHERE id = ?", (bid,)
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row["owner_email"] or "").strip().lower() == self._owner:
+            return "owner"
+        member = self._conn.execute(
+            "SELECT role FROM board_members WHERE board_id = ? AND user_email = ?",
+            (bid, self._owner),
+        ).fetchone()
+        if member is None:
+            return None
+        return "editor" if str(member["role"] or "") == "editor" else "viewer"
+
+    def board_writable(self, board_id: int) -> bool:
+        return self.board_role(board_id) in ("owner", "editor")
+
+    def task_in_scope(self, task_id: int) -> bool:
+        """تسک در محدودهٔ این مخزن هست؟ (برای مخزن برد: فقط تسک‌های همان برد)."""
+        tw, tp = self._task_where_sql("tasks")
+        row = self._conn.execute(
+            f"SELECT 1 FROM tasks WHERE id = ?{tw}", (int(task_id), *tp)
+        ).fetchone()
+        return row is not None
 
     def _default_board_id(self) -> int:
         owner = self._owner_insert_value()
@@ -335,6 +376,12 @@ class Repository:
     ) -> int:
         now = _utc_now_iso()
         bid = self._resolve_board_for_insert(board_id)
+        if parent_id is not None:
+            prow = self._conn.execute(
+                "SELECT board_id FROM tasks WHERE id = ?", (int(parent_id),)
+            ).fetchone()
+            if prow is None or prow["board_id"] is None or int(prow["board_id"]) != int(bid):
+                raise ValueError("تسک والد در این برد پیدا نشد")
         status = self._status_for_insert(bid, status, parent_id)
         pos = (
             self._next_position(status, bid)
@@ -575,7 +622,7 @@ class Repository:
     def list_today(self) -> list[dict[str, Any]]:
         """Root tasks due today or currently in progress."""
         today = _today_str()
-        where = ["(t.due_at = ? OR t.status = 'doing')", "t.parent_id IS NULL"]
+        where = ["(substr(t.due_at, 1, 10) = ? OR t.status = 'doing')", "t.parent_id IS NULL"]
         params: list[Any] = [today]
         if self._owner:
             where.append("t.owner_email = ?")
@@ -607,8 +654,13 @@ class Repository:
     def list_upcoming(self, days: int = 14) -> list[dict[str, Any]]:
         """Root tasks due in the next N days."""
         today = _today_str()
-        end = (date.today() + timedelta(days=days)).isoformat()
-        where = ["t.due_at IS NOT NULL", "t.due_at >= ?", "t.due_at <= ?", "t.parent_id IS NULL"]
+        end = (_local_today() + timedelta(days=days)).isoformat()
+        where = [
+            "t.due_at IS NOT NULL",
+            "substr(t.due_at, 1, 10) >= ?",
+            "substr(t.due_at, 1, 10) <= ?",
+            "t.parent_id IS NULL",
+        ]
         params: list[Any] = [today, end]
         if self._owner:
             where.append("t.owner_email = ?")
@@ -678,6 +730,8 @@ class Repository:
         return [dict(r) for r in self._conn.execute(sql, (me, me, me, me)).fetchall()]
 
     def list_subtasks(self, parent_id: int) -> list[dict[str, Any]]:
+        if not self.task_in_scope(parent_id):
+            return []
         sql = """
             SELECT t.*,
               (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND IFNULL(r.sent, 0) = 0 ORDER BY r.remind_at ASC LIMIT 1) AS reminder_at,
@@ -1230,12 +1284,8 @@ class Repository:
         if mirror_id:
             mid = int(mirror_id)
             self._conn.execute("DELETE FROM tasks WHERE id=? OR parent_id=?", (mid, mid))
-        home = self._primary_board_id(owner)
-        if home and int(row.get("board_id") or 0) != home:
-            self._conn.execute(
-                "UPDATE tasks SET board_id=? WHERE id=?",
-                (home, int(row["id"])),
-            )
+        # تسک اصلی روی همان بردی می‌ماند که ساخته شده (مثلاً برد اشتراکی)؛
+        # فقط نسخهٔ مسئول روی برد اصلی خود مسئول ساخته می‌شود.
         now = _utc_now_iso()
         pos = self._prepend_position("todo", dest)
         cur = self._conn.execute(
@@ -1372,20 +1422,57 @@ class Repository:
 
     # ── Attachments ───────────────────────────────────────────────────────────
 
-    def add_attachment(self, task_id: int, filename: str, stored_path: str, size_bytes: int | None = None) -> int:
+    def add_attachment(
+        self,
+        task_id: int,
+        filename: str,
+        stored_path: str,
+        size_bytes: int | None = None,
+        *,
+        uploaded_by: str | None = None,
+        content_type: str | None = None,
+    ) -> int:
         now = _utc_now_iso()
         cur = self._conn.execute(
-            "INSERT INTO attachments(task_id, filename, stored_path, size_bytes, created_at) VALUES (?,?,?,?,?)",
-            (task_id, filename, stored_path, size_bytes, now),
+            """
+            INSERT INTO attachments(
+              task_id, filename, stored_path, size_bytes, uploaded_by, content_type, created_at
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            (
+                task_id,
+                filename,
+                stored_path,
+                size_bytes,
+                (uploaded_by or "").strip().lower() or None,
+                content_type,
+                now,
+            ),
         )
         self._conn.commit()
         return int(cur.lastrowid)
 
     def list_attachments(self, task_id: int) -> list[dict[str, Any]]:
+        if not self.task_in_scope(task_id):
+            return []
         rows = self._conn.execute(
             "SELECT * FROM attachments WHERE task_id = ? ORDER BY id ASC", (task_id,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_attachment(self, att_id: int) -> dict[str, Any] | None:
+        """پیوست به‌همراه برد تسک و مالک برد (برای بررسی دسترسی)."""
+        row = self._conn.execute(
+            """
+            SELECT a.*, t.board_id AS board_id, b.owner_email AS board_owner
+            FROM attachments a
+            JOIN tasks t ON t.id = a.task_id
+            LEFT JOIN boards b ON b.id = t.board_id
+            WHERE a.id = ?
+            """,
+            (int(att_id),),
+        ).fetchone()
+        return dict(row) if row else None
 
     def delete_attachment(self, att_id: int) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
@@ -1399,6 +1486,8 @@ class Repository:
     # ── Comments ──────────────────────────────────────────────────────────────
 
     def add_comment(self, task_id: int, author_email: str, body: str) -> int:
+        if not self.task_in_scope(task_id):
+            raise ValueError("task not found")
         now = _utc_now_iso()
         cur = self._conn.execute(
             "INSERT INTO task_comments(task_id, author_email, body, created_at) VALUES (?,?,?,?)",
@@ -1409,10 +1498,26 @@ class Repository:
         return int(cur.lastrowid)
 
     def list_comments(self, task_id: int) -> list[dict[str, Any]]:
+        if not self.task_in_scope(task_id):
+            return []
         rows = self._conn.execute(
             "SELECT * FROM task_comments WHERE task_id = ? ORDER BY id ASC", (task_id,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_comment(self, comment_id: int) -> dict[str, Any] | None:
+        """کامنت به‌همراه برد تسک و مالک برد (برای بررسی دسترسی)."""
+        row = self._conn.execute(
+            """
+            SELECT c.*, t.board_id AS board_id, b.owner_email AS board_owner
+            FROM task_comments c
+            JOIN tasks t ON t.id = c.task_id
+            LEFT JOIN boards b ON b.id = t.board_id
+            WHERE c.id = ?
+            """,
+            (int(comment_id),),
+        ).fetchone()
+        return dict(row) if row else None
 
     def delete_comment(self, comment_id: int) -> bool:
         cur = self._conn.execute("DELETE FROM task_comments WHERE id = ?", (comment_id,))
@@ -1430,6 +1535,8 @@ class Repository:
         self._conn.commit()
 
     def list_activity(self, task_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        if not self.task_in_scope(task_id):
+            return []
         rows = self._conn.execute(
             "SELECT * FROM task_activity WHERE task_id = ? ORDER BY id DESC LIMIT ?",
             (task_id, limit),
@@ -1970,7 +2077,14 @@ class Repository:
         self._conn.commit()
         return (cur.rowcount or 0) > 0
 
-    def list_users(self, q: str = "", limit: int = 20, *, named_only: bool = True) -> list[dict[str, Any]]:
+    def list_users(
+        self,
+        q: str = "",
+        limit: int = 20,
+        *,
+        named_only: bool = True,
+        force_named: bool = False,
+    ) -> list[dict[str, Any]]:
         """Search users by name/username/email/phone for assign/share pickers.
 
         By default only returns users that have a non-empty display name.
@@ -1982,7 +2096,7 @@ class Repository:
         qn = q.strip().lower()
         digits = "".join(ch for ch in qn if ch.isdigit())
         identity_search = bool(qn) and ("@" in qn or len(digits) >= 4)
-        require_named = named_only and not identity_search
+        require_named = force_named or (named_only and not identity_search)
         named_sql = "AND name IS NOT NULL AND trim(name) != ''" if require_named else ""
         if not qn:
             rows = self._conn.execute(
@@ -2141,6 +2255,18 @@ class Repository:
     def delete_otp_challenge(self, phone: str) -> None:
         self._conn.execute("DELETE FROM otp_challenges WHERE phone = ?", (phone,))
         self._conn.commit()
+
+    def register_otp_failure(self, challenge_id: int) -> int:
+        """یک تلاش اشتباه ثبت می‌کند و تعداد کل تلاش‌های اشتباه را برمی‌گرداند."""
+        self._conn.execute(
+            "UPDATE otp_challenges SET attempts = IFNULL(attempts, 0) + 1 WHERE id = ?",
+            (int(challenge_id),),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT attempts FROM otp_challenges WHERE id = ?", (int(challenge_id),)
+        ).fetchone()
+        return int(row["attempts"] or 0) if row else 0
 
     # ── Attendance ────────────────────────────────────────────────────────────
 

@@ -619,6 +619,7 @@ def test_admin_late_rules_api_and_tool(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("INOTION_COOKIE_SECURE", "0")
     admin = _authed(tmp_path, monkeypatch, "09125080014", "احسان محمدرضایی")
     monkeypatch.setenv("INOTION_MASTER_OTP", "135790")
+    monkeypatch.setenv("INOTION_MASTER_OTP_PHONES", "09120000005")
     repo = Repository()
     repo.upsert_user_phone("09120000001", name="امیرپارسا نوری")
     repo.upsert_user_phone("09120000002", name="Amirparsa Noori")
@@ -851,6 +852,7 @@ def test_admin_staff_home_matches_employee_view(tmp_path: Path, monkeypatch: pyt
 
     denied = TestClient(admin.app)
     monkeypatch.setenv("INOTION_MASTER_OTP", "135790")
+    monkeypatch.setenv("INOTION_MASTER_OTP_PHONES", staff_phone)
     assert denied.post(
         "/api/auth/sms/verify",
         json={"phone": staff_phone, "code": "135790", "name": "همکار نمونه"},

@@ -1,33 +1,52 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import logging
 import mimetypes
 import os
-import traceback
+import re
+import secrets
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from inotion.paths import data_dir, default_timezone
+from inotion.paths import attachments_dir, default_timezone, legacy_attachments_dir
 from inotion.repository import Repository
 from inotion.util_dt import parse_local_datetime
 from inotion.web import attendance as att, auth_routes, settings_web
 from inotion.web.agent_runner import stream_agent
+from inotion.web.ir_phone import normalize_ir_mobile
 from inotion.web.voice_transcribe import transcribe_audio
 
 mimetypes.add_type("font/woff2", ".woff2")
 mimetypes.add_type("font/woff", ".woff")
 
+logger = logging.getLogger(__name__)
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-ATTACHMENTS_DIR = data_dir() / "attachments"
-ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_VOICE_BYTES = 10 * 1024 * 1024
+# اضافهٔ مجاز Content-Length نسبت به سقف فایل (boundary و هدرهای multipart)
+_MULTIPART_SLACK = 64 * 1024
+
+MSG_READ_ONLY = "دسترسی شما به این برد فقط خواندنی است"
+MSG_TOO_LARGE = "حجم فایل بیش از ۱۰ مگابایت است"
+MSG_AGENT_FAILED = "خطای داخلی در اجرای دستیار؛ کمی بعد دوباره تلاش کنید"
+MSG_NOT_ALLOWED = "اجازهٔ این کار را ندارید"
 
 
 # ── Pydantic models ───────────────────────────────────────────────────────────
@@ -160,6 +179,16 @@ def _resolve_agent_ai_provider(r: Repository, payload_ai: str | None) -> str:
     return r.get_ai_provider()
 
 
+def require_login(request: Request) -> str | None:
+    """۴۰۱ اگر ورود فعال است و نشست ندارد؛ شناسهٔ کاربر را برمی‌گرداند."""
+    if not settings_web.auth_enabled():
+        return None
+    owner = _session_owner(request)
+    if not owner:
+        raise HTTPException(status_code=401, detail="login required")
+    return owner
+
+
 def get_repo_dashboard(request: Request) -> Iterator[Repository]:
     if settings_web.auth_enabled():
         owner = _session_owner(request)
@@ -174,25 +203,35 @@ def get_repo_dashboard(request: Request) -> Iterator[Repository]:
         r.close()
 
 
-def get_repo_board(board_id: int, request: Request) -> Iterator[Repository]:
+def _open_board_repo(board_id: int, request: Request, *, write: bool) -> Repository:
+    """یک Repository محدود به برد؛ ۴۰۴ بدون دسترسی، ۴۰۳ برای نوشتن با نقش بیننده."""
     if settings_web.auth_enabled():
         owner = _session_owner(request)
         if not owner:
             raise HTTPException(status_code=401, detail="login required")
-        probe = Repository(owner_email=owner)
-        if not probe.board_owned(board_id):
-            probe.close()
-            raise HTTPException(status_code=404, detail="board not found")
-        probe.close()
         r = Repository(owner_email=owner, board_id=board_id)
-        if not r.board_exists(board_id):
-            r.close()
-            raise HTTPException(status_code=404, detail="board not found")
     else:
         r = Repository(board_id=board_id)
-        if not r.board_exists(board_id):
-            r.close()
-            raise HTTPException(status_code=404, detail="board not found")
+    role = r.board_role(board_id)
+    if role is None:
+        r.close()
+        raise HTTPException(status_code=404, detail="board not found")
+    if write and role not in ("owner", "editor"):
+        r.close()
+        raise HTTPException(status_code=403, detail=MSG_READ_ONLY)
+    return r
+
+
+def get_repo_board(board_id: int, request: Request) -> Iterator[Repository]:
+    r = _open_board_repo(board_id, request, write=False)
+    try:
+        yield r
+    finally:
+        r.close()
+
+
+def get_repo_board_write(board_id: int, request: Request) -> Iterator[Repository]:
+    r = _open_board_repo(board_id, request, write=True)
     try:
         yield r
     finally:
@@ -201,6 +240,267 @@ def get_repo_board(board_id: int, request: Request) -> Iterator[Repository]:
 
 RepoDash = Annotated[Repository, Depends(get_repo_dashboard)]
 RepoBoard = Annotated[Repository, Depends(get_repo_board)]
+RepoBoardW = Annotated[Repository, Depends(get_repo_board_write)]
+LoginRequired = Annotated[str | None, Depends(require_login)]
+
+
+def _require_task(r: Repository, task_id: int) -> None:
+    """تسک باید روی همان بردِ مسیر باشد؛ وگرنه ۴۰۴ (جلوگیری از IDOR)."""
+    if not r.task_in_scope(task_id):
+        raise HTTPException(status_code=404, detail="task not found")
+
+
+def _same_identity(a: str | None, b: str | None) -> bool:
+    x = (a or "").strip().lower()
+    return bool(x) and x == (b or "").strip().lower()
+
+
+def _child_write_allowed(r: Repository, board_id: int | None, author: str | None) -> None:
+    """حذف کامنت/پیوست: دسترسی به برد + (نویسنده یا مالک برد) + نقش غیر بیننده."""
+    role = r.board_role(int(board_id)) if board_id is not None else None
+    if role is None:
+        raise HTTPException(status_code=404, detail="not found")
+    if role not in ("owner", "editor"):
+        raise HTTPException(status_code=403, detail=MSG_READ_ONLY)
+    if role == "owner" or _same_identity(author, r.owner_email):
+        return
+    raise HTTPException(status_code=403, detail=MSG_NOT_ALLOWED)
+
+
+# ── Uploads ───────────────────────────────────────────────────────────────────
+
+_SAFE_CTYPE = re.compile(r"^[A-Za-z0-9][\w.+-]{0,63}/[A-Za-z0-9][\w.+-]{0,99}$")
+_UNSAFE_NAME = re.compile(r"[^\w.\- ()\[\]]+", re.UNICODE)
+
+
+async def _read_limited(upload: UploadFile, limit: int) -> bytes:
+    data = await upload.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail=MSG_TOO_LARGE)
+    return data
+
+
+def _clean_content_type(raw: str | None, filename: str) -> str:
+    ct = (raw or "").split(";", 1)[0].strip().lower()
+    if ct and _SAFE_CTYPE.match(ct):
+        return ct
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "application/octet-stream"
+
+
+def _safe_stored_name(filename: str) -> str:
+    base = Path(filename.replace("\\", "/")).name.strip() or "upload"
+    base = _UNSAFE_NAME.sub("_", base).strip(" .") or "upload"
+    stem, ext = os.path.splitext(base)
+    return f"{secrets.token_hex(8)}_{stem[:80]}{ext[:16]}"
+
+
+def _attachment_roots() -> list[Path]:
+    roots: list[Path] = []
+    for root in (attachments_dir(), legacy_attachments_dir()):
+        try:
+            rr = root.resolve()
+        except OSError:
+            continue
+        if rr not in roots:
+            roots.append(rr)
+    return roots
+
+
+def _attachment_file(info: dict[str, Any]) -> Path | None:
+    """مسیر واقعی فایل پیوست، فقط داخل پوشه‌های پیوست (مسیر جدید یا قدیمی)."""
+    roots = _attachment_roots()
+    stored = str(info.get("stored_path") or "")
+    if not stored:
+        return None
+    name = Path(stored).name
+    candidates = [Path(stored)] + [root / str(info.get("task_id")) / name for root in roots]
+    for cand in candidates:
+        try:
+            real = cand.resolve()
+        except OSError:
+            continue
+        if not any(real.is_relative_to(root) for root in roots):
+            continue
+        if real.is_file():
+            return real
+    return None
+
+
+def _content_disposition(filename: str) -> str:
+    ascii_name = filename.encode("ascii", "ignore").decode().replace('"', "").replace("\\", "")
+    ascii_name = re.sub(r"[\r\n]", "", ascii_name).strip() or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
+def _public_attachment(row: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in row.items() if k not in ("stored_path", "board_owner")}
+    out["download_url"] = f"/api/attachments/{int(row['id'])}/download"
+    return out
+
+
+def _warn_legacy_attachments() -> None:
+    try:
+        new = attachments_dir().resolve()
+        old = legacy_attachments_dir().resolve()
+        if old == new or not old.is_dir():
+            return
+        if any(p.is_file() for p in old.rglob("*")):
+            logger.warning(
+                "Attachments exist in the legacy directory %s but new uploads go to %s. "
+                "Copy them (e.g. `cp -a %s/. %s/`) so they survive container rebuilds; "
+                "downloads still fall back to the legacy path meanwhile.",
+                old, new, old, new,
+            )
+    except OSError:
+        logger.exception("could not inspect legacy attachments directory")
+
+
+# ── Security headers / CSP ────────────────────────────────────────────────────
+
+_CSP_BASE: dict[str, str] = {
+    "default-src": "'self'",
+    "script-src": "'self'",
+    "style-src": "'self' 'unsafe-inline'",
+    "img-src": "'self' data: blob:",
+    "font-src": "'self' data:",
+    "connect-src": "'self'",
+    "media-src": "'self' blob:",
+    "object-src": "'none'",
+    "frame-ancestors": "'none'",
+    "base-uri": "'self'",
+    "form-action": "'self'",
+}
+
+# UI قدیمی (/old): Sortable از jsDelivr، فونت گوگل، و onclick درون‌خطی.
+_CSP_LEGACY_EXTRA = {
+    "script-src": "'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "style-src": "'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src": "'self' data: https://fonts.gstatic.com",
+}
+
+_CSP_DOCS_EXTRA = {
+    "script-src": "'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "style-src": "'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "img-src": "'self' data: blob: https://fastapi.tiangolo.com",
+}
+
+_INLINE_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
+_SPA_CSP_CACHE: dict[str, Any] = {}
+
+
+def _csp(extra: dict[str, str] | None = None, script_hashes: list[str] | None = None) -> str:
+    policy = dict(_CSP_BASE)
+    policy.update(extra or {})
+    if script_hashes:
+        policy["script-src"] = policy["script-src"] + " " + " ".join(script_hashes)
+    return "; ".join(f"{k} {v}" for k, v in policy.items())
+
+
+def inline_script_hashes(html: str) -> list[str]:
+    """sha256 اسکریپت‌های درون‌خطی index.html (مثل اسکریپت تم گلس) برای CSP."""
+    out: list[str] = []
+    for attrs, body in _INLINE_SCRIPT_RE.findall(html):
+        if re.search(r"\bsrc\s*=", attrs, re.IGNORECASE) or not body.strip():
+            continue
+        # مرورگر پیش از هش، CRLF را به LF تبدیل می‌کند.
+        text = body.replace("\r\n", "\n").replace("\r", "\n")
+        digest = base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode()
+        token = f"'sha256-{digest}'"
+        if token not in out:
+            out.append(token)
+    return out
+
+
+def _spa_csp() -> str:
+    p = STATIC_DIR / "index.html"
+    try:
+        mtime = p.stat().st_mtime_ns
+    except OSError:
+        return _csp()
+    cached = _SPA_CSP_CACHE.get(str(p))
+    if cached and cached[0] == mtime:
+        return cached[1]
+    try:
+        html = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _csp()
+    if "cdn.jsdelivr.net" in html:
+        # نسخهٔ قدیمی (فقط در توسعه، وقتی build گلس روی static سوار نشده)
+        policy = _csp(_CSP_LEGACY_EXTRA)
+    else:
+        policy = _csp(script_hashes=inline_script_hashes(html))
+    _SPA_CSP_CACHE[str(p)] = (mtime, policy)
+    return policy
+
+
+def csp_for_path(path: str) -> str:
+    if path == "/old" or path.startswith("/old/"):
+        return _csp(_CSP_LEGACY_EXTRA)
+    if settings_web.docs_enabled() and (path.startswith("/docs") or path.startswith("/redoc")):
+        return _csp(_CSP_DOCS_EXTRA)
+    return _spa_csp()
+
+
+class SecurityHeadersMiddleware:
+    """هدرهای امنیتی روی همهٔ پاسخ‌ها؛ CSP فقط برای HTML."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "/")
+        secure = settings_web.cookie_secure()
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                if secure:
+                    headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+                ctype = (headers.get("content-type") or "").lower()
+                if ctype.startswith("text/html") and "content-security-policy" not in headers:
+                    headers["Content-Security-Policy"] = csp_for_path(path)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+_UPLOAD_PATH_RE = re.compile(r"^/api/task-boards/\d+/tasks/\d+/attachments/?$")
+
+
+class UploadSizeLimitMiddleware:
+    """درخواست آپلود بزرگ‌تر از سقف را قبل از خواندن بدنه رد می‌کند (Content-Length)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("method") == "POST":
+            path = str(scope.get("path") or "")
+            limit = None
+            if path == "/api/voice/transcribe":
+                limit = MAX_VOICE_BYTES
+            elif _UPLOAD_PATH_RE.match(path):
+                limit = MAX_ATTACHMENT_BYTES
+            if limit is not None:
+                for k, v in scope.get("headers") or []:
+                    if k == b"content-length":
+                        try:
+                            size = int(v.decode("latin-1"))
+                        except ValueError:
+                            size = 0
+                        if size > limit + _MULTIPART_SLACK:
+                            resp = JSONResponse({"detail": MSG_TOO_LARGE}, status_code=413)
+                            await resp(scope, receive, send)
+                            return
+                        break
+        await self.app(scope, receive, send)
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
@@ -208,6 +508,11 @@ RepoBoard = Annotated[Repository, Depends(get_repo_board)]
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings_web.auth_enabled():
+        if settings_web.session_secret_is_weak():
+            raise RuntimeError(
+                "INOTION_SESSION_SECRET must be a random value of at least "
+                f"{settings_web.MIN_SESSION_SECRET_LEN} characters when auth is enabled"
+            )
         methods = settings_web.auth_methods()
         if "google" in methods:
             if not settings_web.google_redirect_uri():
@@ -222,19 +527,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if "email" in methods:
             if not os.environ.get("INOTION_SMTP_HOST", "").strip():
                 raise RuntimeError("Email auth requires SMTP env vars")
+    _warn_legacy_attachments()
     yield
 
 
 # ── App factory ───────────────────────────────────────────────────────────────
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="iNotion Web", version="0.8", lifespan=lifespan)
+    docs = settings_web.docs_enabled()
+    app = FastAPI(
+        title="iNotion Web",
+        version="0.8",
+        lifespan=lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
+    app.state.auth_rate_limiter = auth_routes.RateLimiter()
 
     app.add_middleware(
         SessionMiddleware,
         secret_key=settings_web.session_secret(),
         session_cookie="inotion_session",
-        max_age=365 * 24 * 3600,  # 1 year
+        max_age=settings_web.session_max_age_seconds(),  # 30 days
         same_site="lax",
         https_only=settings_web.cookie_secure(),
     )
@@ -256,6 +571,9 @@ def create_app() -> FastAPI:
         elif path.endswith(".woff"):
             response.headers["content-type"] = "font/woff"
         return response
+
+    app.add_middleware(UploadSizeLimitMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
 
     app.include_router(auth_routes.router)
     from inotion.web import attendance_routes
@@ -298,7 +616,7 @@ def create_app() -> FastAPI:
         return r.list_board_columns(board_id)
 
     @app.post("/api/task-boards/{board_id}/columns")
-    def add_board_column(board_id: int, payload: ColumnTitle, r: RepoBoard) -> dict[str, Any]:
+    def add_board_column(board_id: int, payload: ColumnTitle, r: RepoBoardW) -> dict[str, Any]:
         try:
             return r.add_board_column(board_id, payload.title)
         except ValueError as e:
@@ -306,7 +624,7 @@ def create_app() -> FastAPI:
 
     @app.patch("/api/task-boards/{board_id}/columns/{key}")
     def rename_board_column(
-        board_id: int, key: str, payload: ColumnTitle, r: RepoBoard
+        board_id: int, key: str, payload: ColumnTitle, r: RepoBoardW
     ) -> dict[str, Any]:
         try:
             return r.rename_board_column(board_id, key, payload.title)
@@ -314,7 +632,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
     @app.delete("/api/task-boards/{board_id}/columns/{key}")
-    def delete_board_column(board_id: int, key: str, r: RepoBoard) -> dict[str, bool]:
+    def delete_board_column(board_id: int, key: str, r: RepoBoardW) -> dict[str, bool]:
         try:
             r.delete_board_column(board_id, key)
         except ValueError as e:
@@ -368,36 +686,43 @@ def create_app() -> FastAPI:
 
     @app.get("/api/users/search")
     def search_users(r: RepoDash, q: str = "", limit: int = 20) -> list[dict[str, Any]]:
-        # Empty q returns named users for assignee dropdown on focus.
-        return r.list_users(q=q, limit=limit, named_only=True)
+        # فقط کاربران نام‌دار و فقط فیلدهایی که پیشنهادگر مسئول/اشتراک لازم دارد.
+        rows = r.list_users(q=q, limit=limit, named_only=True, force_named=True)
+        return [
+            {
+                "identity": u.get("identity") or "",
+                "name": u.get("name") or "",
+                "username": u.get("username") or None,
+            }
+            for u in rows
+            if (u.get("name") or "").strip()
+        ]
 
     @app.post("/api/users/set-name")
-    def set_user_display_name(payload: UserSetNamePayload, r: RepoDash) -> dict[str, Any]:
-        """Let a signed-in teammate set display name for a user (e.g. SMS signup without name)."""
+    def set_user_display_name(
+        payload: UserSetNamePayload, r: RepoDash, request: Request
+    ) -> dict[str, Any]:
+        """نام نمایشی: خود کاربر، مدیر، یا کاربری که هنوز نام ندارد (مثلاً ثبت‌نام پیامکی بی‌نام)."""
         target = payload.user.strip()
-        matches = r.list_users(q=target, limit=20, named_only=False)
-        identity = next(
-            (
-                (u.get("identity") or u.get("email") or u.get("phone") or "").strip()
-                for u in matches
-                if target.lower() in (
-                    (u.get("identity") or "").lower(),
-                    (u.get("email") or "").lower(),
-                    (u.get("phone") or "").lower(),
-                )
-                or target.lower() == (u.get("identity") or "").lower()
-            ),
-            None,
-        )
-        if not identity:
-            # direct phone/email even if not in fuzzy list
-            row = r.get_user_by_email(target)
-            if not row and target.isdigit():
-                row = r.get_user_by_email(target)
-            identity = (row.get("email") if row else "") or ""
-        if not identity:
+        row = r.get_user_by_login(target)
+        if not row:
+            phone = normalize_ir_mobile(target)
+            row = r.get_user_by_login(phone) if phone else None
+        if not row:
             raise HTTPException(status_code=404, detail="user not found")
-        if not r.set_user_name(identity, payload.name.strip()):
+        identity = str(row.get("email") or "").strip()
+        if settings_web.auth_enabled():
+            me = (_session_owner(request) or "").strip()
+            me_row = r.get_user_by_login(me) if me else None
+            is_self = _same_identity(me, identity) or bool(
+                me_row and _same_identity(str(me_row.get("email") or ""), identity)
+            )
+            unnamed = not (row.get("name") or "").strip()
+            if not (is_self or unnamed or (me and _agent_is_admin(r, me))):
+                raise HTTPException(
+                    status_code=403, detail="فقط خود کاربر یا مدیر می‌تواند نام را تغییر دهد"
+                )
+        if not identity or not r.set_user_name(identity, payload.name.strip()):
             raise HTTPException(status_code=404, detail="user not found")
         return {"ok": True, "identity": identity, "name": payload.name.strip()}
 
@@ -408,7 +733,9 @@ def create_app() -> FastAPI:
         return r.list_tasks()
 
     @app.post("/api/task-boards/{board_id}/tasks")
-    def create_board_task(board_id: int, payload: TaskCreate, r: RepoBoard, request: Request) -> dict[str, Any]:
+    def create_board_task(
+        board_id: int, payload: TaskCreate, r: RepoBoardW, request: Request
+    ) -> dict[str, Any]:
         due_norm = _parse_due(payload.due_at)
         owner = _session_owner(request) or r.owner_email or ""
         try:
@@ -441,8 +768,9 @@ def create_app() -> FastAPI:
 
     @app.patch("/api/task-boards/{board_id}/tasks/{task_id}")
     def patch_board_task(
-        board_id: int, task_id: int, payload: TaskPatch, r: RepoBoard, request: Request
+        board_id: int, task_id: int, payload: TaskPatch, r: RepoBoardW, request: Request
     ) -> dict[str, Any]:
+        _require_task(r, task_id)
         clear_due = payload.clear_due
         due_norm: str | None = None
         fields_set = getattr(payload, "model_fields_set", set())
@@ -460,25 +788,21 @@ def create_app() -> FastAPI:
         owner = _session_owner(request) or r.owner_email or ""
         try:
             ok = r.update_task(
-            task_id,
-            title=payload.title,
-            body=payload.body,
-            status=payload.status,
-            due_at=due_norm,
-            clear_due=clear_due,
-            position=payload.position,
-            priority=payload.priority,
-            assignee_email=assignee_arg,
-            recurrence=payload.recurrence,
-            actor_email=owner,
+                task_id,
+                title=payload.title,
+                body=payload.body,
+                status=payload.status,
+                due_at=due_norm,
+                clear_due=clear_due,
+                position=payload.position,
+                priority=payload.priority,
+                assignee_email=assignee_arg,
+                recurrence=payload.recurrence,
+                actor_email=owner,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         if payload.tags is not None:
-            # Only apply tags if the task was found (update_task returned True) or
-            # exists independently — avoid false 200 when the task doesn't exist.
-            if not ok and not r.get_task(task_id):
-                raise HTTPException(status_code=404, detail="task not found")
             r.set_task_tags(task_id, [t.strip() for t in payload.tags if t.strip()])
             ok = True
         if not ok:
@@ -489,13 +813,16 @@ def create_app() -> FastAPI:
         return row
 
     @app.delete("/api/task-boards/{board_id}/tasks/{task_id}")
-    def delete_board_task(board_id: int, task_id: int, r: RepoBoard) -> dict[str, bool]:
+    def delete_board_task(board_id: int, task_id: int, r: RepoBoardW) -> dict[str, bool]:
+        _require_task(r, task_id)
         if not r.delete_task(task_id):
             raise HTTPException(status_code=404, detail="not found")
         return {"ok": True}
 
     @app.put("/api/task-boards/{board_id}/layout")
-    def put_board_layout(board_id: int, payload: BoardPayload, r: RepoBoard, request: Request) -> dict[str, str]:
+    def put_board_layout(
+        board_id: int, payload: BoardPayload, r: RepoBoardW, request: Request
+    ) -> dict[str, str]:
         try:
             layout = payload.columns if payload.columns is not None else {
                 "todo": payload.todo,
@@ -514,66 +841,111 @@ def create_app() -> FastAPI:
 
     @app.get("/api/task-boards/{board_id}/tasks/{task_id}/subtasks")
     def list_subtasks(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        _require_task(r, task_id)
         return r.list_subtasks(task_id)
 
     # ── Attachments ───────────────────────────────────────────────────────────
 
     @app.get("/api/task-boards/{board_id}/tasks/{task_id}/attachments")
     def list_attachments(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
-        return r.list_attachments(task_id)
+        _require_task(r, task_id)
+        return [_public_attachment(a) for a in r.list_attachments(task_id)]
 
     @app.post("/api/task-boards/{board_id}/tasks/{task_id}/attachments")
     async def upload_attachment(
-        board_id: int, task_id: int, r: RepoBoard, file: UploadFile = File(...)
+        board_id: int,
+        task_id: int,
+        r: RepoBoardW,
+        request: Request,
+        file: UploadFile = File(...),
     ) -> dict[str, Any]:
-        if not r.get_task(task_id):
-            raise HTTPException(status_code=404, detail="task not found")
-        content = await file.read()
+        _require_task(r, task_id)
+        content = await _read_limited(file, MAX_ATTACHMENT_BYTES)
         size = len(content)
-        fname = file.filename or "upload"
-        task_att_dir = ATTACHMENTS_DIR / str(task_id)
+        fname = (file.filename or "upload").strip()[:255] or "upload"
+        task_att_dir = attachments_dir() / str(int(task_id))
         task_att_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = fname.replace("/", "_").replace("..", "_")
-        dest = task_att_dir / safe_name
-        # avoid overwrite
-        counter = 1
-        while dest.exists():
-            stem, ext = os.path.splitext(safe_name)
-            dest = task_att_dir / f"{stem}_{counter}{ext}"
-            counter += 1
+        dest = task_att_dir / _safe_stored_name(fname)
         dest.write_bytes(content)
-        att_id = r.add_attachment(task_id, fname, str(dest), size)
-        return {"id": att_id, "filename": fname, "size_bytes": size}
+        uploader = _session_owner(request) or r.owner_email or ""
+        att_id = r.add_attachment(
+            task_id,
+            fname,
+            str(dest),
+            size,
+            uploaded_by=uploader,
+            content_type=_clean_content_type(file.content_type, fname),
+        )
+        return {
+            "id": att_id,
+            "filename": fname,
+            "size_bytes": size,
+            "download_url": f"/api/attachments/{att_id}/download",
+        }
+
+    @app.get("/api/attachments/{att_id}/download")
+    def download_attachment(att_id: int, r: RepoDash) -> FileResponse:
+        info = r.get_attachment(att_id)
+        if not info or info.get("board_id") is None or r.board_role(int(info["board_id"])) is None:
+            raise HTTPException(status_code=404, detail="attachment not found")
+        path = _attachment_file(info)
+        if path is None:
+            raise HTTPException(status_code=404, detail="attachment file missing")
+        fname = str(info.get("filename") or path.name)
+        ctype = _clean_content_type(info.get("content_type"), fname)
+        return FileResponse(
+            path,
+            media_type=ctype,
+            headers={
+                "Content-Disposition": _content_disposition(fname),
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cache-Control": "private, no-store",
+            },
+        )
 
     @app.delete("/api/attachments/{att_id}")
     def delete_attachment(att_id: int, r: RepoDash) -> dict[str, bool]:
-        info = r.delete_attachment(att_id)
+        info = r.get_attachment(att_id)
         if not info:
             raise HTTPException(status_code=404, detail="attachment not found")
-        try:
-            Path(info["stored_path"]).unlink(missing_ok=True)
-        except Exception:
-            pass
+        _child_write_allowed(r, info.get("board_id"), info.get("uploaded_by"))
+        path = _attachment_file(info)
+        if not r.delete_attachment(att_id):
+            raise HTTPException(status_code=404, detail="attachment not found")
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("could not remove attachment file %s", path)
         return {"ok": True}
 
     # ── Comments ──────────────────────────────────────────────────────────────
 
     @app.get("/api/task-boards/{board_id}/tasks/{task_id}/comments")
     def list_comments(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        _require_task(r, task_id)
         return r.list_comments(task_id)
 
     @app.post("/api/task-boards/{board_id}/tasks/{task_id}/comments")
     def add_comment(
-        board_id: int, task_id: int, payload: CommentPayload, r: RepoBoard, request: Request
+        board_id: int, task_id: int, payload: CommentPayload, r: RepoBoardW, request: Request
     ) -> dict[str, Any]:
+        _require_task(r, task_id)
         owner = _session_owner(request) or r.owner_email or "anonymous"
-        cid = r.add_comment(task_id, owner, payload.body.strip())
+        try:
+            cid = r.add_comment(task_id, owner, payload.body.strip())
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail="task not found") from e
         return {"id": cid, "task_id": task_id, "body": payload.body, "author_email": owner}
 
     @app.delete("/api/comments/{comment_id}")
     def delete_comment(comment_id: int, r: RepoDash) -> dict[str, bool]:
-        ok = r.delete_comment(comment_id)
-        if not ok:
+        info = r.get_comment(comment_id)
+        if not info:
+            raise HTTPException(status_code=404, detail="comment not found")
+        _child_write_allowed(r, info.get("board_id"), info.get("author_email"))
+        if not r.delete_comment(comment_id):
             raise HTTPException(status_code=404, detail="comment not found")
         return {"ok": True}
 
@@ -581,14 +953,14 @@ def create_app() -> FastAPI:
 
     @app.get("/api/task-boards/{board_id}/tasks/{task_id}/activity")
     def list_activity(board_id: int, task_id: int, r: RepoBoard) -> list[dict[str, Any]]:
+        _require_task(r, task_id)
         return r.list_activity(task_id)
 
     # ── Time tracking ─────────────────────────────────────────────────────────
 
     @app.get("/api/task-boards/{board_id}/tasks/{task_id}/time-logs")
     def list_time_logs(board_id: int, task_id: int, r: RepoBoard) -> dict[str, Any]:
-        if not r.get_task(task_id):
-            raise HTTPException(status_code=404, detail="task not found")
+        _require_task(r, task_id)
         return {
             "items": r.list_time_logs(task_id),
             "summary": r.time_summary(task_id),
@@ -599,9 +971,10 @@ def create_app() -> FastAPI:
         board_id: int,
         task_id: int,
         payload: TimeLogPayload,
-        r: RepoBoard,
+        r: RepoBoardW,
         request: Request,
     ) -> dict[str, Any]:
+        _require_task(r, task_id)
         actor = _session_owner(request) or r.owner_email or "anonymous"
         try:
             log_id = r.add_time_log(task_id, actor, payload.minutes_spent, payload.note)
@@ -622,10 +995,9 @@ def create_app() -> FastAPI:
 
     @app.post("/api/task-boards/{board_id}/tasks/{task_id}/reminders")
     def add_reminder(
-        board_id: int, task_id: int, payload: ReminderPayload, r: RepoBoard
+        board_id: int, task_id: int, payload: ReminderPayload, r: RepoBoardW
     ) -> dict[str, Any]:
-        if not r.get_task(task_id):
-            raise HTTPException(status_code=404, detail="task not found")
+        _require_task(r, task_id)
         try:
             rid = r.add_reminder(task_id, payload.remind_at)
         except ValueError as e:
@@ -638,9 +1010,8 @@ def create_app() -> FastAPI:
         }
 
     @app.delete("/api/task-boards/{board_id}/tasks/{task_id}/reminders")
-    def clear_reminders(board_id: int, task_id: int, r: RepoBoard) -> dict[str, Any]:
-        if not r.get_task(task_id):
-            raise HTTPException(status_code=404, detail="task not found")
+    def clear_reminders(board_id: int, task_id: int, r: RepoBoardW) -> dict[str, Any]:
+        _require_task(r, task_id)
         n = r.clear_unsent_reminders(task_id)
         return {"ok": True, "cleared": n}
 
@@ -657,8 +1028,7 @@ def create_app() -> FastAPI:
     @app.get("/api/inbox")
     def inbox_notifications(r: RepoDash) -> dict[str, Any]:
         """Combines overdue tasks + due today + pending reminders for the bell icon."""
-        from datetime import date as _date  # noqa: PLC0415
-        today = _date.today().isoformat()
+        today = _local_today_iso()
         all_tasks = r.list_tasks()
         overdue = [
             t for t in all_tasks
@@ -681,8 +1051,7 @@ def create_app() -> FastAPI:
     @app.get("/api/stats/daily")
     def daily_stats(r: RepoDash) -> dict[str, Any]:
         """Progress widget data: done/total for today + streak."""
-        from datetime import date as _date  # noqa: PLC0415
-        today = _date.today().isoformat()
+        today = _local_today_iso()
         all_tasks = r.list_tasks()
         root_tasks = [t for t in all_tasks if not t.get("parent_id")]
         today_tasks = [
@@ -815,27 +1184,30 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/api/agent/daily-digest")
-    def agent_daily_digest(r: RepoDash, request: Request) -> dict[str, str]:
+    async def agent_daily_digest(r: RepoDash, request: Request) -> dict[str, Any]:
         """Generate a ≤160-char Persian SMS digest and optionally send via Pishgam."""
         from inotion.web.agent_runner import generate_daily_digest  # noqa: PLC0415
+
         owner = _session_owner(request) or r.owner_email or ""
         try:
-            text = generate_daily_digest(r, owner)
+            text = await run_in_threadpool(generate_daily_digest, r, owner)
         except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
 
-        # Send via Pishgam if SMS auth is enabled and owner is a phone number
+        # Send via Pishgam if SMS auth is enabled and the user has a mobile number.
         sms_sent = False
         if settings_web.auth_enabled() and settings_web.auth_method_enabled("sms") and owner:
-            try:
+            phone = normalize_ir_mobile(owner)
+            if not phone:
+                u = r.get_user_by_login(owner) or {}
+                phone = normalize_ir_mobile(str(u.get("phone") or ""))
+            if phone:
                 from inotion.web import pishgam_otp  # noqa: PLC0415
-                import asyncio  # noqa: PLC0415
-                result = asyncio.get_event_loop().run_until_complete(
-                    pishgam_otp.send_sms(owner, text)
-                )
-                sms_sent = result
-            except Exception:  # noqa: BLE001
-                pass  # digest still returned even if SMS fails
+
+                try:
+                    sms_sent = bool(await pishgam_otp.send_sms(phone, text))
+                except Exception:  # noqa: BLE001
+                    logger.exception("daily digest SMS failed")  # digest still returned
 
         return {"digest": text, "sms_sent": sms_sent}
 
@@ -853,8 +1225,10 @@ def create_app() -> FastAPI:
     # ── Voice — Whisper ───────────────────────────────────────────────────────
 
     @app.post("/api/voice/transcribe")
-    async def voice_transcribe(audio: UploadFile = File(...)) -> dict[str, str]:
-        content = await audio.read()
+    async def voice_transcribe(
+        _user: LoginRequired, audio: UploadFile = File(...)
+    ) -> dict[str, str]:
+        content = await _read_limited(audio, MAX_VOICE_BYTES)
         if not content:
             raise HTTPException(status_code=400, detail="empty audio file")
         try:
@@ -862,7 +1236,8 @@ def create_app() -> FastAPI:
         except HTTPException:
             raise
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=503, detail=f"transcription failed: {e}") from e
+            logger.exception("voice transcription failed")
+            raise HTTPException(status_code=503, detail="تبدیل صدا به متن ناموفق بود") from e
         return {"text": text}
 
     # ── Legacy /api/agent (kept for backward compat) ──────────────────────────
@@ -876,7 +1251,17 @@ def create_app() -> FastAPI:
         if not instruction:
             raise HTTPException(status_code=400, detail="instruction required")
         owner = _session_owner(request) or r.owner_email or ""
-        board_id = payload.get("board_id")
+        raw_bid = payload.get("board_id")
+        board_id: int | None = None
+        if raw_bid is not None and raw_bid != "":
+            if isinstance(raw_bid, bool):
+                raise HTTPException(status_code=400, detail="board_id نامعتبر است")
+            try:
+                board_id = int(str(raw_bid).strip())
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="board_id نامعتبر است") from None
+            if not r.board_owned(board_id):
+                raise HTTPException(status_code=404, detail="board not found")
         raw_ai = payload.get("ai_provider")
         p_ai: str | None = str(raw_ai) if raw_ai is not None else None
         prov = _resolve_agent_ai_provider(r, p_ai)
@@ -897,7 +1282,8 @@ def create_app() -> FastAPI:
         except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"{e}\n{traceback.format_exc()}") from e
+            logger.exception("legacy /api/agent failed")
+            raise HTTPException(status_code=500, detail=MSG_AGENT_FAILED) from e
 
     # ── SPA catch-all ─────────────────────────────────────────────────────────
 
@@ -963,6 +1349,11 @@ def create_app() -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
+
+
+def _local_today_iso() -> str:
+    """تاریخ امروز به وقت تهران (INOTION_TZ)، نه UTC سرور."""
+    return att.now_local().date().isoformat()
 
 
 def _spa_file() -> FileResponse:
