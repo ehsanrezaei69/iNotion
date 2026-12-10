@@ -32,7 +32,7 @@ mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
 # ۱) کپی سازگار دیتابیس با API بک‌آپ SQLite (حتی وقتی برنامه در حال نوشتن است)
-docker exec "$cid" python - "$DB_IN_CONTAINER" "/data/.${name}.db" <<'PY'
+docker exec -i "$cid" python - "$DB_IN_CONTAINER" "/data/.${name}.db" <<'PY'
 import sqlite3, sys
 src = sqlite3.connect(sys.argv[1])
 dst = sqlite3.connect(sys.argv[2])
