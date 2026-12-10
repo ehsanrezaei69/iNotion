@@ -19,9 +19,20 @@ EMP = "09121112233"
 OTP = "135790"
 
 
+_SENT_CODES: dict[str, str] = {}
+
+
+def _fake_send_otp(*, mobile: str, code: str, timeout: float = 25.0) -> tuple[bool, str]:
+    _SENT_CODES[mobile] = code
+    return True, "ok"
+
+
 def _login(app, phone: str, name: str) -> TestClient:
+    """ورود با جریان واقعی OTP (ارسال پیامک شبیه‌سازی شده)؛ کد مستر برای مدیر کار نمی‌کند."""
     c = TestClient(app)
-    r = c.post("/api/auth/sms/verify", json={"phone": phone, "code": OTP, "name": name})
+    r = c.post("/api/auth/sms/request", json={"phone": phone})
+    assert r.status_code == 200, r.text
+    r = c.post("/api/auth/sms/verify", json={"phone": phone, "code": _SENT_CODES[phone], "name": name})
     assert r.status_code == 200, r.text
     return c
 
@@ -39,7 +50,10 @@ def clients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient
     monkeypatch.setenv("INOTION_DB", str(tmp_path / "fix.db"))
     monkeypatch.setenv("INOTION_AUTH_ENABLED", "1")
     monkeypatch.setenv("INOTION_AUTH_METHOD", "sms")
-    monkeypatch.setenv("INOTION_MASTER_OTP", OTP)
+    monkeypatch.setenv("INOTION_PISHGAM_TOKEN", "test")
+    monkeypatch.setenv("INOTION_PISHGAM_OTP_ID", "1")
+    monkeypatch.setenv("INOTION_PISHGAM_SENDER_NUMBER", "5000")
+    monkeypatch.setattr("inotion.web.pishgam_otp.send_otp_sms", _fake_send_otp)
     from inotion.web.app import create_app
 
     app = create_app()

@@ -543,3 +543,55 @@ def test_clear_chat_history_without_board_matches_load() -> None:
     assert r.load_agent_messages(None, ALICE) == []
     assert len(r.load_agent_messages(None, BOB)) == 1
     r.close()
+
+
+# ── viewer role and overtime approval through the assistant ──────────────────
+
+
+def test_viewer_cannot_write_through_assistant() -> None:
+    owner = Repository(owner_email=ALICE)
+    bid = owner.create_kanban_board("فقط مشاهده")
+    owner.share_board(bid, BOB, "viewer")
+    owner.close()
+    tid = _new_task(ALICE, "کار آلیس")
+    alice = Repository(owner_email=ALICE)
+    alice._conn.execute("UPDATE tasks SET board_id = ? WHERE id = ?", (bid, tid))  # noqa: SLF001
+    alice._conn.commit()  # noqa: SLF001
+    alice.close()
+    ctx = AgentCtx(repo=Repository(owner_email=BOB), identity=BOB, board_id=bid, is_admin=False)
+    try:
+        # خواندن مجاز است
+        found = json.loads(execute_tool("filter_tasks", {}, ctx))
+        assert tid in [t["id"] for t in found["tasks"]]
+        # نوشتن نه
+        for name, args in (
+            ("create_task", {"title": "تسک تازه"}),
+            ("complete_task", {"task_id": tid}),
+            ("add_comment", {"task_id": tid, "body": "سلام"}),
+            ("update_task", {"task_id": tid, "title": "عوض شد"}),
+        ):
+            out = execute_tool(name, args, ctx)
+            assert "فقط مشاهده" in out, (name, out)
+    finally:
+        ctx.repo.close()
+    r = Repository(owner_email=ALICE, board_id=bid)
+    assert r.get_task(tid)["title"] == "کار آلیس"
+    r.close()
+
+
+def test_employee_overtime_via_assistant_is_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    today = att.work_date_of(att.now_local())
+    emp = Repository(owner_email=BOB)
+    emp.apply_punch_field(
+        BOB, today, field="check_in", at_iso=att.to_utc_iso(att.parse_local_wall(f"{today}T00:00")), source="manual"
+    )
+    ctx = AgentCtx(repo=emp, identity=BOB, board_id=None, is_admin=False)
+    try:
+        out = json.loads(execute_tool(
+            "add_overtime", {"minutes": 120, "reason": "کار شبانه", "work_date": today}, ctx
+        ))
+        assert out.get("pending") is True, out
+        day = emp.get_attendance_day(BOB, today) or {}
+        assert int(day.get("overtime_minutes") or 0) == 0
+    finally:
+        emp.close()

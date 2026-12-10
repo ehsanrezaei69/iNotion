@@ -272,13 +272,17 @@ def _list_arg(raw: Any, *, label: str, limit: int = MAX_LIST_ITEMS) -> list[Any]
 
 
 @contextmanager
-def _board_repo(ctx: AgentCtx, board_id: int | None = None) -> Iterator[Repository]:
+def _board_repo(
+    ctx: AgentCtx, board_id: int | None = None, *, write: bool = False
+) -> Iterator[Repository]:
     bid = board_id if board_id is not None else ctx.board_id
     if bid is None:
         yield ctx.repo
         return
     if not ctx.repo.board_owned(int(bid)):
         raise PermissionError("به این برد دسترسی ندارید")
+    if write and not ctx.repo.board_writable(int(bid)):
+        raise PermissionError("دسترسی شما به این برد فقط مشاهده است")
     extra = Repository(owner_email=ctx.identity, board_id=int(bid))
     try:
         yield extra
@@ -286,7 +290,9 @@ def _board_repo(ctx: AgentCtx, board_id: int | None = None) -> Iterator[Reposito
         extra.close()
 
 
-def _resolve_task(ctx: AgentCtx, task_id: int) -> tuple[dict[str, Any], Repository, bool]:
+def _resolve_task(
+    ctx: AgentCtx, task_id: int, *, write: bool = False
+) -> tuple[dict[str, Any], Repository, bool]:
     """برمی‌گرداند (task, repo, must_close). اگر دسترسی نباشد PermissionError."""
     tid = int(task_id)
     row = ctx.repo._conn.execute(  # noqa: SLF001
@@ -297,6 +303,8 @@ def _resolve_task(ctx: AgentCtx, task_id: int) -> tuple[dict[str, Any], Reposito
     bid = int(row["board_id"]) if row["board_id"] is not None else None
     if bid is None or not ctx.repo.board_owned(bid):
         raise PermissionError("به این تسک دسترسی ندارید")
+    if write and not ctx.repo.board_writable(bid):
+        raise PermissionError("دسترسی شما به این برد فقط مشاهده است")
     r = Repository(owner_email=ctx.identity, board_id=bid)
     task = r.get_task(tid)
     if not task:
@@ -782,8 +790,8 @@ TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "add_overtime",
             "description": (
-                "افزایش ساعت کاری همان روز — بعد از «تأیید» خود کاربر به خالص اضافه می‌شود و نیاز به تأیید مدیر ندارد. "
-                "اول باید ورود ثبت شده باشد."
+                "افزایش ساعت کاری یک روز. برای کارمند فقط درخواست ثبت می‌شود و بعد از تأیید مدیر به خالص اضافه می‌شود؛ "
+                "برای مدیر همان لحظه اعمال می‌شود. روز آینده قبول نمی‌شود."
             ),
             "parameters": {
                 "type": "object",
@@ -1379,7 +1387,7 @@ def _prepare(name: str, args: dict[str, Any], ctx: AgentCtx) -> tuple[dict[str, 
     """اعتبارسنجی پیش از تأیید؛ آرگومان نرمال‌شده و خلاصهٔ فارسی برمی‌گرداند."""
     if name == "delete_task":
         tid = _int_arg(args, "task_id", "شناسه تسک")
-        task, r, close = _resolve_task(ctx, tid)
+        task, r, close = _resolve_task(ctx, tid, write=True)
         if close:
             r.close()
         subs = int(task.get("subtask_count") or 0)
@@ -1400,7 +1408,7 @@ def _prepare(name: str, args: dict[str, Any], ctx: AgentCtx) -> tuple[dict[str, 
         if not ctx.board_id:
             raise ToolError("بردی انتخاب نشده")
         key = str(args.get("key") or "").strip()
-        with _board_repo(ctx) as r:
+        with _board_repo(ctx, write=True) as r:
             cols = r.list_board_columns(int(ctx.board_id))
         col = next((c for c in cols if c["key"] == key), None)
         if not col:
@@ -1611,7 +1619,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         due = normalize_due(args["due_at"]) if args.get("due_at") else None
         remind = normalize_remind_at(args["remind_at"]) if args.get("remind_at") else None
         tags = _tags_arg(args.get("tags"))
-        with _board_repo(ctx, args.get("board_id")) as r:
+        with _board_repo(ctx, args.get("board_id"), write=True) as r:
             tid = r.add_task(
                 title,
                 body=body,
@@ -1649,7 +1657,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 "tags": _tags_arg(it.get("tags")),
             })
         ids = []
-        with _board_repo(ctx) as r:
+        with _board_repo(ctx, write=True) as r:
             for it in prepared:
                 ids.append(r.add_task(it.pop("title"), actor_email=ctx.identity, **it))
         return _j({"ok": True, "created": len(ids), "ids": ids})
@@ -1679,7 +1687,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         remind: str | None = None
         if args.get("remind_at") not in (None, ""):
             remind = normalize_remind_at(args["remind_at"])
-        _task, r, close = _resolve_task(ctx, tid)
+        _task, r, close = _resolve_task(ctx, tid, write=True)
         try:
             r.update_task(
                 tid,
@@ -1721,7 +1729,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
     if name == "add_board_column":
         if not ctx.board_id:
             return _err("بردی انتخاب نشده")
-        with _board_repo(ctx) as r:
+        with _board_repo(ctx, write=True) as r:
             try:
                 col = r.add_board_column(int(ctx.board_id), str(args.get("title") or ""))
             except ValueError as e:
@@ -1731,7 +1739,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
     if name == "rename_board_column":
         if not ctx.board_id:
             return _err("بردی انتخاب نشده")
-        with _board_repo(ctx) as r:
+        with _board_repo(ctx, write=True) as r:
             try:
                 col = r.rename_board_column(
                     int(ctx.board_id), str(args.get("key") or ""), str(args.get("title") or "")
@@ -1743,7 +1751,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
     if name == "delete_board_column":
         if not ctx.board_id:
             return _err("بردی انتخاب نشده")
-        with _board_repo(ctx) as r:
+        with _board_repo(ctx, write=True) as r:
             try:
                 r.delete_board_column(int(ctx.board_id), str(args.get("key") or ""))
             except ValueError as e:
@@ -1751,7 +1759,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
             return _j({"ok": True})
 
     if name == "complete_task":
-        _task, r, close = _resolve_task(ctx, int(args["task_id"]))
+        _task, r, close = _resolve_task(ctx, int(args["task_id"]), write=True)
         try:
             r.update_task(int(args["task_id"]), status="done", actor_email=ctx.identity)
             return _j({"ok": True, "id": int(args["task_id"]), "status": "done"})
@@ -1760,7 +1768,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 r.close()
 
     if name == "delete_task":
-        _task, r, close = _resolve_task(ctx, int(args["task_id"]))
+        _task, r, close = _resolve_task(ctx, int(args["task_id"]), write=True)
         try:
             ok = r.delete_task(int(args["task_id"]))
             return _j({"ok": ok, "id": int(args["task_id"])})
@@ -1773,7 +1781,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         titles = [_title_arg(t) for t in _list_arg(args.get("titles"), label="زیرتسک‌ها")]
         if not titles:
             raise ToolError("حداقل یک عنوان زیرتسک لازم است")
-        _task, r, close = _resolve_task(ctx, parent)
+        _task, r, close = _resolve_task(ctx, parent, write=True)
         try:
             ids = [r.add_task(t, parent_id=parent, actor_email=ctx.identity) for t in titles]
             return _j({"ok": True, "parent_id": parent, "subtask_ids": ids})
@@ -1782,7 +1790,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 r.close()
 
     if name == "add_comment":
-        _task, r, close = _resolve_task(ctx, int(args["task_id"]))
+        _task, r, close = _resolve_task(ctx, int(args["task_id"]), write=True)
         try:
             cid = r.add_comment(int(args["task_id"]), ctx.identity, str(args["body"]).strip())
             return _j({"ok": True, "comment_id": cid})
@@ -1791,7 +1799,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 r.close()
 
     if name == "log_time":
-        _task, r, close = _resolve_task(ctx, int(args["task_id"]))
+        _task, r, close = _resolve_task(ctx, int(args["task_id"]), write=True)
         try:
             minutes = int(args["minutes"])
             if minutes < 1 or minutes > 24 * 60:
@@ -1804,7 +1812,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
 
     if name == "set_reminder":
         remind = normalize_remind_at(args.get("remind_at"))
-        _task, r, close = _resolve_task(ctx, int(args["task_id"]))
+        _task, r, close = _resolve_task(ctx, int(args["task_id"]), write=True)
         try:
             rid = r.add_reminder(int(args["task_id"]), remind)
             return _j({"ok": True, "reminder_id": rid, "remind_at": remind})
@@ -1813,7 +1821,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 r.close()
 
     if name == "clear_reminder":
-        _task, r, close = _resolve_task(ctx, int(args["task_id"]))
+        _task, r, close = _resolve_task(ctx, int(args["task_id"]), write=True)
         try:
             n = r.clear_unsent_reminders(int(args["task_id"]))
             return _j({"ok": True, "cleared": n})
@@ -1944,6 +1952,7 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
                 items,
                 year=args.get("year"),
                 month=args.get("month"),
+                admin=ctx.is_admin,
             ))
         except (ValueError, KeyError, TypeError) as e:
             return _err(str(e))
@@ -1959,14 +1968,25 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
         return _j({"ok": True, "applied": True, "day": day, "message": "کسر کار اعمال شد"})
 
     if name == "add_overtime":
+        # همان قاعدهٔ API: کارمند فقط درخواست تأیید می‌سازد؛ مدیر همان لحظه اعمال می‌کند.
+        from fastapi import HTTPException  # noqa: PLC0415
+
+        from inotion.web.attendance_routes import request_overtime  # noqa: PLC0415
+
         norm = _hour_args(args, kind="overtime")
         try:
-            day = ctx.repo.add_attendance_overtime(
-                ctx.identity, norm["work_date"], minutes=norm["minutes"], reason=norm["reason"]
-            )
+            return _j(request_overtime(
+                ctx.repo,
+                ctx.identity,
+                minutes=norm["minutes"],
+                reason=norm["reason"],
+                admin=ctx.is_admin,
+                work_date=norm["work_date"],
+            ))
+        except HTTPException as e:
+            return _err(str(e.detail))
         except ValueError as e:
             return _err(str(e))
-        return _j({"ok": True, "applied": True, "day": day, "message": "افزایش ساعت اعمال شد"})
 
     if name == "clear_chat_history":
         if ctx.board_id is not None:

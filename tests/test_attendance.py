@@ -256,6 +256,7 @@ def _authed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phone: str, name: s
 def _second_user(base: TestClient, monkeypatch: pytest.MonkeyPatch, phone: str, name: str) -> TestClient:
     """کاربر دوم روی همان برنامه، با کد ثابت آزمایشی."""
     monkeypatch.setenv("INOTION_MASTER_OTP", "135790")
+    monkeypatch.setenv("INOTION_MASTER_OTP_PHONES", phone)
     other = TestClient(base.app)
     vr = other.post("/api/auth/sms/verify", json={"phone": phone, "code": "135790", "name": name})
     assert vr.status_code == 200, vr.text
