@@ -14,8 +14,15 @@ services:
       - /opt/inotion/dist-old:/opt/inotion/dist-old:ro
     environment:
       INOTION_DB: /data/inotion.db
+      INOTION_ATTACHMENTS_DIR: /data/attachments
       INOTION_OLD_INDEX: /opt/inotion/dist-old/index.html
       INOTION_OLD_STATIC: /opt/inotion/old-static
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 20s
 
 volumes:
   inotion-data:

@@ -1,119 +1,86 @@
-# استقرار روی `task.a1pardis.ir` (سرور `94.101.178.211`)
+# استقرار روی `task.a1pardis.ir`
 
-راهنمای عملیاتی؛ SSH و DNS را خودت یا تیم سرور انجام بده.
+راهنمای عملیاتی سرور پروداکشن.
 
-## ۱) DNS
+## معماری
 
-در پنل دامنهٔ `a1pardis.ir` رکورد **A** برای ساب‌دامین `task`:
-
-| نام (Host) | نوع | مقدار            |
-|------------|-----|------------------|
-| `task`     | A   | `94.101.178.211` |
-
-تا propagation کامل شود چند دقیقه تا چند ساعت ممکن است طول بکشد. با `dig task.a1pardis.ir +short` یا `nslookup task.a1pardis.ir` چک کن.
-
-## ۲) فایروال سرور
-
-پورت‌های **۸۰** و **۴۴۳** روی `94.101.178.211` باز باشند (ufw / ابر امنیت / پنل هاست).
-
-## ۳) احراز هویت (الان: پیامک OTP پیشگام)
-
-در `.env` روی سرور:
-
-- `INOTION_AUTH_ENABLED=1`
-- `INOTION_AUTH_METHOD=sms`
-- `INOTION_PISHGAM_OTP_URL` و `INOTION_PISHGAM_TOKEN` مطابق Swagger پنل پیشگام
-- `INOTION_PUBLIC_BASE_URL=https://task.a1pardis.ir`
-- `INOTION_SESSION_SECRET` طولانی و تصادفی
-- `INOTION_COOKIE_SECURE=1`
-
-**Google OAuth** فقط اگر `INOTION_AUTH_METHOD=google` بگذاری لازم است؛ در آن صورت در Google Cloud برای Web client آدرس  
-`https://task.a1pardis.ir/api/auth/callback` را ثبت کن و `INOTION_GOOGLE_CLIENT_SECRET` را به مسیر `client_secret.json` روی سرور بده.
-
-## ۴) سرور (Ubuntu نمونه)
-
-```bash
-sudo apt update
-sudo apt install -y docker.io docker-compose-plugin nginx certbot python3-certbot-nginx git
-sudo systemctl enable docker nginx
+```
+کاربر ── HTTPS ──> آروان‌کلاد (CDN) ── HTTPS ──> nginx روی سرور ──> 127.0.0.1:8765 (کانتینر inotion)
 ```
 
-کد پروژه:
+- دامنه پشت آروان‌کلاد است؛ رکورد DNS در پنل آروان به IP سرور اشاره می‌کند (حالت پروکسی روشن).
+- nginx فقط ترافیک رنج‌های آروان را روی ۴۴۳ قبول می‌کند و IP واقعی کاربر را از `X-Forwarded-For` آروان می‌خواند
+  (`deploy/update-arvan-ips.sh` فهرست رسمی را هفتگی به‌روز می‌کند).
+- کد پایتون از `/opt/inotion/src` روی کانتینر mount است؛ فرانت (web-glass) از `/opt/inotion/web-next/dist-new`.
+- دیتابیس و پیوست‌ها روی ولوم `inotion_inotion-data` هستند: `/data/inotion.db` و `/data/attachments`.
+- کاربران پشت VPN باید دامنه‌های `.ir` را Direct کنند؛ آروان اتصال از IP خارجی را می‌بندد.
+
+## استقرار نسخهٔ جدید
+
+روی سرور، با کاربری که عضو گروه `docker` است:
 
 ```bash
-sudo mkdir -p /opt/inotion
-sudo chown $USER:$USER /opt/inotion
-cd /opt/inotion
-git clone https://github.com/ehsanrezaei69/iNotion.git .
-cp deploy/env.task.a1pardis.ir.example .env
-nano .env   # پر کردن: SESSION_SECRET، Pishgam، OPENAI، در صورت نیاز ALLOWED_PHONES
-chmod 600 .env
-
-docker compose build
-docker compose up -d
+/opt/inotion/deploy/deploy.sh            # main
+/opt/inotion/deploy/deploy.sh my-branch  # شاخهٔ دیگر
 ```
 
-برنامه روی **۱۲۷.۰.۰.۱:۸۷۶۵** بالا می‌آید؛ Nginx روی ۸۰/۴۴۳ به آن پروکسی می‌کند.
+اسکریپت به ترتیب: اگر تغییر کامیت‌نشده روی سرور باشد متوقف می‌شود، بک‌آپ می‌گیرد، گیت را fast-forward می‌کند،
+فرانت را (اگر Node باشد) می‌سازد و در `web-next/dist-new` کپی می‌کند، کانتینر را ری‌استارت و health را چک می‌کند.
 
-## ۵) Nginx
+**هرگز کد را مستقیم روی سرور ویرایش نکنید.** چون `src` روی کانتینر mount است، ویرایش مستقیم بدون تست و بدون
+گیت روی پروداکشن اجرا می‌شود.
+
+### فرانت
+
+سرور Node ندارد. روی سیستم توسعه:
 
 ```bash
-sudo mkdir -p /var/www/certbot
-sudo cp deploy/nginx-task.a1pardis.ir.conf /etc/nginx/sites-available/task.a1pardis.ir
-sudo ln -sf /etc/nginx/sites-available/task.a1pardis.ir /etc/nginx/sites-enabled/
+cd web-glass && npm ci && npm run build
+scp -r dist/. inotion:/opt/inotion/web-glass/dist/
 ```
 
-**اولین بار:** اگر هنوز SSL نداری، موقتاً برای گرفتن گواهی می‌توان فقط روی پورت ۸۰ با `certbot standalone` یا **webroot** پیش رفت. نمونهٔ webroot (بعد از اینکه بلاک ۸۰ در nginx برای `/.well-known/acme-challenge/` فعال است):
+بعد `deploy.sh` آن را در `web-next/dist-new` کپی می‌کند. پوشه را با `rm`/`mv` عوض نکنید؛ bind mount می‌شکند.
+
+## بک‌آپ
 
 ```bash
-sudo certbot certonly --webroot -w /var/www/certbot -d task.a1pardis.ir
+/opt/inotion/deploy/backup.sh
 ```
 
-اگر خطای nginx به‌خاطر نبودن فایل‌های SSL است، تا قبل از cert موقتاً بلاک `443` را در فایل nginx کامنت کن و فقط `listen 80` با `proxy_pass` به اپ بگذار؛ بعد از صدور گواهی، فایل کامل را فعال کن:
+- کپی سازگار SQLite (با integrity_check) و آرشیو پیوست‌ها در `~/inotion-backups`، ۱۴ نسخهٔ آخر نگه داشته می‌شود.
+- cron روزانهٔ کاربر `ehsan` (بدون sudo):
+
+```
+30 3 * * * /opt/inotion/deploy/backup.sh >> $HOME/inotion-backups/backup.log 2>&1
+```
+
+- بازگردانی: کانتینر را متوقف کنید، فایل `.db.gz` را باز و به جای `/data/inotion.db` در ولوم بگذارید، دوباره بالا بیاورید.
+- بک‌آپ روی همان دیسک است؛ گاهی یک نسخه را بیرون از سرور هم نگه دارید.
+
+## nginx
 
 ```bash
-sudo nginx -t && sudo systemctl reload nginx
+sudo /opt/inotion/deploy/apply-nginx.sh
 ```
 
-## ۶) چک نهایی
+snippetهای آروان را می‌سازد، پیکربندی را با بک‌آپ جایگزین می‌کند، `nginx -t` می‌زند و در صورت خطا برمی‌گرداند،
+و cron هفتگی به‌روزرسانی IPهای آروان را نصب می‌کند.
+
+تمدید گواهی: `sudo certbot renew --dry-run`. مسیر `/.well-known/acme-challenge/` روی ۸۰ و ۴۴۳ باز است.
+
+## متغیرهای محیطی
+
+نمونه: `deploy/env.task.a1pardis.ir.example`. نکته‌های مهم:
+
+- `INOTION_SESSION_SECRET`: حداقل ۳۲ کاراکتر تصادفی؛ با مقدار ضعیف یا مقدار نمونه برنامه بالا نمی‌آید.
+  ساختن: `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`
+- پیامک: `INOTION_PISHGAM_TOKEN`، `INOTION_PISHGAM_OTP_ID`، `INOTION_PISHGAM_SENDER_NUMBER`.
+- کد مستر OTP در پروداکشن خاموش است؛ فقط برای شماره‌های `INOTION_MASTER_OTP_PHONES` و هرگز برای مدیران.
+- مخزن گیت‌هاب عمومی است: هیچ مقدار واقعی را در فایل‌های نمونه یا مستندات ننویسید.
+
+## چک نهایی
 
 ```bash
-curl -sS https://task.a1pardis.ir/api/health
-# انتظار: {"status":"ok"}
+curl -sS http://127.0.0.1:8765/api/health   # روی سرور
+docker ps --format '{{.Names}} {{.Status}}' | grep inotion   # باید (healthy) باشد
 ```
-
-مرورگر: `https://task.a1pardis.ir` — ورود OTP، بردها، Agent.
-
-## ۷) Git: یک‌بار توکن، بدون پرسش هر `pull`
-
-برای HTTPS به GitHub، بعد از **یک‌بار** وارد کردن نام کاربری و **Personal Access Token** (به‌جای رمز)، گیت آن را ذخیره می‌کند:
-
-```bash
-git config --global credential.helper store
-cd /opt/inotion && git pull
-```
-
-فایل `~/.git-credentials` ساخته می‌شود؛ دسترسی آن را محدود کن (`chmod 600 ~/.git-credentials`).
-
-اگر پیام **dubious ownership** دیدی:
-
-```bash
-git config --global --add safe.directory /opt/inotion
-```
-
-**جایگزین امن‌تر:** کلید SSH روی سرور + Deploy key فقط‌خواندنی در ریپوی GitHub.
-
-## ۸) Docker: بیلد سریع‌تر
-
-- Dockerfile با **`# syntax=docker/dockerfile:1`** و **`--mount=type=cache,target=/root/.cache/pip`** کش pip را بین بیلدها نگه می‌دارد؛ لایهٔ نصب تا وقتی `pyproject.toml` یا `src/` عوض نشود از نو اجرا نمی‌شود.
-- برای توسعهٔ روزمره **`--no-cache` نزن**؛ فقط:
-
-```bash
-cd /opt/inotion
-git pull
-docker compose build && docker compose up -d
-```
-
-فقط وقتی مشکل عجیب داری یا می‌خواهی همه‌چیز از صفر باشد: `docker compose build --no-cache`.
-
-دیتابیس داخل ولوم Docker (`inotion-data`) است؛ با `docker volume inspect inotion_inotion-data` مسیر واقعی روی دیسک را ببین برای بک‌آپ.

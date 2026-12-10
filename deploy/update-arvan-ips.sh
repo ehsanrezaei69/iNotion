@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # فهرست IPهای آروان‌کلاد را می‌گیرد و دو فایل برای nginx می‌سازد:
 #   /etc/nginx/snippets/arvan-realip.conf  ← IP واقعی کاربر از X-Forwarded-For (فقط وقتی درخواست از آروان آمده)
-#   /etc/nginx/snippets/arvan-allow.conf   ← فقط ترافیک آروان (و localhost) به ۴۴۳ برسد
+#   /etc/nginx/snippets/arvan-geo.conf     ← رنج‌های آروان برای geo $inotion_from_arvan
 #
 # اجرا با sudo روی سرور؛ cron هفتگی:
 #   15 4 * * 1 /opt/inotion/deploy/update-arvan-ips.sh >> /var/log/inotion-arvan-ips.log 2>&1
@@ -10,7 +10,7 @@ set -euo pipefail
 URL="${ARVAN_IPS_URL:-https://www.arvancloud.ir/en/ips.txt}"
 DIR=/etc/nginx/snippets
 REAL="$DIR/arvan-realip.conf"
-ALLOW="$DIR/arvan-allow.conf"
+GEO="$DIR/arvan-geo.conf"
 
 tmp="$(mktemp)"
 trap 'rm -f "$tmp" "$tmp.clean"' EXIT
@@ -25,7 +25,7 @@ fi
 
 mkdir -p "$DIR"
 [ -f "$REAL" ] && cp "$REAL" "$REAL.bak"
-[ -f "$ALLOW" ] && cp "$ALLOW" "$ALLOW.bak"
+[ -f "$GEO" ] && cp "$GEO" "$GEO.bak"
 
 {
   echo "# generated $(date -Is) from $URL ($n ranges) — do not edit by hand"
@@ -36,11 +36,8 @@ mkdir -p "$DIR"
 
 {
   echo "# generated $(date -Is) from $URL ($n ranges) — do not edit by hand"
-  while read -r cidr; do echo "allow $cidr;"; done < "$tmp.clean"
-  echo "allow 127.0.0.1;"
-  echo "allow ::1;"
-  echo "deny all;"
-} > "$ALLOW"
+  while read -r cidr; do echo "$cidr 1;"; done < "$tmp.clean"
+} > "$GEO"
 
 if nginx -t 2>/dev/null; then
   systemctl reload nginx
@@ -48,7 +45,7 @@ if nginx -t 2>/dev/null; then
 else
   echo "$(date -Is) nginx -t failed; restoring previous files" >&2
   [ -f "$REAL.bak" ] && mv "$REAL.bak" "$REAL"
-  [ -f "$ALLOW.bak" ] && mv "$ALLOW.bak" "$ALLOW"
+  [ -f "$GEO.bak" ] && mv "$GEO.bak" "$GEO"
   nginx -t
   exit 1
 fi

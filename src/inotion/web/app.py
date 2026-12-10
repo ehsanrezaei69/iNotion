@@ -517,6 +517,16 @@ class UploadSizeLimitMiddleware:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # مسیرهای sync و استریم دستیار در thread pool اجرا می‌شوند؛ پیش‌فرض ۴۰ thread با چند استریم
+    # هم‌زمان و ارسال پیامک ۲۵ ثانیه‌ای پر می‌شود و بقیهٔ درخواست‌ها منتظر می‌مانند.
+    try:
+        import anyio.to_thread  # noqa: PLC0415
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = int(
+            os.environ.get("INOTION_THREADPOOL_SIZE", "100")
+        )
+    except (ImportError, ValueError):  # pragma: no cover
+        pass
     if settings_web.auth_enabled():
         if settings_web.session_secret_is_weak():
             raise RuntimeError(
