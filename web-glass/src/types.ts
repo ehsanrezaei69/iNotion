@@ -8,6 +8,7 @@ export interface BoardColumn {
   position: number;
   is_done: boolean;
   task_count: number;
+  color?: string;
 }
 export type Priority = "high" | "medium" | "low";
 export type Recurrence = "daily" | "weekly" | "monthly" | null;
@@ -20,6 +21,7 @@ export interface Task {
   title: string;
   body?: string | null;
   status: TaskStatus;
+  status_color?: string | null;
   priority: Priority;
   due_at?: string | null;
   reminder_at?: string | null;

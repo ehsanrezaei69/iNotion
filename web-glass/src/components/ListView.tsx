@@ -14,7 +14,7 @@ const TITLES: Record<string, { label: string; icon: Parameters<typeof Icon>[0]["
 };
 
 export function ListView({ view }: { view: ViewId }) {
-  const { tasks, openTask, columns } = useApp();
+  const { tasks, openTask, columns, currentBoardId } = useApp();
   const meta = TITLES[view] || TITLES.list;
 
   return (
@@ -33,6 +33,11 @@ export function ListView({ view }: { view: ViewId }) {
         <div className="task-rows glass">
           {tasks.map((t) => {
             const dc = dueClass(t.due_at);
+            const col = columns.find((c) => c.key === t.status);
+            const done = Boolean(col?.is_done || t.status === "done");
+            const doing = t.status === "doing";
+            const onThisBoard = t.board_id == null || Number(t.board_id) === Number(currentBoardId);
+            const mark = (onThisBoard && col?.color) || t.status_color || col?.color || (done ? "#22b573" : doing ? "#e8a13c" : "#6d5ce7");
             return (
               <button
                 key={t.id}
@@ -40,16 +45,11 @@ export function ListView({ view }: { view: ViewId }) {
                 onClick={() => openTask(t.id, t.board_id || null)}
               >
                 <span
-                  className={`row-status status-${columns.find((c) => c.key === t.status)?.is_done || t.status === "done" ? "done" : t.status === "doing" ? "doing" : "todo"}`}
-                  title={columns.find((c) => c.key === t.status)?.title || STATUS_FA[t.status] || t.status}
+                  className="row-status"
+                  title={col?.title || STATUS_FA[t.status] || t.status}
+                  style={{ color: mark }}
                 >
-                  {columns.find((c) => c.key === t.status)?.is_done || t.status === "done" ? (
-                    <Icon name="check-circle" size={18} />
-                  ) : t.status === "doing" ? (
-                    <Icon name="timer" size={18} />
-                  ) : (
-                    <Icon name="check-circle" size={18} className="row-todo-ico" />
-                  )}
+                  <Icon name={done ? "check-circle" : doing ? "timer" : "list"} size={18} />
                 </span>
                 <span className="row-title">
                   {t.title}

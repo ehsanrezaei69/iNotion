@@ -1,53 +1,72 @@
-/** تنظیم نام و تعداد لیست‌های کانبان همین برد */
-import { useEffect, useState } from "react";
+/** تنظیم نام، ترتیب، رنگ و تعداد لیست‌های کانبان همین برد */
+import { Fragment, useState } from "react";
 import { api } from "../api";
 import { useApp } from "../store";
 import { faNum } from "../utils/fa";
 import { Icon } from "./Icon";
+import type { BoardColumn } from "../types";
+
+const LIST_COLORS = ["#6d5ce7", "#e8a13c", "#22b573", "#3b82f6", "#8b5cf6", "#14b8a6", "#f97316", "#ec4899"];
+
+type Row = { key: string; title: string; task_count: number; is_done: boolean; color: string };
+
+function toRows(columns: BoardColumn[]): Row[] {
+  return columns.map((col, index) => ({
+    key: col.key,
+    title: col.title,
+    task_count: col.task_count,
+    is_done: col.is_done,
+    color: col.color || LIST_COLORS[index % LIST_COLORS.length],
+  }));
+}
 
 export function BoardListsButton() {
-  const { currentBoardId, columns, toast, reloadColumns, refresh } = useApp();
+  const { currentBoardId, columns, tasks, filters, toast, reloadColumns, refresh } = useApp();
+  const filtered = Object.values(filters).some((v) => v !== "");
+  const countFor = (key: string, fallback: number) => {
+    if (filtered) return fallback;
+    return tasks.reduce((n, t) => n + (!t.parent_id && t.status === key ? 1 : 0), 0);
+  };
   const [open, setOpen] = useState(false);
-  const [names, setNames] = useState<Record<string, string>>({});
+  const [rows, setRows] = useState<Row[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setNames((prev) => {
-      const next = { ...prev };
-      columns.forEach((col) => {
-        if (next[col.key] === undefined) next[col.key] = col.title;
-      });
-      return next;
-    });
-  }, [columns, open]);
+  const [paint, setPaint] = useState<string | null>(null);
 
   const show = () => {
-    const next: Record<string, string> = {};
-    columns.forEach((col) => {
-      next[col.key] = col.title;
-    });
-    setNames(next);
+    setRows(toRows(columns));
     setDraft("");
+    setPaint(null);
     setOpen(true);
   };
 
-  const saveNames = async () => {
+  const move = (index: number, dir: -1 | 1) => {
+    const next = index + dir;
+    if (next < 0 || next >= rows.length) return;
+    setRows((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(next, 0, item);
+      return copy;
+    });
+  };
+
+  const save = async () => {
     if (!currentBoardId) return;
+    const items = rows.map((row) => ({ key: row.key, title: row.title.trim(), color: row.color }));
+    if (items.some((item) => !item.title)) {
+      toast("نام لیست خالی نماند", "error");
+      return;
+    }
     setBusy(true);
     try {
-      for (const col of columns) {
-        const title = (names[col.key] || "").trim();
-        if (title && title !== col.title) {
-          await api.renameBoardColumn(currentBoardId, col.key, title);
-        }
-      }
+      const saved = await api.saveBoardColumns(currentBoardId, items);
+      setRows(toRows(saved));
       await reloadColumns();
-      toast("نام لیست‌ها ذخیره شد");
+      toast("لیست‌ها ذخیره شد");
       setOpen(false);
     } catch (e) {
-      toast(e instanceof Error ? e.message : "ذخیره نام‌ها نشد", "error");
+      toast(e instanceof Error ? e.message : "ذخیره لیست‌ها نشد", "error");
     } finally {
       setBusy(false);
     }
@@ -59,7 +78,15 @@ export function BoardListsButton() {
     if (!title) return;
     setBusy(true);
     try {
+      const items = rows.map((row) => ({ key: row.key, title: row.title.trim() || row.title, color: row.color }));
+      if (items.some((item) => !item.title)) {
+        toast("اول نام لیست‌های فعلی را کامل کنید", "error");
+        return;
+      }
+      await api.saveBoardColumns(currentBoardId, items);
       await api.addBoardColumn(currentBoardId, title);
+      const saved = await api.boardColumns(currentBoardId);
+      setRows(toRows(saved));
       setDraft("");
       await reloadColumns();
       toast("لیست اضافه شد");
@@ -75,6 +102,7 @@ export function BoardListsButton() {
     setBusy(true);
     try {
       await api.deleteBoardColumn(currentBoardId, key);
+      setRows((prev) => prev.filter((row) => row.key !== key));
       await reloadColumns();
       await refresh();
       toast("لیست حذف شد");
@@ -102,40 +130,91 @@ export function BoardListsButton() {
             </div>
             <div className="modal-body">
               <p className="modal-hint">
-                نام هر لیست را عوض کنید. لیست تازه قبل از لیست پایان کار می‌نشیند. لیستی که تسک دارد حذف نمی‌شود.
+                نام هر لیست را عوض کنید، با فلش‌ها جایش را عوض کنید و با دایرهٔ رنگی، رنگ همان لیست را انتخاب کنید. این رنگ در ورودی هم روی نشانهٔ تسک دیده می‌شود. لیست خالی حذف می‌شود.
               </p>
               <div className="list-editor-rows">
-                {columns.map((col) => {
-                  const locked = col.is_done || col.task_count > 0;
-                  const reason = col.is_done
-                    ? "لیست پایان کار فقط تغییر نام دارد"
-                    : "این لیست تسک دارد";
+                {rows.map((col, index) => {
+                  const count = countFor(col.key, col.task_count);
+                  const lastList = rows.length <= 1;
+                  const blocked = count > 0 || lastList;
+                  const reason = count > 0
+                    ? "این لیست تسک دارد"
+                    : "آخرین لیست حذف نمی‌شود";
                   return (
-                    <div key={col.key} className="list-editor-row">
-                      <i className={`list-editor-dot ${col.is_done ? "is-done" : ""}`} />
+                    <Fragment key={col.key}>
+                    <div className="list-editor-row">
+                      <div className="list-editor-move">
+                        <button
+                          type="button"
+                          className="icon-btn sm"
+                          aria-label={`بالاتر بردن ${col.title}`}
+                          disabled={busy || index === 0}
+                          onClick={() => move(index, -1)}
+                        >
+                          <Icon name="chevron-up" size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn sm"
+                          aria-label={`پایین‌تر بردن ${col.title}`}
+                          disabled={busy || index === rows.length - 1}
+                          onClick={() => move(index, 1)}
+                        >
+                          <Icon name="chevron-down" size={14} />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className="list-editor-dot"
+                        style={{ background: col.color, color: col.color }}
+                        aria-label={`رنگ ${col.title}`}
+                        aria-expanded={paint === col.key}
+                        onClick={() => setPaint((cur) => (cur === col.key ? null : col.key))}
+                      />
                       <input
                         className="input"
-                        value={names[col.key] ?? col.title}
+                        value={col.title}
                         maxLength={40}
                         aria-label={`نام ${col.title}`}
-                        onChange={(e) => setNames((prev) => ({ ...prev, [col.key]: e.target.value }))}
+                        onChange={(e) => {
+                          const title = e.target.value;
+                          setRows((prev) => prev.map((row) => (row.key === col.key ? { ...row, title } : row)));
+                        }}
                       />
-                      <span className="list-editor-count">{faNum(col.task_count)}</span>
+                      <span className="list-editor-count">{faNum(count)}</span>
                       <button
                         type="button"
                         className="icon-btn sm danger"
-                        aria-label={locked ? reason : "حذف لیست"}
-                        title={locked ? reason : "حذف لیست خالی"}
-                        disabled={locked || busy}
+                        aria-label={blocked ? reason : "حذف لیست"}
+                        title={blocked ? reason : "حذف لیست خالی"}
+                        disabled={blocked || busy}
                         onClick={() => void removeList(col.key)}
                       >
                         <Icon name="trash" size={14} />
                       </button>
                     </div>
+                    {paint === col.key && (
+                      <div className="list-color-pop" role="listbox" aria-label={`انتخاب رنگ ${col.title}`}>
+                        {LIST_COLORS.map((color) => (
+                          <button
+                            key={color}
+                            type="button"
+                            className={`list-color-swatch${col.color === color ? " on" : ""}`}
+                            style={{ background: color, color }}
+                            aria-label={color}
+                            onClick={() => {
+                              setRows((prev) => prev.map((row) => (row.key === col.key ? { ...row, color } : row)));
+                              setPaint(null);
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    </Fragment>
                   );
                 })}
               </div>
-              {columns.length < 8 && (
+              {rows.length < 8 && (
                 <div className="list-editor-add">
                   <input
                     className="input"
@@ -154,8 +233,8 @@ export function BoardListsButton() {
             </div>
             <div className="modal-foot">
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(false)}>بستن</button>
-              <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void saveNames()}>
-                ذخیره نام‌ها
+              <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void save()}>
+                ذخیره
               </button>
             </div>
           </div>

@@ -109,9 +109,9 @@ export const READ_ONLY_MSG = "دسترسی شما به این برد فقط مش
 const Ctx = createContext<(AppState & AppActions) | null>(null);
 
 const DEFAULT_COLUMNS: BoardColumn[] = [
-  { key: "todo", title: "باید انجام شود", position: 0, is_done: false, task_count: 0 },
-  { key: "doing", title: "در حال انجام", position: 1, is_done: false, task_count: 0 },
-  { key: "done", title: "انجام شده", position: 2, is_done: true, task_count: 0 },
+  { key: "todo", title: "باید انجام شود", position: 0, is_done: false, task_count: 0, color: "#6d5ce7" },
+  { key: "doing", title: "در حال انجام", position: 1, is_done: false, task_count: 0, color: "#e8a13c" },
+  { key: "done", title: "انجام شده", position: 2, is_done: true, task_count: 0, color: "#22b573" },
 ];
 
 const EMPTY_FILTERS: Filters = {

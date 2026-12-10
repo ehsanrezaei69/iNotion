@@ -198,14 +198,56 @@ def test_board_columns_are_per_board_and_keep_tasks(tmp_path: Path) -> None:
             raise AssertionError("column with tasks should stay")
         except ValueError as exc:
             assert "تسک" in str(exc)
-        try:
-            r.delete_board_column(first, "done")
-            raise AssertionError("done column should stay")
-        except ValueError as exc:
-            assert "پایان" in str(exc)
         r.delete_board_column(first, added["key"])
         assert added["key"] not in {c["key"] for c in r.list_board_columns(first)}
         moved = r.add_task("دوم", status=added["key"], board_id=first)
         assert r.get_task(moved)["status"] == "todo"
+        assert r.update_task(tid, status="doing")
+        assert r.update_task(moved, status="doing")
+        sub = r.add_task("زیر", status="todo", board_id=first, parent_id=tid)
+        assert sub
+        todo = next(c for c in r.list_board_columns(first) if c["key"] == "todo")
+        assert todo["task_count"] == 0
+        r.delete_board_column(first, "todo")
+        assert "todo" not in {c["key"] for c in r.list_board_columns(first)}
+        saved = r.save_board_columns(first, [
+            {"key": "done", "title": "در حال انجام"},
+            {"key": "doing", "title": "تمام"},
+        ])
+        assert [c["key"] for c in saved] == ["done", "doing"]
+        assert [c["title"] for c in saved] == ["در حال انجام", "تمام"]
+        assert all(str(c["color"]).startswith("#") and len(c["color"]) == 7 for c in saved)
+        painted = r.save_board_columns(first, [
+            {"key": c["key"], "title": c["title"], "color": "#ec4899" if c["key"] == "doing" else c["color"]}
+            for c in saved
+        ])
+        assert next(c["color"] for c in painted if c["key"] == "doing") == "#ec4899"
+        r.delete_board_column(second, "done")
+        assert "done" not in {c["key"] for c in r.list_board_columns(second)}
+        try:
+            r.delete_board_column(first, "doing")
+            raise AssertionError("column with tasks should stay")
+        except ValueError as exc:
+            assert "تسک" in str(exc)
     finally:
         r.close()
+
+
+def test_saved_tags_are_personal_and_kept(tmp_path: Path) -> None:
+    db = tmp_path / "saved-tags.db"
+    sara = Repository(db, owner_email="sara")
+    reza = Repository(db, owner_email="reza")
+    try:
+        tid = sara.add_task("کار سارا", tags=["فوری", "مالی"])
+        names = {row["name"] for row in sara.list_saved_tags()}
+        assert names == {"فوری", "مالی"}
+        assert [row["name"] for row in sara.list_saved_tags("فو")] == ["فوری"]
+        assert reza.list_saved_tags() == []
+        sara._conn.execute("DELETE FROM person_tags")
+        sara._conn.commit()
+        assert {row["name"] for row in sara.list_saved_tags()} == {"فوری", "مالی"}
+        sara.set_task_tags(tid, [])
+        assert {row["name"] for row in sara.list_saved_tags()} == {"فوری", "مالی"}
+    finally:
+        sara.close()
+        reza.close()

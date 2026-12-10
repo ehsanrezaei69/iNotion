@@ -34,6 +34,21 @@ def _authed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phone: str, name: s
     return c
 
 
+def test_agent_lists_only_own_saved_tags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INOTION_DB", str(tmp_path / "saved.db"))
+    sara = Repository(owner_email="sara")
+    reza = Repository(owner_email="reza")
+    try:
+        sara.add_task("کار", tags=["فقط-سارا"])
+        own = execute_tool("list_my_tags", {"q": "فقط"}, AgentCtx(repo=sara, identity="sara", board_id=None, is_admin=False))
+        other = execute_tool("list_my_tags", {}, AgentCtx(repo=reza, identity="reza", board_id=None, is_admin=False))
+    finally:
+        sara.close()
+        reza.close()
+    assert "فقط-سارا" in own
+    assert "فقط-سارا" not in other
+
+
 def test_agent_cannot_see_other_board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     a = _authed(tmp_path, monkeypatch, "09121110001", "علی")
     b = TestClient(a.app)

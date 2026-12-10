@@ -50,6 +50,7 @@ export function TaskModal() {
   const [recurrence, setRecurrence] = useState<Recurrence | "">("");
   const [tagsStr, setTagsStr] = useState("");
   const [tagDraft, setTagDraft] = useState("");
+  const [savedTags, setSavedTags] = useState<string[]>([]);
   const [body, setBody] = useState("");
   const [reminderAt, setReminderAt] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
@@ -114,6 +115,17 @@ export function TaskModal() {
       live = false;
     };
   }, [boardId, currentBoardId, boardColumns]);
+
+  useEffect(() => {
+    if (!taskModal) return;
+    let live = true;
+    api.myTags().then((rows) => {
+      if (live) setSavedTags(rows.map((row) => row.name).filter(Boolean));
+    }).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [taskModal]);
 
   const loadTime = useCallback(async () => {
     if (!boardId || !taskId) return;
@@ -273,13 +285,15 @@ export function TaskModal() {
     }
   };
 
-  const addTag = () => {
-    const t = tagDraft.trim();
+  const addTagName = (name: string) => {
+    const t = name.trim();
     if (!t) return;
     const cur = tagsStr.split(",").map((x) => x.trim()).filter(Boolean);
-    if (!cur.includes(t)) setTagsStr([...cur, t].join(", "));
+    if (!cur.some((x) => x.toLowerCase() === t.toLowerCase())) setTagsStr([...cur, t].join(", "));
     setTagDraft("");
   };
+
+  const addTag = () => addTagName(tagDraft);
 
   const addSubtask = async () => {
     if (!taskId || !boardId || !newSub.trim()) return;
@@ -523,14 +537,14 @@ export function TaskModal() {
                 </div>
               )}
 
-              <label className="field">
+              <div className="field">
                 <span className="field-label">برچسب‌ها</span>
                 <div className="tag-entry">
                 <input
                   className="input"
                   type="text"
                   enterKeyHint="enter"
-                  placeholder="برچسب بنویسید"
+                  placeholder="برچسب بنویسید یا از قبلی‌ها انتخاب کنید"
                   value={tagDraft}
                   onChange={(e) => setTagDraft(e.target.value)}
                   onKeyDown={(e) => {
@@ -554,6 +568,30 @@ export function TaskModal() {
                   <Icon name="send" size={15} />
                 </button>
                 </div>
+                {(() => {
+                  const chosen = tagsStr.split(",").map((x) => x.trim()).filter(Boolean);
+                  const q = tagDraft.trim().toLowerCase();
+                  const picks = savedTags.filter((name) => {
+                    if (chosen.some((x) => x.toLowerCase() === name.toLowerCase())) return false;
+                    return !q || name.toLowerCase().includes(q);
+                  }).slice(0, 8);
+                  if (!picks.length) return null;
+                  return (
+                    <div className="tag-saved" role="listbox" aria-label="برچسب‌های قبلی">
+                      {picks.map((name) => (
+                        <button
+                          key={name}
+                          type="button"
+                          className="tag-saved-item"
+                          role="option"
+                          onClick={() => addTagName(name)}
+                        >
+                          {name}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
                 {tagsStr.trim() && (
                   <div className="tag-pills">
                     {tagsStr.split(",").map((t) => t.trim()).filter(Boolean).map((t) => (
@@ -573,7 +611,7 @@ export function TaskModal() {
                     ))}
                   </div>
                 )}
-              </label>
+              </div>
               <label className="field">
                 <span className="field-label">توضیحات</span>
                 <textarea

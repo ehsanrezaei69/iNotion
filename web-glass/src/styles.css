@@ -1939,6 +1939,19 @@ a.att-link:hover { color: var(--brand-2); text-decoration: underline; }
 }
 .tag-add:disabled { opacity: 0.35; cursor: default; }
 .tag-add:not(:disabled):active { transform: scale(0.96); }
+.tag-saved {
+  display: flex; flex-direction: column; gap: 2px;
+  margin-top: 6px; max-height: 168px; overflow-y: auto;
+  border: 1px solid var(--field-brd); border-radius: 12px;
+  background: var(--field); padding: 4px;
+}
+.tag-saved-item {
+  display: flex; align-items: center; width: 100%; min-height: 36px;
+  border: none; background: transparent; border-radius: 8px;
+  padding: 6px 10px; text-align: right; cursor: pointer;
+  font-size: 13px; font-weight: 600; color: var(--ink);
+}
+.tag-saved-item:hover, .tag-saved-item:focus-visible { background: var(--hover-ink); }
 .tag-pills {
   display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
 }
@@ -2590,10 +2603,18 @@ a.att-link:hover { color: var(--brand-2); text-decoration: underline; }
 .list-editor-rows { display: flex; flex-direction: column; gap: 8px; }
 .list-editor-row { display: flex; align-items: center; gap: 8px; }
 .list-editor-row .input { flex: 1; min-width: 0; }
+.list-editor-move { display: flex; flex-direction: column; gap: 2px; flex: none; }
+.list-editor-move .icon-btn { width: 26px; height: 22px; }
 .list-editor-dot {
-  width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--status-doing);
+  width: 16px; height: 16px; border-radius: 50%; flex: none; border: none; padding: 0;
+  cursor: pointer; box-shadow: 0 0 0 2px #fff, 0 0 0 3px color-mix(in srgb, currentColor 45%, transparent);
 }
-.list-editor-dot.is-done { background: var(--status-done); }
+.list-color-pop { display: flex; flex-wrap: wrap; gap: 7px; padding: 2px 4px 6px; }
+.list-color-swatch {
+  width: 18px; height: 18px; border-radius: 50%; border: 2px solid #fff; padding: 0; cursor: pointer;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.14);
+}
+.list-color-swatch.on { box-shadow: 0 0 0 2px #fff, 0 0 0 4px currentColor; }
 .list-editor-count {
   min-width: 28px; text-align: center; font-size: 12px; font-weight: 700; color: var(--ink-3);
 }
@@ -2601,6 +2622,10 @@ a.att-link:hover { color: var(--brand-2); text-decoration: underline; }
 .list-editor-add .input { flex: 1; }
 
 @media (max-width: 899px) {
+  .list-editor-row { flex-wrap: wrap; }
+  .list-editor-row .input { flex: 1 1 140px; }
+  .list-editor-add { flex-wrap: wrap; }
+  .list-editor-add .btn { flex: none; }
   .kanban { display: block; overflow: visible; }
   .kcol-slot { display: none; min-width: 0; max-width: none; }
   .kcol-slot.mob-active { display: flex; width: 100%; }

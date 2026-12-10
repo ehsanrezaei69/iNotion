@@ -249,8 +249,11 @@ export const api = {
     req<BoardColumn>(`/api/task-boards/${boardId}/columns/${encodeURIComponent(key)}`, "PATCH", { title }),
   deleteBoardColumn: (boardId: number, key: string) =>
     req<{ ok: boolean }>(`/api/task-boards/${boardId}/columns/${encodeURIComponent(key)}`, "DELETE"),
+  saveBoardColumns: (boardId: number, items: { key: string; title: string; color?: string }[]) =>
+    req<BoardColumn[]>(`/api/task-boards/${boardId}/columns`, "PUT", { items }),
   boardTags: (boardId: number, signal?: AbortSignal) =>
     req<Tag[]>(`/api/task-boards/${boardId}/tags`, "GET", undefined, signal),
+  myTags: (q = "") => req<{ name: string }[]>(`/api/me/tags${q ? `?q=${encodeURIComponent(q)}` : ""}`),
 
   filterTasks: (filters: Filters, boardId?: number | null, signal?: AbortSignal) => {
     const p = new URLSearchParams();

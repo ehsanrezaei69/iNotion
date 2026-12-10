@@ -137,6 +137,13 @@ def init_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (task_id, tag_id)
         );
 
+        CREATE TABLE IF NOT EXISTS person_tags (
+            owner_key TEXT NOT NULL,
+            name TEXT NOT NULL COLLATE NOCASE,
+            used_at TEXT NOT NULL,
+            PRIMARY KEY (owner_key, name)
+        );
+
         CREATE TABLE IF NOT EXISTS attachments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -611,6 +618,18 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_board_columns_board ON board_columns(board_id, position)"
+    )
+    bc_cols = {r[1] for r in conn.execute("PRAGMA table_info(board_columns)").fetchall()}
+    _add_col(conn, bc_cols, "board_columns", "color", "TEXT")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS person_tags (
+            owner_key TEXT NOT NULL,
+            name TEXT NOT NULL COLLATE NOCASE,
+            used_at TEXT NOT NULL,
+            PRIMARY KEY (owner_key, name)
+        )
+        """
     )
     _seed_board_columns(conn)
     _drop_task_status_enum(conn)

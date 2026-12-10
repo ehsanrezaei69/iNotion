@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -39,6 +40,35 @@ _DEFAULT_COLUMNS = (
     ("done", "انجام شده", 2, 1),
 )
 _MAX_BOARD_COLUMNS = 8
+_COLUMN_PALETTE = (
+    "#6d5ce7",
+    "#e8a13c",
+    "#22b573",
+    "#3b82f6",
+    "#8b5cf6",
+    "#14b8a6",
+    "#f97316",
+    "#ec4899",
+)
+_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def default_column_color(key: str, is_done: bool, position: int) -> str:
+    if key == "todo":
+        return "#6d5ce7"
+    if key == "doing":
+        return "#e8a13c"
+    if is_done or key == "done":
+        return "#22b573"
+    extras = [c for c in _COLUMN_PALETTE if c not in {"#6d5ce7", "#e8a13c", "#22b573"}]
+    return extras[int(position) % len(extras)]
+
+
+def normalize_column_color(value: Any, *, key: str, is_done: bool, position: int) -> str:
+    text = str(value or "").strip()
+    if _COLOR_RE.match(text):
+        return text.lower()
+    return default_column_color(key, is_done, position)
 
 
 def _local_today() -> date:
@@ -407,12 +437,15 @@ class Repository:
             ),
         )
         tid = int(cur.lastrowid)
+        clean_tags: list[str] = []
         for t in tags or []:
             gid = self._ensure_tag(cur, t)
             cur.execute(
                 "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (tid, gid)
             )
+            clean_tags.append(t)
         self._conn.commit()
+        self.remember_tags(clean_tags)
         self.add_activity(tid, actor_email or owner, "created", f"تسک «{title}» ایجاد شد")
         if parent_id:
             self.propagate_linked_task(int(parent_id))
@@ -511,7 +544,7 @@ class Repository:
               t.position ASC, t.id ASC
         """
         rows = self._conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        return self._with_status_color([dict(r) for r in rows])
 
     def filter_tasks(
         self,
@@ -586,7 +619,7 @@ class Repository:
               t.due_at ASC NULLS LAST,
               t.position ASC
         """
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        return self._with_status_color([dict(r) for r in self._conn.execute(sql, params).fetchall()])
 
     def list_inbox(self) -> list[dict[str, Any]]:
         """Root tasks without a due date."""
@@ -617,7 +650,7 @@ class Repository:
               CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
               t.position ASC
         """
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        return self._with_status_color([dict(r) for r in self._conn.execute(sql, params).fetchall()])
 
     def list_today(self) -> list[dict[str, Any]]:
         """Root tasks due today or currently in progress."""
@@ -649,7 +682,7 @@ class Repository:
               CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
               t.position ASC
         """
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        return self._with_status_color([dict(r) for r in self._conn.execute(sql, params).fetchall()])
 
     def list_upcoming(self, days: int = 14) -> list[dict[str, Any]]:
         """Root tasks due in the next N days."""
@@ -686,7 +719,7 @@ class Repository:
             ORDER BY t.due_at ASC,
               CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END
         """
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        return self._with_status_color([dict(r) for r in self._conn.execute(sql, params).fetchall()])
 
     def list_mine(self) -> list[dict[str, Any]]:
         """All tasks assigned to the current user — cross-board."""
@@ -727,7 +760,7 @@ class Repository:
               CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END
         """
         me = self._owner
-        return [dict(r) for r in self._conn.execute(sql, (me, me, me, me)).fetchall()]
+        return self._with_status_color([dict(r) for r in self._conn.execute(sql, (me, me, me, me)).fetchall()])
 
     def list_subtasks(self, parent_id: int) -> list[dict[str, Any]]:
         if not self.task_in_scope(parent_id):
@@ -768,14 +801,39 @@ class Repository:
             )
         self._conn.commit()
 
+    def _with_status_color(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        boards = {int(row["board_id"]) for row in rows if row.get("board_id")}
+        if not boards:
+            return rows
+        marks = ",".join("?" * len(boards))
+        found = self._conn.execute(
+            f"SELECT board_id, key, color, is_done, position FROM board_columns WHERE board_id IN ({marks})",
+            tuple(boards),
+        ).fetchall()
+        lookup: dict[tuple[int, str], str] = {}
+        for row in found:
+            lookup[(int(row["board_id"]), str(row["key"]))] = normalize_column_color(
+                row["color"],
+                key=str(row["key"]),
+                is_done=bool(row["is_done"]),
+                position=int(row["position"]),
+            )
+        for row in rows:
+            bid = row.get("board_id")
+            if bid is None:
+                continue
+            row["status_color"] = lookup.get((int(bid), str(row.get("status") or "")))
+        return rows
+
     def list_board_columns(self, board_id: int) -> list[dict[str, Any]]:
         bid = int(board_id)
         self.ensure_board_columns(bid)
         rows = self._conn.execute(
             """
-            SELECT c.key, c.title, c.position, c.is_done,
+            SELECT c.key, c.title, c.position, c.is_done, c.color,
               (SELECT COUNT(*) FROM tasks t
-                WHERE t.board_id = c.board_id AND t.status = c.key) AS task_count
+                WHERE t.board_id = c.board_id AND t.status = c.key
+                  AND t.parent_id IS NULL) AS task_count
             FROM board_columns c
             WHERE c.board_id = ?
             ORDER BY c.position ASC, c.id ASC
@@ -789,6 +847,12 @@ class Repository:
                 "position": int(row["position"]),
                 "is_done": bool(row["is_done"]),
                 "task_count": int(row["task_count"]),
+                "color": normalize_column_color(
+                    row["color"],
+                    key=row["key"],
+                    is_done=bool(row["is_done"]),
+                    position=int(row["position"]),
+                ),
             }
             for row in rows
         ]
@@ -854,19 +918,66 @@ class Repository:
         key = f"c{n}"
         done = next((col for col in cols if col["is_done"]), cols[-1])
         pos = int(done["position"])
+        used = {str(col.get("color") or "").lower() for col in cols}
+        color = next(
+            (item for item in _COLUMN_PALETTE if item not in used),
+            default_column_color(key, False, pos),
+        )
         self._conn.execute(
             "UPDATE board_columns SET position = position + 1 WHERE board_id = ? AND position >= ?",
             (bid, pos),
         )
         self._conn.execute(
             """
-            INSERT INTO board_columns(board_id, key, title, position, is_done)
-            VALUES (?, ?, ?, ?, 0)
+            INSERT INTO board_columns(board_id, key, title, position, is_done, color)
+            VALUES (?, ?, ?, ?, 0, ?)
             """,
-            (bid, key, name, pos),
+            (bid, key, name, pos, color),
         )
         self._conn.commit()
         return next(col for col in self.list_board_columns(bid) if col["key"] == key)
+
+    def save_board_columns(self, board_id: int, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """نام و ترتیب همهٔ لیست‌های یک برد را یک‌جا ذخیره می‌کند."""
+        bid = int(board_id)
+        cols = self.list_board_columns(bid)
+        current = {col["key"]: col for col in cols}
+        if len(items) != len(cols):
+            raise ValueError("باید همه لیست‌های همین برد را با هم بفرستید")
+        seen: set[str] = set()
+        cleaned: list[tuple[str, str, str]] = []
+        for item in items:
+            key = str(item.get("key") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if key not in current:
+                raise ValueError("این لیست پیدا نشد")
+            if key in seen:
+                raise ValueError("یک لیست دو بار آمده است")
+            if not title or len(title) > 40:
+                raise ValueError("نام لیست باید بین ۱ تا ۴۰ نویسه باشد")
+            seen.add(key)
+            raw_color = item.get("color")
+            if raw_color is None or not str(raw_color).strip():
+                color = str(current[key]["color"])
+            else:
+                text = str(raw_color).strip()
+                if not _COLOR_RE.match(text):
+                    raise ValueError("رنگ لیست نامعتبر است")
+                color = text.lower()
+            cleaned.append((key, title, color))
+        if len({title for _key, title, _color in cleaned}) != len(cleaned):
+            raise ValueError("لیستی با این نام وجود دارد")
+        for pos, (key, title, color) in enumerate(cleaned):
+            self._conn.execute(
+                """
+                UPDATE board_columns
+                SET title = ?, position = ?, color = ?
+                WHERE board_id = ? AND key = ?
+                """,
+                (title, pos, color, bid, key),
+            )
+        self._conn.commit()
+        return self.list_board_columns(bid)
 
     def delete_board_column(self, board_id: int, key: str) -> None:
         bid = int(board_id)
@@ -874,8 +985,6 @@ class Repository:
         col = next((item for item in cols if item["key"] == key), None)
         if col is None:
             raise ValueError("این لیست پیدا نشد")
-        if col["is_done"]:
-            raise ValueError("لیست پایان کار حذف نمی‌شود. فقط نامش را عوض کنید")
         if int(col["task_count"]) > 0:
             raise ValueError("این لیست تسک دارد و حذف نمی‌شود")
         if len(cols) <= 1:
@@ -1355,25 +1464,33 @@ class Repository:
             return
         cur = self._conn.cursor()
         cur.execute("DELETE FROM task_tags WHERE task_id = ?", (task_id,))
+        kept: list[str] = []
         for raw in tag_names:
-            gid = self._ensure_tag(cur, raw.strip())
-            if raw.strip():
-                cur.execute(
-                    "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (task_id, gid)
-                )
+            name = raw.strip()
+            if not name:
+                continue
+            gid = self._ensure_tag(cur, name)
+            cur.execute(
+                "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (task_id, gid)
+            )
+            kept.append(name)
         self._conn.commit()
+        self.remember_tags(kept)
         self.propagate_linked_task(task_id)
 
     def add_tags(self, task_id: int, names: Iterable[str]) -> None:
         if not self.get_task(task_id):
             return
         cur = self._conn.cursor()
+        kept: list[str] = []
         for raw in names:
             gid = self._ensure_tag(cur, raw)
             cur.execute(
                 "INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)", (task_id, gid)
             )
+            kept.append(raw)
         self._conn.commit()
+        self.remember_tags(kept)
 
     def remove_tag(self, task_id: int, tag_name: str) -> bool:
         if not self.get_task(task_id):
@@ -1419,6 +1536,56 @@ class Repository:
             tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def remember_tags(self, names: Iterable[str]) -> None:
+        """برچسب نوشته‌شده در فهرست شخصی همین کاربر می‌ماند، حتی اگر بعداً از تسک برداشته شود."""
+        owner = (self._owner or "").strip().lower()
+        if not owner:
+            return
+        now = _utc_now_iso()
+        wrote = False
+        for raw in names:
+            name = " ".join(str(raw).split())[:60]
+            if not name:
+                continue
+            self._conn.execute(
+                """
+                INSERT INTO person_tags(owner_key, name, used_at) VALUES (?, ?, ?)
+                ON CONFLICT(owner_key, name) DO UPDATE SET used_at = excluded.used_at
+                """,
+                (owner, name, now),
+            )
+            wrote = True
+        if wrote:
+            self._conn.commit()
+
+    def list_saved_tags(self, q: str = "") -> list[dict[str, Any]]:
+        """فهرست برچسب‌های قبلی همین کاربر، جدیدترها اول. به برد جاری محدود نیست."""
+        owner = (self._owner or "").strip().lower()
+        if not owner:
+            return []
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO person_tags(owner_key, name, used_at)
+            SELECT ?, g.name, MAX(COALESCE(NULLIF(t.updated_at, ''), t.created_at, ''))
+            FROM tasks t
+            JOIN task_tags tt ON tt.task_id = t.id
+            JOIN tags g ON g.id = tt.tag_id
+            WHERE LOWER(IFNULL(t.owner_email, '')) = ?
+            GROUP BY g.name COLLATE NOCASE
+            """,
+            (owner, owner),
+        )
+        self._conn.commit()
+        needle = " ".join((q or "").split())
+        sql = "SELECT name FROM person_tags WHERE owner_key = ?"
+        params: list[Any] = [owner]
+        if needle:
+            sql += " AND name LIKE ? COLLATE NOCASE"
+            params.append(f"%{needle}%")
+        sql += " ORDER BY used_at DESC, name COLLATE NOCASE LIMIT 100"
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [{"name": str(r["name"])} for r in rows]
 
     # ── Attachments ───────────────────────────────────────────────────────────
 

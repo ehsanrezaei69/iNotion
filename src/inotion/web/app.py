@@ -87,6 +87,16 @@ class ColumnTitle(BaseModel):
     title: str = Field(..., min_length=1, max_length=40)
 
 
+class ColumnOrderItem(BaseModel):
+    key: str = Field(..., min_length=1, max_length=40)
+    title: str = Field(..., min_length=1, max_length=40)
+    color: str | None = None
+
+
+class ColumnOrder(BaseModel):
+    items: list[ColumnOrderItem] = Field(..., min_length=1, max_length=8)
+
+
 class KanbanBoardCreate(BaseModel):
     title: str = Field(..., min_length=1)
 
@@ -621,6 +631,16 @@ def create_app() -> FastAPI:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
+    @app.put("/api/task-boards/{board_id}/columns")
+    def save_board_columns(board_id: int, payload: ColumnOrder, r: RepoBoardW) -> list[dict[str, Any]]:
+        try:
+            return r.save_board_columns(
+                board_id,
+                [{"key": item.key, "title": item.title, "color": item.color} for item in payload.items],
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     @app.patch("/api/task-boards/{board_id}/columns/{key}")
     def rename_board_column(
         board_id: int, key: str, payload: ColumnTitle, r: RepoBoardW
@@ -1118,6 +1138,10 @@ def create_app() -> FastAPI:
     @app.get("/api/task-boards/{board_id}/tags")
     def list_tags(r: RepoBoard) -> list[dict[str, Any]]:
         return r.list_tags()
+
+    @app.get("/api/me/tags")
+    def my_saved_tags(r: RepoDash, q: str = "") -> list[dict[str, Any]]:
+        return r.list_saved_tags(q)
 
     # ── User settings (LLM) ───────────────────────────────────────────────────
 
