@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from inotion.repository import Repository
@@ -11,7 +13,45 @@ from inotion.web import attendance as att
 from inotion.web import auth_routes, jalali as jal
 from inotion.web import settings_web
 
+log = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/attendance", tags=["attendance"])
+
+YESTERDAY_CHECKOUT_CODE = "yesterday_checkout_time_required"
+
+
+class CheckoutTimeRequired(HTTPException):
+    """خروج دیروز بیرون از پنجرهٔ شب‌کاری؛ کاربر باید ساعت واقعی خروج را بدهد.
+
+    API این را با کد ۴۰۹ و بدنهٔ payload() برمی‌گرداند. دستیار فقط detail را می‌بیند.
+    """
+
+    def __init__(self, work_date: str, *, admin: bool) -> None:
+        super().__init__(status_code=409, detail=att.yesterday_checkout_message(work_date, admin=admin))
+        self.work_date = work_date
+        self.admin = admin
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "detail": self.detail,
+            "code": YESTERDAY_CHECKOUT_CODE,
+            "needs_time": True,
+            "field": "check_out",
+            "work_date": self.work_date,
+            "work_date_jalali": jal.jalali_iso(self.work_date),
+            "pending_on_submit": not self.admin,
+        }
+
+
+def _work_date_or_400(raw: str | None, *, default_today: bool = True) -> str:
+    if not raw:
+        if default_today:
+            return att.work_date_of(att.now_local())
+        raise HTTPException(status_code=400, detail="تاریخ کاری لازم است")
+    try:
+        return att.normalize_work_date(raw)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"تاریخ کاری نامعتبر است: {raw}") from e
 
 
 def _identity(request: Request) -> str:
@@ -44,9 +84,10 @@ def _require_admin(request: Request, r: Repository, identity: str) -> None:
 
 
 def _excuse_for(r: Repository, identity: str, work_date: str) -> datetime | None:
+    """دیرترین پایان مرخصی ساعتی تأییدشدهٔ آن روز (حتی اگر داخل بازهٔ دورکاری باشد)."""
     if not work_date:
         return None
-    return att.hourly_excuse_until(r.approved_leave_covering(identity, work_date), work_date)
+    return att.latest_hourly_excuse(r.approved_leaves_covering(identity, work_date), work_date)
 
 
 def _decorate(
@@ -58,28 +99,36 @@ def _decorate(
 ) -> dict[str, Any] | None:
     if not day:
         return None
-    extra = int(day.get("extra_deduct_minutes") or 0)
     wd = str(day.get("work_date") or "")
     ident = str(day.get("user_identity") or "")
-    late_enabled, grace_end = True, None
-    if r is not None and ident and wd:
-        late_enabled, grace_end = r.late_rule_for_date(ident, wd)
-    stats = att.summarize_day(
-        check_in_at=day.get("check_in_at"),
-        check_out_at=day.get("check_out_at"),
-        extra_deduct_minutes=extra,
-        overtime_minutes=int(day.get("overtime_minutes") or 0),
-        now=now,
-        excused_until=excused_until,
-        late_enabled=late_enabled,
-        grace_end=grace_end,
-    )
+    try:
+        extra = int(day.get("extra_deduct_minutes") or 0)
+        late_enabled, grace_end = True, None
+        if r is not None and ident and wd:
+            late_enabled, grace_end = r.late_rule_for_date(ident, wd)
+        stats = att.summarize_day(
+            check_in_at=day.get("check_in_at"),
+            check_out_at=day.get("check_out_at"),
+            extra_deduct_minutes=extra,
+            overtime_minutes=int(day.get("overtime_minutes") or 0),
+            now=now,
+            excused_until=excused_until,
+            late_enabled=late_enabled,
+            grace_end=grace_end,
+        )
+    except (TypeError, ValueError) as exc:
+        # یک ردیف خراب قدیمی نباید کل صفحه را ۵۰۰ کند.
+        log.warning("attendance day %s (%s %s) skipped: %s", day.get("id"), ident, wd, exc)
+        out = dict(day)
+        out["invalid"] = True
+        out["date"] = _safe_date_pack(wd)
+        return out
     out = dict(day)
     out.update(stats)
     out["late_rule_enabled"] = late_enabled
     out["late_grace"] = att.format_grace(grace_end or att.GRACE_END)
     if wd:
-        out["date"] = _date_pack(wd)
+        out["date"] = _safe_date_pack(wd)
     return out
 
 
@@ -88,6 +137,31 @@ def _date_pack(work_date: str) -> dict[str, Any]:
     info["off"] = att.is_off_day(work_date)
     info["off_reason"] = att.off_reason(work_date)
     return info
+
+
+def _safe_date_pack(work_date: str) -> dict[str, Any] | None:
+    if not work_date:
+        return None
+    try:
+        return _date_pack(work_date)
+    except (TypeError, ValueError) as exc:
+        log.warning("bad attendance date %r skipped: %s", work_date, exc)
+        return None
+
+
+def _with_pending(r: Repository, identity: str, work_date: str, day: dict[str, Any] | None) -> dict[str, Any]:
+    """روز با درخواست‌های در انتظارِ همان روز، برای بررسی ترتیب ورود/خروج پیش از صف مدیر.
+
+    اگر ورود روزی هنوز در انتظار تأیید است، خروج همان روز هم باید بتواند در صف برود.
+    """
+    out = dict(day or {})
+    out["work_date"] = work_date
+    for field, key in (("check_in", "check_in_at"), ("check_out", "check_out_at")):
+        if not out.get(key):
+            pending = r.pending_correction_for(identity, work_date, field)
+            if pending:
+                out[key] = pending.get("proposed_at")
+    return out
 
 
 def _is_report_staff(u: dict[str, Any], env_raw: str | None) -> bool:
@@ -232,15 +306,38 @@ def person_month_payload(r: Repository, identity: str, jy: int, jm: int) -> dict
         row = by_date.get(d) or {}
         info = jal.date_info(d)
         late_enabled, grace_end = r.late_rule_for_date(identity, d)
-        stats = att.summarize_day(
-            check_in_at=row.get("check_in_at"),
-            check_out_at=row.get("check_out_at"),
-            extra_deduct_minutes=int(row.get("extra_deduct_minutes") or 0),
-            overtime_minutes=int(row.get("overtime_minutes") or 0),
-            excused_until=_excuse_for(r, identity, d),
-            late_enabled=late_enabled,
-            grace_end=grace_end,
-        )
+        try:
+            stats = att.summarize_day(
+                check_in_at=row.get("check_in_at"),
+                check_out_at=row.get("check_out_at"),
+                extra_deduct_minutes=int(row.get("extra_deduct_minutes") or 0),
+                overtime_minutes=int(row.get("overtime_minutes") or 0),
+                excused_until=_excuse_for(r, identity, d),
+                late_enabled=late_enabled,
+                grace_end=grace_end,
+            )
+            check_in = att.local_hhmm(row.get("check_in_at"))
+            check_out = att.local_hhmm(row.get("check_out_at"))
+        except (TypeError, ValueError) as exc:
+            log.warning("month view: attendance row %s (%s %s) skipped: %s", row.get("id"), identity, d, exc)
+            month_days.append({
+                "date": d,
+                "jalali": info.get("jalali"),
+                "weekday": info.get("weekday"),
+                "label": info.get("short") or info.get("label"),
+                "holiday": info.get("holiday"),
+                "weekend": att.is_weekend(d),
+                "off_reason": att.off_reason(d),
+                "check_in": None,
+                "check_out": None,
+                "extra_deduct_minutes": 0,
+                "overtime_minutes": 0,
+                "late_penalty_minutes": 0,
+                "late_rule_enabled": late_enabled,
+                "net_label": None,
+                "invalid": True,
+            })
+            continue
         if row.get("check_out_at"):
             month_net += att.worked_minutes_without_late(stats)
         month_penalty += int(stats["late_penalty_minutes"])
@@ -254,8 +351,8 @@ def person_month_payload(r: Repository, identity: str, jy: int, jm: int) -> dict
             "holiday": info.get("holiday"),
             "weekend": att.is_weekend(d),
             "off_reason": att.off_reason(d),
-            "check_in": att.local_hhmm(row.get("check_in_at")),
-            "check_out": att.local_hhmm(row.get("check_out_at")),
+            "check_in": check_in,
+            "check_out": check_out,
             "extra_deduct_minutes": int(row.get("extra_deduct_minutes") or 0),
             "overtime_minutes": int(row.get("overtime_minutes") or 0),
             "late_penalty_minutes": int(stats["late_penalty_minutes"]),
@@ -318,9 +415,11 @@ def attendance_home_payload(
     yday = r.get_attendance_day(ident, y)
     open_yesterday = None
     can_close_yday_live = False
+    yday_needs_time = False
     if yday and yday.get("check_in_at") and not yday.get("check_out_at"):
         open_yesterday = _decorate(yday, excused_until=_excuse_for(r, ident, y), r=r)
         can_close_yday_live = att.can_live_close_yesterday()
+        yday_needs_time = not can_close_yday_live
     history = [
         _decorate(d, excused_until=_excuse_for(r, ident, str(d.get("work_date") or "")), r=r)
         for d in r.list_my_attendance(ident, limit=14)
@@ -332,7 +431,7 @@ def attendance_home_payload(
         jy, jm = cur_y, cur_m
     month_payload = person_month_payload(r, ident, jy, jm)
     rule_on, rule_grace = r.late_rule_for_date(ident, today)
-    covering = r.approved_leave_covering(ident, today)
+    covering = r.approved_leaves_covering(ident, today)
     pending_corr = r.list_attendance_corrections(identity=ident, status="pending", limit=20)
     pending_hours = r.list_hour_requests(identity=ident, status="pending", limit=40)
     return {
@@ -353,17 +452,19 @@ def attendance_home_payload(
             "early_leave_penalty": False,
             "lunch_deducted": False,
             "overtime": False,
-            "yesterday_live_until": "12:00",
+            "yesterday_live_until": att.format_grace(att.OVERNIGHT_CLOSE_UNTIL),
         },
         "day": day,
         "open_yesterday": open_yesterday,
         "can_close_yesterday_live": can_close_yday_live,
+        "yesterday_checkout_needs_time": yday_needs_time,
         "history": history,
         "leaves": leaves,
         "pending_corrections": pending_corr,
         "pending_hour_requests": pending_hours,
-        "on_leave": bool(covering and covering.get("leave_type") != "remote"),
-        "on_remote": bool(covering and covering.get("leave_type") == "remote"),
+        "on_leave": any(lv.get("leave_type") != "remote" for lv in covering),
+        "on_remote": any(lv.get("leave_type") == "remote" for lv in covering),
+        "today_leaves": covering,
         "month": month_payload,
     }
 
@@ -415,12 +516,16 @@ def admin_staff_home(
         r.close()
 
 
-def _resolve_target(request: Request, r: Repository, ident: str, user: str | None) -> str:
-    if not user:
-        return ident
-    if not _is_admin(request, r, ident):
-        raise HTTPException(status_code=403, detail="فقط ادمین می‌تواند برای دیگران ثبت کند")
-    return user.strip().lower()
+def _resolve_target(
+    r: Repository, ident: str, user: str | None, *, admin: bool, work_date: str | None = None
+) -> str:
+    """صاحب روز: خود کاربر یا (فقط برای مدیر) همکار دیگر، روی همان شناسه‌ای که حضور با آن ذخیره شده."""
+    requested = ident
+    if user and not r.same_person(user, ident):
+        if not admin:
+            raise HTTPException(status_code=403, detail="فقط ادمین می‌تواند برای دیگران ثبت کند")
+        requested = user
+    return resolve_attendance_identity(r, requested.strip().lower(), work_date)
 
 
 def _parse_punch_at(at: str | None, source: str, work_date: str | None = None) -> datetime:
@@ -458,20 +563,23 @@ def apply_user_punch(
     admin: bool,
     user: str | None = None,
 ) -> dict[str, Any]:
-    """ورود/خروج زنده یا دستی — همان سیاست API برای دستیار هم استفاده می‌شود."""
-    if user and user.strip().lower() != ident.lower() and not admin:
+    """ورود/خروج زنده یا دستی — همان سیاست API برای دستیار هم استفاده می‌شود.
+
+    خروج زندهٔ دیروز فقط تا ۰۶:۰۰ (شب‌کاری واقعی) با همان ساعت واقعی ثبت می‌شود؛ بعد از آن
+    CheckoutTimeRequired (۴۰۹) می‌دهد تا کاربر ساعت واقعی خروج را دستی بفرستد.
+    ثبت دستی کارمند طبق att.manual_approval_reason مستقیم یا با تأیید مدیر است.
+    """
+    if user and not admin and not r.same_person(user, ident):
         raise HTTPException(status_code=403, detail="فقط ادمین می‌تواند برای دیگران ثبت کند")
     requested = (user or ident).strip().lower()
     when = _parse_punch_at(at, source, work_date)
     if work_date:
-        try:
-            wd = att.normalize_work_date(work_date)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail="تاریخ کاری نامعتبر است") from e
+        wd = _work_date_or_400(work_date)
     else:
         wd = att.work_date_of(when)
-    target = resolve_attendance_identity(r, requested, wd)
-    today = att.work_date_of(att.now_local())
+    now = att.now_local()
+    today = att.work_date_of(now)
+    yesterday = att.yesterday_date(now)
     field: Literal["check_in", "check_out"] = "check_in" if kind == "in" else "check_out"
     if source == "manual":
         when = att.align_punch_clock(wd, field, when)
@@ -479,42 +587,41 @@ def apply_user_punch(
     if kind == "in":
         if source == "live" and wd != today:
             raise HTTPException(status_code=400, detail="ورود زنده فقط برای امروز است؛ برای روز دیگر ثبت دستی بزن")
-    else:
-        if source == "live" and not work_date:
-            today_day = r.get_attendance_day(target, today)
+    elif source == "live":
+        if not work_date:
+            today_day = r.get_attendance_day(resolve_attendance_identity(r, requested, today), today)
+            yday = r.get_attendance_day(resolve_attendance_identity(r, requested, yesterday), yesterday)
             if today_day and today_day.get("check_in_at") and not today_day.get("check_out_at"):
                 wd = today
+            elif yday and yday.get("check_in_at") and not yday.get("check_out_at"):
+                wd = yesterday
             else:
-                y = att.yesterday_date()
-                yday = r.get_attendance_day(target, y)
-                if yday and yday.get("check_in_at") and not yday.get("check_out_at"):
-                    if not att.can_live_close_yesterday():
-                        raise HTTPException(
-                            status_code=400,
-                            detail="فرصت بستن زندهٔ خروج دیروز تا ۱۲ ظهر بود؛ الان فقط ثبت دستی بزن",
-                        )
-                    wd = y
-                else:
-                    wd = today
-        elif source == "live" and work_date == att.yesterday_date() and not att.can_live_close_yesterday():
+                wd = today
+        if wd == yesterday:
+            # فراموشی خروج: بستن صبح روز بعد ساعت‌ها حضور جعلی می‌سازد.
+            if not att.can_live_close_yesterday(now):
+                raise CheckoutTimeRequired(wd, admin=admin)
+        elif wd != today:
             raise HTTPException(
                 status_code=400,
-                detail="فرصت بستن زندهٔ خروج دیروز تا ۱۲ ظهر بود؛ الان فقط ثبت دستی بزن",
+                detail="خروج زنده فقط برای امروز یا شیفت شب دیروز است؛ برای روزهای قبل ساعت واقعی را دستی ثبت کن",
             )
-        if source == "live" and wd != today:
-            when = att.clamp_to_work_date_end(when, wd)
+    target = resolve_attendance_identity(r, requested, wd)
 
     existing = r.get_attendance_day(target, wd)
     existing_val = (existing or {}).get("check_in_at" if kind == "in" else "check_out_at")
-    future = wd > today
-    needs_approval = source == "manual" and not admin and (bool(existing_val) or future)
-    if needs_approval:
+    approval = (
+        att.manual_approval_reason(wd, field, has_value=bool(existing_val), admin=admin, now=now)
+        if source == "manual"
+        else None
+    )
+    if approval:
         pending = r.list_attendance_corrections(identity=target, status="pending", limit=40)
         same = [
             c for c in pending
             if str(c.get("work_date") or "") == wd and c.get("field") == field
         ]
-        order_err = att.punch_order_error(existing, field, when)
+        order_err = att.punch_order_error(_with_pending(r, target, wd, existing), field, when)
         if order_err:
             raise HTTPException(status_code=400, detail=order_err)
         if same:
@@ -540,14 +647,11 @@ def apply_user_punch(
         return {
             "ok": True,
             "pending": True,
-            "queued_future": future and not existing_val,
+            "queued_future": approval == "future",
+            "approval_reason": approval,
             "correction": corr,
             "day": _decorate(existing, r=r),
-            "message": (
-                "درخواست ورود/خروج برای روز آینده ثبت شد و پس از تأیید مدیر اعمال می‌شود"
-                if future and not existing_val
-                else "درخواست اصلاح ساعت ثبت شد و منتظر تأیید مدیر است"
-            ),
+            "message": att.APPROVAL_MESSAGES[approval],
         }
     if source == "manual" and existing_val and admin:
         try:
@@ -582,8 +686,8 @@ def check_in(request: Request, body: PunchBody) -> dict[str, Any]:
         r.close()
 
 
-@router.post("/check-out")
-def check_out(request: Request, body: PunchBody) -> dict[str, Any]:
+@router.post("/check-out", response_model=None)
+def check_out(request: Request, body: PunchBody) -> dict[str, Any] | JSONResponse:
     ident = _identity(request)
     r = Repository()
     try:
@@ -593,6 +697,8 @@ def check_out(request: Request, body: PunchBody) -> dict[str, Any]:
             work_date=body.work_date, reason=body.reason, user=body.user,
             admin=_is_admin(request, r, ident),
         )
+    except CheckoutTimeRequired as e:
+        return JSONResponse(status_code=409, content=e.payload())
     finally:
         r.close()
 
@@ -602,8 +708,9 @@ def deduct(request: Request, body: DeductBody) -> dict[str, Any]:
     ident = _identity(request)
     r = Repository()
     try:
-        target = _resolve_target(request, r, ident, body.user)
-        work_date = body.work_date or att.work_date_of(att.now_local())
+        admin = _is_admin(request, r, ident)
+        work_date = _work_date_or_400(body.work_date)
+        target = _resolve_target(r, ident, body.user, admin=admin, work_date=work_date)
         try:
             day = r.add_attendance_deduction(
                 target,
@@ -611,6 +718,7 @@ def deduct(request: Request, body: DeductBody) -> dict[str, Any]:
                 minutes=body.minutes,
                 reason=body.reason,
                 source=body.source,
+                created_by=ident,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -619,23 +727,62 @@ def deduct(request: Request, body: DeductBody) -> dict[str, Any]:
         r.close()
 
 
+OVERTIME_PENDING_MESSAGE = "درخواست افزایش ساعت ثبت شد و پس از تأیید مدیر اعمال می‌شود"
+
+
+def request_overtime(
+    r: Repository,
+    ident: str,
+    *,
+    minutes: int,
+    reason: str,
+    admin: bool,
+    work_date: str | None = None,
+    user: str | None = None,
+) -> dict[str, Any]:
+    """افزایش ساعت: مدیر همان لحظه اعمال می‌کند؛ کارمند برای خودش فقط درخواست تأیید می‌سازد.
+
+    همین تابع باید برای ابزار add_overtime دستیار هم استفاده شود (admin=ctx.is_admin).
+    """
+    wd = _work_date_or_400(work_date)
+    if wd > att.work_date_of(att.now_local()):
+        raise HTTPException(status_code=400, detail="برای روز آینده نمی‌توان افزایش ساعت ثبت کرد")
+    if int(minutes) < 1 or int(minutes) > 12 * 60:
+        raise HTTPException(status_code=400, detail="مدت افزایش باید بین ۱ دقیقه و ۱۲ ساعت باشد")
+    target = _resolve_target(r, ident, user, admin=admin, work_date=wd)
+    if admin:
+        try:
+            day = r.add_attendance_overtime(target, wd, minutes=int(minutes), reason=reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"ok": True, "applied": True, "day": _decorate(day, r=r), "message": "افزایش ساعت اعمال شد"}
+    try:
+        req = r.create_overtime_request(target, work_date=wd, minutes=int(minutes), reason=reason)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "ok": True,
+        "pending": True,
+        "request": req,
+        "day": _decorate(r.get_attendance_day(target, wd), r=r),
+        "message": OVERTIME_PENDING_MESSAGE,
+    }
+
+
 @router.post("/overtime")
 def add_overtime(request: Request, body: DeductBody) -> dict[str, Any]:
     ident = _identity(request)
     r = Repository()
     try:
-        target = _resolve_target(request, r, ident, body.user)
-        work_date = body.work_date or att.work_date_of(att.now_local())
-        try:
-            day = r.add_attendance_overtime(
-                target,
-                work_date,
-                minutes=body.minutes,
-                reason=body.reason,
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        return {"ok": True, "day": _decorate(day, r=r)}
+        return request_overtime(
+            r,
+            ident,
+            minutes=body.minutes,
+            reason=body.reason,
+            admin=_is_admin(request, r, ident),
+            work_date=body.work_date,
+            user=body.user,
+        )
     finally:
         r.close()
 
@@ -646,7 +793,10 @@ def delete_deduct(deduct_id: int, request: Request) -> dict[str, bool]:
     r = Repository()
     try:
         admin = _is_admin(request, r, ident)
-        ok = r.delete_attendance_deduction(ident, deduct_id, admin=admin)
+        try:
+            ok = r.delete_attendance_deduction(ident, deduct_id, admin=admin)
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e)) from e
         if not ok:
             raise HTTPException(status_code=404, detail="کسر یافت نشد")
         return {"ok": True}
@@ -656,11 +806,8 @@ def delete_deduct(deduct_id: int, request: Request) -> dict[str, bool]:
 
 @router.post("/leave")
 def create_leave(request: Request, body: LeaveBody) -> dict[str, Any]:
+    """تاریخ شمسی یا میلادی پذیرفته و میلادی ذخیره می‌شود؛ بازه، ساعت و هم‌پوشانی در مخزن بررسی می‌شود."""
     ident = _identity(request)
-    if body.end_date < body.start_date:
-        raise HTTPException(status_code=400, detail="تاریخ پایان از شروع کوچک‌تر است")
-    if body.leave_type == "hourly" and not body.minutes:
-        raise HTTPException(status_code=400, detail="برای مرخصی ساعتی، مدت دقیقه را وارد کنید")
     remote_days = None
     if body.leave_type == "remote":
         try:
@@ -727,7 +874,10 @@ def set_leave_status(leave_id: int, body: LeaveStatusBody, request: Request) -> 
     r = Repository()
     try:
         _require_admin(request, r, ident)
-        row = r.set_leave_status(leave_id, body.status, ident)
+        try:
+            row = r.set_leave_status(leave_id, body.status, ident)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         if not row:
             raise HTTPException(status_code=404, detail="مرخصی یافت نشد")
         return {"ok": True, "leave": row}
@@ -759,20 +909,27 @@ def admin_day(request: Request, date: str | None = None) -> dict[str, Any]:
     r = Repository()
     try:
         _require_admin(request, r, ident)
-        work_date = date or att.work_date_of(att.now_local())
+        work_date = _work_date_or_400(date)
         env_raw = settings_web.attendance_admin_phones_raw()
         staff = [u for u in r.list_staff_identities() if _is_report_staff(u, env_raw)]
         days = {str(d["user_identity"]).lower(): d for d in r.list_attendance_for_date(work_date)}
-        leaves = r.approved_leaves_on_date(work_date)
-        leave_by = {str(x["user_identity"]).lower(): x for x in leaves}
+        leave_by: dict[str, list[dict[str, Any]]] = {}
+        for x in r.approved_leaves_on_date(work_date):
+            leave_by.setdefault(str(x["user_identity"]).lower(), []).append(x)
         rows = []
         for u in staff:
             uid = str(u.get("identity") or "").lower()
             if not uid:
                 continue
-            day = _decorate(days.get(uid), r=r)
-            lv = leave_by.get(uid)
-            remote = bool(lv and lv.get("leave_type") == "remote")
+            keys = [k for k in dict.fromkeys([uid, str(u.get("phone") or "").lower()]) if k]
+            raw_day = next((days[k] for k in keys if k in days), None)
+            day = _decorate(raw_day, r=r)
+            lvs: list[dict[str, Any]] = []
+            for k in keys:
+                lvs.extend(x for x in leave_by.get(k, []) if x not in lvs)
+            remote = any(x.get("leave_type") == "remote" for x in lvs)
+            away = [x for x in lvs if x.get("leave_type") != "remote"]
+            lv = (away or lvs or [None])[0]
             if remote and day and day.get("check_in_at"):
                 status = "open" if day.get("open_shift") else "remote"
             elif remote:
@@ -794,22 +951,23 @@ def admin_day(request: Request, date: str | None = None) -> dict[str, Any]:
                     "phone": u.get("phone"),
                     "status": status,
                     "leave": lv,
+                    "leaves": lvs,
                     "day": day,
                 }
             )
         pending = r.list_leave_requests(status="pending", limit=50)
         for p in pending:
             p.update(_user_label(r, str(p["user_identity"])))
-            p["start_info"] = _date_pack(str(p["start_date"]))
-            p["end_info"] = _date_pack(str(p["end_date"]))
+            p["start_info"] = _safe_date_pack(str(p["start_date"]))
+            p["end_info"] = _safe_date_pack(str(p["end_date"]))
         pending_corr = r.list_attendance_corrections(status="pending", limit=50)
         for p in pending_corr:
             p.update(_user_label(r, str(p["user_identity"])))
-            p["date"] = _date_pack(str(p["work_date"]))
+            p["date"] = _safe_date_pack(str(p["work_date"]))
         pending_hours = r.list_hour_requests(status="pending", limit=80)
         for p in pending_hours:
             p.update(_user_label(r, str(p["user_identity"])))
-            p["date"] = _date_pack(str(p["work_date"]))
+            p["date"] = _safe_date_pack(str(p["work_date"]))
         present = sum(1 for x in rows if x["status"] in ("present", "open"))
         return {
             "date": work_date,
@@ -841,15 +999,19 @@ def _roll_month(r: Repository, identity: str, days: list[dict[str, Any]]) -> dic
     closed = 0
     for d in days:
         wd = str(d.get("work_date") or "")
-        late_enabled, grace_end = r.late_rule_for_date(identity, wd) if wd else (True, None)
-        stats = att.summarize_day(
-            check_in_at=d.get("check_in_at"),
-            check_out_at=d.get("check_out_at"),
-            extra_deduct_minutes=int(d.get("extra_deduct_minutes") or 0),
-            overtime_minutes=int(d.get("overtime_minutes") or 0),
-            late_enabled=late_enabled,
-            grace_end=grace_end,
-        )
+        try:
+            late_enabled, grace_end = r.late_rule_for_date(identity, wd) if wd else (True, None)
+            stats = att.summarize_day(
+                check_in_at=d.get("check_in_at"),
+                check_out_at=d.get("check_out_at"),
+                extra_deduct_minutes=int(d.get("extra_deduct_minutes") or 0),
+                overtime_minutes=int(d.get("overtime_minutes") or 0),
+                late_enabled=late_enabled,
+                grace_end=grace_end,
+            )
+        except (TypeError, ValueError) as exc:
+            log.warning("month roll: attendance row %s (%s %s) skipped: %s", d.get("id"), identity, wd, exc)
+            continue
         penalty += int(stats["late_penalty_minutes"])
         extra += int(stats["extra_deduct_minutes"])
         ot += int(stats["overtime_minutes"])
@@ -1012,15 +1174,24 @@ def admin_correct(request: Request, body: AdminCorrectBody) -> dict[str, Any]:
     r = Repository()
     try:
         _require_admin(request, r, ident)
-        cin = att.to_utc_iso(att.parse_local_wall(body.check_in_at)) if body.check_in_at else None
-        cout = att.to_utc_iso(att.parse_local_wall(body.check_out_at)) if body.check_out_at else None
-        day = r.admin_set_attendance(
-            body.user,
-            body.work_date,
-            check_in_at=cin,
-            check_out_at=cout,
-            note=body.note,
-        )
+        # اول همه‌چیز بررسی می‌شود؛ ورودی خراب ۴۰۰ است و ردیف خالی ساخته نمی‌شود.
+        work_date = _work_date_or_400(body.work_date, default_today=False)
+        try:
+            cin = att.to_utc_iso(att.parse_local_wall(body.check_in_at)) if body.check_in_at else None
+            cout = att.to_utc_iso(att.parse_local_wall(body.check_out_at)) if body.check_out_at else None
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="ساعت ورود یا خروج نامعتبر است") from e
+        target = resolve_attendance_identity(r, body.user, work_date)
+        try:
+            day = r.admin_set_attendance(
+                target,
+                work_date,
+                check_in_at=cin,
+                check_out_at=cout,
+                note=body.note,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         return {"ok": True, "day": _decorate(day, r=r)}
     finally:
         r.close()
@@ -1028,39 +1199,55 @@ def admin_correct(request: Request, body: AdminCorrectBody) -> dict[str, Any]:
 
 @router.post("/correct")
 def request_correction(request: Request, body: CorrectionBody) -> dict[str, Any]:
+    """ثبت/اصلاح دستی یک ساعت. کارمند: طبق att.manual_approval_reason مستقیم یا در صف مدیر."""
     ident = _identity(request)
-    r = Repository()
+    work_date = _work_date_or_400(body.work_date, default_today=False)
     try:
         when = att.parse_local_wall(body.at)
-        work_date = att.normalize_work_date(body.work_date)
-        date_err = att.punch_date_error(work_date, body.field, when)
-        if date_err:
-            raise HTTPException(status_code=400, detail=date_err)
-        existing = r.get_attendance_day(ident, work_date)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="ساعت نامعتبر است") from e
+    date_err = att.punch_date_error(work_date, body.field, when)
+    if date_err:
+        raise HTTPException(status_code=400, detail=date_err)
+    r = Repository()
+    try:
         admin = _is_admin(request, r, ident)
+        target = resolve_attendance_identity(r, ident, work_date)
+        existing = r.get_attendance_day(target, work_date)
         at_iso = att.to_utc_iso(when)
         has = False
         if existing:
             has = bool(existing.get("check_in_at") if body.field == "check_in" else existing.get("check_out_at"))
-        if admin or not has:
+        approval = att.manual_approval_reason(work_date, body.field, has_value=has, admin=admin)
+        if not approval:
             try:
                 day = r.apply_punch_field(
-                    ident, work_date, field=body.field, at_iso=at_iso, source="manual"
+                    target, work_date, field=body.field, at_iso=at_iso, source="manual"
                 )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
             return {"ok": True, "applied": True, "day": _decorate(day, r=r)}
-        order_err = att.punch_order_error(existing, body.field, when)
+        order_err = att.punch_order_error(_with_pending(r, target, work_date, existing), body.field, when)
         if order_err:
             raise HTTPException(status_code=400, detail=order_err)
-        corr = r.create_attendance_correction(
-            ident,
-            work_date=work_date,
-            field=body.field,
-            proposed_at=at_iso,
-            reason=body.reason,
-        )
-        return {"ok": True, "pending": True, "correction": corr, "day": _decorate(existing, r=r)}
+        try:
+            corr = r.create_attendance_correction(
+                target,
+                work_date=work_date,
+                field=body.field,
+                proposed_at=at_iso,
+                reason=body.reason,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {
+            "ok": True,
+            "pending": True,
+            "approval_reason": approval,
+            "message": att.APPROVAL_MESSAGES[approval],
+            "correction": corr,
+            "day": _decorate(existing, r=r),
+        }
     finally:
         r.close()
 
