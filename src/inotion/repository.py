@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from inotion.db import connect, init_schema
+from inotion.db import connect, ensure_schema
 from inotion.paths import db_path
 
 
@@ -58,7 +58,7 @@ class Repository:
         self._owner = owner_email.strip().lower() if owner_email else None
         self._board_id = board_id
         self._conn = connect(self._path)
-        init_schema(self._conn)
+        ensure_schema(self._conn, self._path)
 
     @property
     def conn(self) -> sqlite3.Connection:
