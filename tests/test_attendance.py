@@ -63,6 +63,9 @@ def test_agent_punch_snaps_wrong_calendar_onto_work_date(tmp_path: Path, monkeyp
     from inotion.web.attendance import local_hhmm, to_local, parse_iso
     from inotion.web.attendance_routes import apply_user_punch
 
+    tz = ZoneInfo("Asia/Tehran")
+    clock = {"now": datetime(2026, 10, 5, 20, 0, tzinfo=tz)}
+    monkeypatch.setattr("inotion.web.attendance.now_local", lambda: clock["now"])
     ident = "09120001122"
     r = Repository(owner_email=ident)
     first = apply_user_punch(
@@ -92,6 +95,7 @@ def test_agent_punch_snaps_wrong_calendar_onto_work_date(tmp_path: Path, monkeyp
     assert proposed.date().isoformat() == "2026-10-05"
     assert (proposed.hour, proposed.minute) == (8, 40)
 
+    clock["now"] = datetime(2026, 10, 6, 23, 0, tzinfo=tz)
     apply_user_punch(
         r, ident, kind="in", source="manual", at="09:00",
         work_date="2026-10-06", reason=None, admin=False,
@@ -210,12 +214,13 @@ def test_manual_checkin_after_live_needs_admin(tmp_path: Path, monkeypatch: pyte
     assert any(c.get("reason") == "اشتباه زدم" for c in team.json().get("pending_corrections") or [])
 
 
-def test_live_close_yesterday_until_noon() -> None:
+def test_live_close_yesterday_only_overnight() -> None:
     from inotion.web.attendance import can_live_close_yesterday, clamp_to_work_date_end
 
     tz = ZoneInfo("Asia/Tehran")
-    assert can_live_close_yesterday(datetime(2026, 9, 9, 11, 59, tzinfo=tz)) is True
-    assert can_live_close_yesterday(datetime(2026, 9, 9, 12, 0, tzinfo=tz)) is False
+    assert can_live_close_yesterday(datetime(2026, 9, 9, 5, 59, tzinfo=tz)) is True
+    assert can_live_close_yesterday(datetime(2026, 9, 9, 6, 0, tzinfo=tz)) is False
+    assert can_live_close_yesterday(datetime(2026, 9, 9, 11, 59, tzinfo=tz)) is False
     later = datetime(2026, 9, 9, 10, 0, tzinfo=tz)
     capped = clamp_to_work_date_end(later, "2026-09-08")
     assert capped.date().isoformat() == "2026-09-08"
@@ -246,6 +251,15 @@ def _authed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phone: str, name: s
     vr = c.post("/api/auth/sms/verify", json={"phone": phone, "code": captured["code"], "name": name})
     assert vr.status_code == 200, vr.text
     return c
+
+
+def _second_user(base: TestClient, monkeypatch: pytest.MonkeyPatch, phone: str, name: str) -> TestClient:
+    """کاربر دوم روی همان برنامه، با کد ثابت آزمایشی."""
+    monkeypatch.setenv("INOTION_MASTER_OTP", "135790")
+    other = TestClient(base.app)
+    vr = other.post("/api/auth/sms/verify", json={"phone": phone, "code": "135790", "name": name})
+    assert vr.status_code == 200, vr.text
+    return other
 
 
 def test_employee_punch_and_admin_sees_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -357,41 +371,87 @@ def test_remote_leave_and_month_hours(tmp_path: Path, monkeypatch: pytest.Monkey
     assert all((row.get("phone") or "") != "09125080014" for row in body["rows"])
 
 
-def test_live_checkout_yesterday_before_noon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_forgotten_checkout_next_morning_asks_for_real_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ورود ۰۸:۴۰ و بستن زندهٔ صبح بعد ۱۰:۱۵ نباید ~۱۵ ساعت حضور بسازد."""
     tz = ZoneInfo("Asia/Tehran")
     clock = {"now": datetime(2026, 9, 8, 8, 40, tzinfo=tz)}
+    monkeypatch.setattr("inotion.web.attendance.now_local", lambda: clock["now"])
+    admin = _authed(tmp_path, monkeypatch, "09125080014", "احسان")
+    emp = _second_user(admin, monkeypatch, "09121112299", "کارمند")
+    assert emp.post("/api/attendance/check-in", json={"source": "live"}).status_code == 200
 
-    def fake_now():
-        return clock["now"]
+    clock["now"] = datetime(2026, 9, 9, 10, 15, tzinfo=tz)
+    me = emp.get("/api/attendance/me").json()
+    assert me["open_yesterday"] and me["can_close_yesterday_live"] is False
+    assert me["yesterday_checkout_needs_time"] is True
+    assert me["policy"]["yesterday_live_until"] == "06:00"
+    out = emp.post("/api/attendance/check-out", json={"source": "live"})
+    assert out.status_code == 409, out.text
+    body = out.json()
+    assert body["code"] == "yesterday_checkout_time_required"
+    assert body["work_date"] == "2026-09-08"
+    assert body["pending_on_submit"] is True
+    assert "ساعت واقعی خروج" in body["detail"]
+    from inotion.repository import Repository
 
-    monkeypatch.setattr("inotion.web.attendance.now_local", fake_now)
+    repo = Repository()
+    day = repo.get_attendance_day("09121112299", "2026-09-08") or {}
+    assert day.get("check_out_at") is None
+    repo.close()
+
+    manual = emp.post(
+        "/api/attendance/check-out",
+        json={"source": "manual", "at": "17:30", "work_date": "2026-09-08", "reason": "یادم رفت"},
+    )
+    assert manual.status_code == 200, manual.text
+    assert manual.json()["pending"] is True
+    assert manual.json()["approval_reason"] == "yesterday_checkout"
+    team = admin.get("/api/attendance/admin/day?date=2026-09-09").json()
+    corr = next(c for c in team["pending_corrections"] if c["work_date"] == "2026-09-08")
+    ok = admin.post(f"/api/attendance/correct/{corr['id']}/status", json={"status": "approved"})
+    assert ok.status_code == 200, ok.text
+    month = emp.get("/api/attendance/me?jy=1405&jm=6").json()["month"]
+    row = next(d for d in month["days"] if d["date"] == "2026-09-08")
+    assert row["check_out"] == "17:30"
+    assert row["net_label"] == "8:50"
+
+
+def test_live_checkout_yesterday_inside_overnight_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tz = ZoneInfo("Asia/Tehran")
+    clock = {"now": datetime(2026, 9, 8, 18, 0, tzinfo=tz)}
+    monkeypatch.setattr("inotion.web.attendance.now_local", lambda: clock["now"])
     c = _authed(tmp_path, monkeypatch, "09125080014", "احسان")
     assert c.post("/api/attendance/check-in", json={"source": "live"}).status_code == 200
 
-    clock["now"] = datetime(2026, 9, 9, 10, 15, tzinfo=tz)
+    clock["now"] = datetime(2026, 9, 9, 2, 30, tzinfo=tz)
     out = c.post("/api/attendance/check-out", json={"source": "live"})
     assert out.status_code == 200, out.text
     day = out.json()["day"]
     assert day["work_date"] == "2026-09-08"
     assert day["check_out_source"] == "live"
+    assert day["presence_minutes"] == 8 * 60 + 30
 
 
-def test_live_checkout_yesterday_after_noon_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_checkout_yesterday_after_window_for_admin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tz = ZoneInfo("Asia/Tehran")
     clock = {"now": datetime(2026, 9, 8, 8, 40, tzinfo=tz)}
-
-    def fake_now():
-        return clock["now"]
-
-    monkeypatch.setattr("inotion.web.attendance.now_local", fake_now)
+    monkeypatch.setattr("inotion.web.attendance.now_local", lambda: clock["now"])
     c = _authed(tmp_path, monkeypatch, "09125080014", "احسان")
     assert c.post("/api/attendance/check-in", json={"source": "live"}).status_code == 200
 
     clock["now"] = datetime(2026, 9, 9, 13, 0, tzinfo=tz)
     late = c.post("/api/attendance/check-out", json={"source": "live"})
-    assert late.status_code == 400
+    assert late.status_code == 409
+    assert late.json()["pending_on_submit"] is False
+    old_day = c.post("/api/attendance/check-out", json={"source": "live", "work_date": "2026-09-01"})
+    assert old_day.status_code == 400
     manual = c.post("/api/attendance/check-out", json={"source": "manual", "at": "2026-09-08T17:10"})
     assert manual.status_code == 200, manual.text
+    assert manual.json().get("pending") is not True
 
 
 def test_manual_future_day_queues_for_employee(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -552,16 +612,27 @@ def test_month_import_applies_empty_and_queues_changes(tmp_path: Path, monkeypat
         {"date": "2026-09-02", "start": "9", "end": "5:00", "adjust_hours": 1},
     ]
     out = queue_declared_days(r, ident, items)
-    assert out["pending"] is False and out["applied_days"] == 2
+    # کسر همان لحظه؛ اضافه‌کارِ اعلامی کارمند فقط درخواست تأیید مدیر است.
+    assert out["pending"] is True and out["applied_days"] == 1 and out["changed_days"] == 1
     day = r.get_attendance_day(ident, "2026-09-01") or {}
     assert local_hhmm(day.get("check_in_at")) == "09:00"
     assert local_hhmm(day.get("check_out_at")) == "17:00"
     assert int(day.get("extra_deduct_minutes") or 0) == 60
     day2 = r.get_attendance_day(ident, "2026-09-02") or {}
     assert local_hhmm(day2.get("check_out_at")) == "17:00"
-    assert int(day2.get("overtime_minutes") or 0) == 60
+    assert int(day2.get("overtime_minutes") or 0) == 0
+    ot_req = r.pending_hour_request_for(ident, "2026-09-02")
+    assert ot_req and int(ot_req["minutes"]) == 60
     again = queue_declared_days(r, ident, items)
     assert again["unchanged_days"] == 2 and again["changed_days"] == 0
+    r.set_hour_request_status(int(ot_req["id"]), "approved", "09125080014")
+    day2 = r.get_attendance_day(ident, "2026-09-02") or {}
+    assert int(day2.get("overtime_minutes") or 0) == 60
+    boss = queue_declared_days(
+        r, "09125080014", [{"date": "2026-09-02", "start": "9", "end": "17", "adjust_hours": 2}], admin=True
+    )
+    assert boss["applied_days"] == 1
+    assert int((r.get_attendance_day("09125080014", "2026-09-02") or {}).get("overtime_minutes") or 0) == 120
 
     changed = queue_declared_days(
         r, ident, [{"date": "2026-09-01", "start": "09:00", "end": "18:00", "adjust_hours": -2}]

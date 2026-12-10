@@ -614,6 +614,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
     )
     _seed_board_columns(conn)
     _drop_task_status_enum(conn)
+    _migrate_attendance_audit(conn)
 
     # bump version
     row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
@@ -625,6 +626,40 @@ def migrate_schema(conn: sqlite3.Connection) -> None:  # noqa: C901
         if v < SCHEMA_VERSION:
             conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
     conn.commit()
+
+
+def _migrate_attendance_audit(conn: sqlite3.Connection) -> None:
+    """Attendance: who created a deduction, additive overtime requests, ISO leave dates.
+
+    - attendance_deductions.created_by: NULL on legacy rows = treated as admin-created.
+    - attendance_hour_requests.kind: 'set' (monthly import, replaces the day's
+      adjustment) or 'overtime' (staff overtime request, added on approval).
+    - leave_requests saved with Jalali or slash dates are rewritten as Gregorian ISO.
+    Idempotent; safe to run on every start.
+    """
+    try:
+        ded_cols = {r[1] for r in conn.execute("PRAGMA table_info(attendance_deductions)").fetchall()}
+        _add_col(conn, ded_cols, "attendance_deductions", "created_by", "TEXT")
+        hr_cols = {r[1] for r in conn.execute("PRAGMA table_info(attendance_hour_requests)").fetchall()}
+        _add_col(conn, hr_cols, "attendance_hour_requests", "kind", "TEXT NOT NULL DEFAULT 'set'")
+    except sqlite3.OperationalError:
+        pass
+    from inotion.web.jalali import is_iso_date, parse_date_input  # noqa: PLC0415
+
+    rows = conn.execute("SELECT id, start_date, end_date FROM leave_requests").fetchall()
+    for row in rows:
+        start, end = row["start_date"], row["end_date"]
+        if is_iso_date(start) and is_iso_date(end):
+            continue
+        try:
+            fixed_start = parse_date_input(start)
+            fixed_end = parse_date_input(end)
+        except ValueError:
+            continue
+        conn.execute(
+            "UPDATE leave_requests SET start_date=?, end_date=? WHERE id=?",
+            (fixed_start, fixed_end, int(row["id"])),
+        )
 
 
 def _seed_board_columns(conn: sqlite3.Connection) -> None:

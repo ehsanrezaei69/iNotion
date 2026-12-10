@@ -2470,6 +2470,27 @@ class Repository:
         enabled, grace = self.late_rule_for_date(identity, work_date)
         return late_penalty_minutes(when, enabled=enabled, grace_end=grace)
 
+    def same_person(self, a: str | None, b: str | None) -> bool:
+        """دو شناسه (موبایل، ایمیل، ایمیل دوم) مال یک حساب‌اند؟"""
+        ka, kb = self._user_identity_key(a or ""), self._user_identity_key(b or "")
+        if not ka or not kb:
+            return False
+        if ka == kb:
+            return True
+        return kb in self._identity_aliases(ka)
+
+    def _identity_filter(self, identity: str, column: str = "user_identity") -> tuple[str, list[str]]:
+        aliases = self._identity_aliases(identity) or [self._user_identity_key(identity)]
+        marks = ",".join("?" * len(aliases))
+        return f"LOWER({column}) IN ({marks})", list(aliases)
+
+    @staticmethod
+    def _review_status(status: Any) -> str:
+        value = str(status or "").strip().lower()
+        if value not in ("approved", "rejected"):
+            raise ValueError("وضعیت بررسی باید approved یا rejected باشد")
+        return value
+
     def _attendance_row(self, identity: str, work_date: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             """
@@ -2490,11 +2511,23 @@ class Repository:
         return day
 
     def list_attendance_deductions(self, day_id: int) -> list[dict[str, Any]]:
+        """کسرهای روز. admin_locked یعنی کسر را مدیر گذاشته/تأیید کرده یا قدیمی است و کارمند حذفش نمی‌کند."""
         rows = self._conn.execute(
-            "SELECT * FROM attendance_deductions WHERE day_id = ? ORDER BY id ASC",
+            """
+            SELECT d.*, a.user_identity AS day_owner
+            FROM attendance_deductions d
+            JOIN attendance_days a ON a.id = d.day_id
+            WHERE d.day_id = ? ORDER BY d.id ASC
+            """,
             (int(day_id),),
         ).fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            item = dict(r)
+            owner = item.pop("day_owner", None)
+            item["admin_locked"] = not self.same_person(item.get("created_by"), owner)
+            out.append(item)
+        return out
 
     def list_my_attendance(self, identity: str, *, limit: int = 21) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -2592,8 +2625,8 @@ class Repository:
             raise ValueError("برای این روز قبلاً ورود ثبت شده")
         late_m, penalty = self.late_penalty_for(ident, work_date, when)
         now = _utc_now_iso()
-        lv = self.approved_leave_covering(ident, work_date)
-        mode = "remote" if lv and lv.get("leave_type") == "remote" else "office"
+        covering = self.approved_leaves_covering(ident, work_date)
+        mode = "remote" if any(lv.get("leave_type") == "remote" for lv in covering) else "office"
         if day:
             self._conn.execute(
                 """
@@ -2779,8 +2812,9 @@ class Repository:
         sql = "SELECT * FROM attendance_corrections WHERE 1=1"
         args: list[Any] = []
         if identity:
-            sql += " AND LOWER(user_identity)=?"
-            args.append(self._user_identity_key(identity))
+            who, who_args = self._identity_filter(identity)
+            sql += f" AND {who}"
+            args.extend(who_args)
         if status:
             sql += " AND status=?"
             args.append(status)
@@ -2797,11 +2831,19 @@ class Repository:
     def set_attendance_correction_status(
         self, corr_id: int, status: str, reviewer: str
     ) -> dict[str, Any] | None:
-        if status not in ("approved", "rejected", "pending"):
-            raise ValueError("invalid correction status")
+        """فقط درخواست در انتظار تأیید یا رد می‌شود؛ درخواست قدیمی/ردشده ساعت کهنه را اعمال نمی‌کند."""
+        status = self._review_status(status)
         row = self.get_attendance_correction(corr_id)
         if not row:
             return None
+        if str(row.get("status") or "") != "pending":
+            raise ValueError("این درخواست اصلاح دیگر در انتظار نیست و قابل بررسی دوباره نیست")
+        if status == "approved" and str(row["field"]) == "check_out":
+            day = self._attendance_row(str(row["user_identity"]), str(row["work_date"])) or {}
+            if not day.get("check_in_at") and self.pending_correction_for(
+                str(row["user_identity"]), str(row["work_date"]), "check_in"
+            ):
+                raise ValueError("اول درخواست ورود همین روز را تأیید کنید، بعد خروج را")
         if status == "approved":
             self.apply_punch_field(
                 str(row["user_identity"]),
@@ -2831,9 +2873,15 @@ class Repository:
         note: str | None = None,
     ) -> dict[str, Any]:
         ident = self._user_identity_key(identity)
-        day = self.ensure_attendance_day(ident, work_date)
-        from inotion.web.attendance import parse_iso, punch_date_error  # noqa: PLC0415
+        from inotion.web.attendance import (  # noqa: PLC0415
+            clock_on_work_date,
+            normalize_work_date,
+            parse_iso,
+            punch_date_error,
+        )
 
+        # همه‌چیز قبل از ساختن ردیف خالی بررسی می‌شود.
+        work_date = normalize_work_date(work_date)
         if check_in_at:
             err = punch_date_error(work_date, "check_in", parse_iso(check_in_at))
             if err:
@@ -2842,8 +2890,16 @@ class Repository:
             err = punch_date_error(work_date, "check_out", parse_iso(check_out_at))
             if err:
                 raise ValueError(err)
-        cin = check_in_at if check_in_at is not None else day.get("check_in_at")
-        cout = check_out_at if check_out_at is not None else day.get("check_out_at")
+        current = self._attendance_row(ident, work_date) or {}
+        cin = check_in_at if check_in_at is not None else current.get("check_in_at")
+        cout = check_out_at if check_out_at is not None else current.get("check_out_at")
+        if cout and not cin:
+            raise ValueError("اول باید ورود ثبت شود")
+        if cin and cout and clock_on_work_date(str(cout), work_date, field="check_out") <= clock_on_work_date(
+            str(cin), work_date, field="check_in"
+        ):
+            raise ValueError("ساعت خروج باید بعد از ورود باشد")
+        day = self.ensure_attendance_day(ident, work_date)
         late_m, penalty = (0, 0)
         if cin:
             late_m, penalty = self.late_penalty_for(ident, work_date, parse_iso(cin))
@@ -2874,18 +2930,21 @@ class Repository:
         minutes: int,
         reason: str,
         source: str,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
+        """created_by: ثبت‌کننده. خالی یعنی خود صاحب روز (مثل دستیار برای خود کاربر)."""
         ident = self._user_identity_key(identity)
         day = self._attendance_row(ident, work_date)
         if not day or not day.get("check_in_at"):
             raise ValueError("اول باید ورود ثبت شود")
         src = "manual" if source == "manual" else "live"
+        author = self._user_identity_key(created_by or "") or self._user_identity_key(str(day["user_identity"]))
         self._conn.execute(
             """
-            INSERT INTO attendance_deductions(day_id, minutes, reason, source, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO attendance_deductions(day_id, minutes, reason, source, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (int(day["id"]), int(minutes), reason.strip(), src, _utc_now_iso()),
+            (int(day["id"]), int(minutes), reason.strip(), src, _utc_now_iso(), author),
         )
         self._refresh_day_totals(int(day["id"]))
         self._conn.commit()
@@ -2921,9 +2980,14 @@ class Repository:
         return self.get_attendance_day(ident, work_date) or {}
 
     def delete_attendance_deduction(self, identity: str, deduct_id: int, *, admin: bool) -> bool:
+        """مدیر هر کسری را حذف می‌کند. کارمند فقط کسری را که خودش روی روز خودش گذاشته.
+
+        کسر قدیمی (بدون created_by)، کسر ثبت‌شده توسط مدیر و کسر تأییدشده (ثبت ماهانه)
+        قفل است و PermissionError می‌دهد. نبودن کسر یا روزِ شخص دیگر: False.
+        """
         row = self._conn.execute(
             """
-            SELECT d.id, d.day_id, a.user_identity
+            SELECT d.id, d.day_id, d.created_by, a.user_identity
             FROM attendance_deductions d
             JOIN attendance_days a ON a.id = d.day_id
             WHERE d.id = ?
@@ -2932,8 +2996,11 @@ class Repository:
         ).fetchone()
         if not row:
             return False
-        if not admin and self._user_identity_key(identity) != self._user_identity_key(str(row["user_identity"])):
-            return False
+        if not admin:
+            if not self.same_person(identity, str(row["user_identity"])):
+                return False
+            if not self.same_person(row["created_by"], identity):
+                raise PermissionError("این کسر را مدیر ثبت یا تأیید کرده و فقط مدیر می‌تواند آن را حذف کند")
         self._conn.execute("DELETE FROM attendance_deductions WHERE id = ?", (int(deduct_id),))
         self._refresh_day_totals(int(row["day_id"]))
         self._conn.commit()
@@ -2942,13 +3009,14 @@ class Repository:
     def pending_correction_for(
         self, identity: str, work_date: str, field: str
     ) -> dict[str, Any] | None:
+        who, args = self._identity_filter(identity)
         row = self._conn.execute(
-            """
+            f"""
             SELECT * FROM attendance_corrections
-            WHERE LOWER(user_identity)=? AND work_date=? AND field=? AND status='pending'
+            WHERE {who} AND work_date=? AND field=? AND status='pending'
             ORDER BY id DESC LIMIT 1
             """,
-            (self._user_identity_key(identity), work_date, field),
+            (*args, work_date, field),
         ).fetchone()
         return dict(row) if row else None
 
@@ -2956,20 +3024,22 @@ class Repository:
         row = self.get_attendance_correction(corr_id)
         if not row or str(row.get("status")) != "pending":
             return False
-        if self._user_identity_key(str(row["user_identity"])) != self._user_identity_key(identity):
+        if not self.same_person(str(row["user_identity"]), identity):
             raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
         self._conn.execute("DELETE FROM attendance_corrections WHERE id=?", (int(corr_id),))
         self._conn.commit()
         return True
 
     def pending_hour_request_for(self, identity: str, work_date: str) -> dict[str, Any] | None:
+        """درخواست «ثبت ماهانه» در انتظار برای آن روز (نه درخواست اضافه‌کار جداگانه)."""
+        who, args = self._identity_filter(identity)
         row = self._conn.execute(
-            """
+            f"""
             SELECT * FROM attendance_hour_requests
-            WHERE LOWER(user_identity)=? AND work_date=? AND status='pending'
+            WHERE {who} AND work_date=? AND status='pending' AND COALESCE(kind, 'set')='set'
             ORDER BY id DESC LIMIT 1
             """,
-            (self._user_identity_key(identity), work_date),
+            (*args, work_date),
         ).fetchone()
         return dict(row) if row else None
 
@@ -2979,8 +3049,9 @@ class Repository:
         sql = "SELECT * FROM attendance_hour_requests WHERE 1=1"
         args: list[Any] = []
         if identity:
-            sql += " AND LOWER(user_identity)=?"
-            args.append(self._user_identity_key(identity))
+            who, who_args = self._identity_filter(identity)
+            sql += f" AND {who}"
+            args.extend(who_args)
         if status:
             sql += " AND status=?"
             args.append(status)
@@ -2998,7 +3069,7 @@ class Repository:
         row = self.get_hour_request(req_id)
         if not row or str(row.get("status")) != "pending":
             return False
-        if self._user_identity_key(str(row["user_identity"])) != self._user_identity_key(identity):
+        if not self.same_person(str(row["user_identity"]), identity):
             raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
         self._conn.execute("DELETE FROM attendance_hour_requests WHERE id=?", (int(req_id),))
         self._conn.commit()
@@ -3007,39 +3078,72 @@ class Repository:
     def upsert_pending_hour_request(
         self, identity: str, *, work_date: str, minutes: int, reason: str | None
     ) -> dict[str, Any]:
+        """درخواست «ثبت ماهانه»: با تأیید، کسر/اضافهٔ آن روز را با همین عدد جایگزین می‌کند."""
         ident = self._user_identity_key(identity)
         now = _utc_now_iso()
+        who, who_args = self._identity_filter(ident)
         self._conn.execute(
-            """
+            f"""
             DELETE FROM attendance_hour_requests
-            WHERE LOWER(user_identity)=? AND work_date=? AND status='pending'
+            WHERE {who} AND work_date=? AND status='pending' AND COALESCE(kind, 'set')='set'
             """,
-            (ident, work_date),
+            (*who_args, work_date),
         )
         cur = self._conn.execute(
             """
             INSERT INTO attendance_hour_requests(
-              user_identity, work_date, minutes, reason, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+              user_identity, work_date, minutes, reason, status, kind, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', 'set', ?, ?)
             """,
             (ident, work_date, int(minutes), (reason or "").strip() or None, now, now),
         )
         self._conn.commit()
         return self.get_hour_request(int(cur.lastrowid)) or {}
 
-    def apply_signed_hours(self, identity: str, work_date: str, minutes: int) -> dict[str, Any]:
+    def create_overtime_request(
+        self, identity: str, *, work_date: str, minutes: int, reason: str | None
+    ) -> dict[str, Any]:
+        """درخواست افزایش ساعت کارمند برای خودش؛ با تأیید مدیر به اضافه‌کار آن روز افزوده می‌شود."""
+        ident = self._user_identity_key(identity)
+        extra = int(minutes)
+        if extra < 1 or extra > 12 * 60:
+            raise ValueError("مدت افزایش باید بین ۱ دقیقه و ۱۲ ساعت باشد")
+        day = self._attendance_row(ident, work_date)
+        if not day or not day.get("check_in_at"):
+            raise ValueError("اول باید ورود ثبت شود")
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO attendance_hour_requests(
+              user_identity, work_date, minutes, reason, status, kind, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', 'overtime', ?, ?)
+            """,
+            (ident, work_date, extra, (reason or "").strip() or None, now, now),
+        )
+        self._conn.commit()
+        return self.get_hour_request(int(cur.lastrowid)) or {}
+
+    def apply_signed_hours(
+        self, identity: str, work_date: str, minutes: int, *, created_by: str | None = None
+    ) -> dict[str, Any]:
+        """کسر/اضافهٔ روز را با یک عدد علامت‌دار جایگزین می‌کند.
+
+        created_by ثبت‌کنندهٔ کسر است؛ با تأیید مدیر شناسهٔ مدیر می‌آید تا کارمند نتواند حذفش کند.
+        خالی یعنی خود صاحب روز.
+        """
         day = self.ensure_attendance_day(identity, work_date)
         deduct = abs(int(minutes)) if int(minutes) < 0 else 0
         overtime = int(minutes) if int(minutes) > 0 else 0
         now = _utc_now_iso()
+        author = self._user_identity_key(created_by or "") or self._user_identity_key(str(day["user_identity"]))
         self._conn.execute("DELETE FROM attendance_deductions WHERE day_id=?", (int(day["id"]),))
         if deduct:
             self._conn.execute(
                 """
-                INSERT INTO attendance_deductions(day_id, minutes, reason, source, created_at)
-                VALUES (?, ?, ?, 'manual', ?)
+                INSERT INTO attendance_deductions(day_id, minutes, reason, source, created_at, created_by)
+                VALUES (?, ?, ?, 'manual', ?, ?)
                 """,
-                (int(day["id"]), deduct, "ثبت ماهانه", now),
+                (int(day["id"]), deduct, "ثبت ماهانه", now, author),
             )
         self._refresh_day_totals(int(day["id"]))
         self._conn.execute(
@@ -3050,15 +3154,27 @@ class Repository:
         return self.get_attendance_day(identity, work_date) or {}
 
     def set_hour_request_status(self, req_id: int, status: str, reviewer: str) -> dict[str, Any] | None:
-        if status not in ("approved", "rejected", "pending"):
-            raise ValueError("invalid hour request status")
+        status = self._review_status(status)
         row = self.get_hour_request(req_id)
         if not row:
             return None
-        if status == "approved" and str(row.get("status")) == "pending":
-            self.apply_signed_hours(
-                str(row["user_identity"]), str(row["work_date"]), int(row["minutes"])
-            )
+        if str(row.get("status") or "") != "pending":
+            raise ValueError("این درخواست ساعت دیگر در انتظار نیست و قابل بررسی دوباره نیست")
+        if status == "approved":
+            if str(row.get("kind") or "set") == "overtime":
+                self.add_attendance_overtime(
+                    str(row["user_identity"]),
+                    str(row["work_date"]),
+                    minutes=int(row["minutes"]),
+                    reason=str(row.get("reason") or ""),
+                )
+            else:
+                self.apply_signed_hours(
+                    str(row["user_identity"]),
+                    str(row["work_date"]),
+                    int(row["minutes"]),
+                    created_by=reviewer,
+                )
         self._conn.execute(
             """
             UPDATE attendance_hour_requests
@@ -3083,11 +3199,35 @@ class Repository:
         reason: str | None,
         remote_days: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """تاریخ‌ها (شمسی یا میلادی) میلادی ذخیره می‌شوند و بازه/ساعت/هم‌پوشانی بررسی می‌شود."""
+        from inotion.web.attendance import normalize_leave_request, normalize_remote_days  # noqa: PLC0415
+
+        clean = normalize_leave_request(
+            leave_type=leave_type,
+            start_date=start_date,
+            end_date=end_date,
+            start_time=start_time,
+            end_time=end_time,
+            minutes=minutes,
+        )
+        start_date, end_date = clean["start_date"], clean["end_date"]
+        start_time, end_time, minutes = clean["start_time"], clean["end_time"], clean["minutes"]
         if leave_type == "remote":
             if not remote_days:
                 raise ValueError("برای هر روز دورکاری ساعت را وارد کنید")
+            remote_days = normalize_remote_days(start_date, end_date, remote_days)
             task_ids = [int(tid) for day in remote_days for tid in (day.get("task_ids") or [])]
             self._assert_dashboard_tasks(identity, task_ids)
+        self._assert_no_leave_overlap(
+            identity,
+            {
+                "leave_type": leave_type,
+                "start_date": start_date,
+                "end_date": end_date,
+                "start_time": start_time,
+                "end_time": end_time,
+            },
+        )
         now = _utc_now_iso()
         try:
             cur = self._conn.execute(
@@ -3123,6 +3263,36 @@ class Repository:
             self._attach_remote_days([out])
         return out
 
+    def _assert_no_leave_overlap(self, identity: str, new: dict[str, Any]) -> None:
+        """مرخصی/دورکاری در انتظار یا تأییدشدهٔ هم‌پوشان رد می‌شود.
+
+        مجاز: مرخصی ساعتی داخل بازهٔ دورکاری، و دو مرخصی ساعتی هم‌روز با ساعت‌های جدا.
+        """
+        from inotion.web.attendance import clock_ranges_overlap  # noqa: PLC0415
+
+        who, args = self._identity_filter(identity)
+        rows = self._conn.execute(
+            f"""
+            SELECT * FROM leave_requests
+            WHERE {who} AND status IN ('pending', 'approved')
+              AND start_date <= ? AND end_date >= ?
+            """,
+            (*args, new["end_date"], new["start_date"]),
+        ).fetchall()
+        kind = str(new["leave_type"])
+        for row in rows:
+            old = dict(row)
+            other = str(old.get("leave_type") or "")
+            if {kind, other} == {"hourly", "remote"}:
+                continue
+            if kind == "hourly" and other == "hourly" and not clock_ranges_overlap(new, old):
+                continue
+            state = "تأییدشده" if old.get("status") == "approved" else "در انتظار"
+            raise ValueError(
+                f"برای این بازه از قبل درخواست {state} ثبت شده است "
+                f"({old.get('start_date')} تا {old.get('end_date')}). اول آن را لغو یا ویرایش کنید."
+            )
+
     def list_leave_requests(
         self,
         *,
@@ -3133,8 +3303,9 @@ class Repository:
         sql = "SELECT * FROM leave_requests WHERE 1=1"
         args: list[Any] = []
         if identity:
-            sql += " AND LOWER(user_identity) = ?"
-            args.append(self._user_identity_key(identity))
+            who, who_args = self._identity_filter(identity)
+            sql += f" AND {who}"
+            args.extend(who_args)
         if status:
             sql += " AND status = ?"
             args.append(status)
@@ -3145,13 +3316,19 @@ class Repository:
         return rows
 
     def set_leave_status(self, leave_id: int, status: str, reviewer: str) -> dict[str, Any] | None:
-        if status not in ("approved", "rejected", "pending"):
-            raise ValueError("invalid leave status")
+        status = self._review_status(status)
+        current = self._conn.execute(
+            "SELECT status FROM leave_requests WHERE id = ?", (int(leave_id),)
+        ).fetchone()
+        if not current:
+            return None
+        if str(current["status"] or "") != "pending":
+            raise ValueError("این درخواست مرخصی دیگر در انتظار نیست و قابل بررسی دوباره نیست")
         cur = self._conn.execute(
             """
             UPDATE leave_requests
             SET status = ?, reviewer_identity = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status = 'pending'
             """,
             (status, self._user_identity_key(reviewer), _utc_now_iso(), int(leave_id)),
         )
@@ -3171,7 +3348,7 @@ class Repository:
         if not row:
             return None
         data = dict(row)
-        if self._user_identity_key(str(data["user_identity"])) != self._user_identity_key(identity):
+        if not self.same_person(str(data["user_identity"]), identity):
             raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
         if str(data.get("status") or "") != "pending":
             raise ValueError("فقط درخواست در انتظار قابل لغو است")
@@ -3186,7 +3363,7 @@ class Repository:
         row = self.get_attendance_correction(corr_id)
         if not row:
             return None
-        if self._user_identity_key(str(row["user_identity"])) != self._user_identity_key(identity):
+        if not self.same_person(str(row["user_identity"]), identity):
             raise PermissionError("فقط ثبت‌کننده می‌تواند این درخواست را لغو کند")
         if str(row.get("status") or "") != "pending":
             raise ValueError("فقط درخواست در انتظار قابل لغو است")
@@ -3342,19 +3519,30 @@ class Repository:
             for row in rows
         ]
 
-    def approved_leave_covering(self, identity: str, work_date: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            """
+    _LEAVE_PRIORITY = {"daily": 0, "sick": 0, "remote": 1, "hourly": 2}
+
+    def approved_leaves_covering(self, identity: str, work_date: str) -> list[dict[str, Any]]:
+        """همهٔ مرخصی/دورکاری‌های تأییدشدهٔ آن روز؛ روزانه/استعلاجی، بعد دورکاری، بعد ساعتی."""
+        who, args = self._identity_filter(identity)
+        rows = self._conn.execute(
+            f"""
             SELECT * FROM leave_requests
-            WHERE LOWER(user_identity) = ?
+            WHERE {who}
               AND status = 'approved'
               AND start_date <= ?
               AND end_date >= ?
-            ORDER BY id DESC LIMIT 1
+            ORDER BY id DESC
             """,
-            (self._user_identity_key(identity), work_date, work_date),
-        ).fetchone()
-        return dict(row) if row else None
+            (*args, work_date, work_date),
+        ).fetchall()
+        out = [dict(r) for r in rows]
+        out.sort(key=lambda lv: self._LEAVE_PRIORITY.get(str(lv.get("leave_type") or ""), 3))
+        return out
+
+    def approved_leave_covering(self, identity: str, work_date: str) -> dict[str, Any] | None:
+        """مهم‌ترین مرخصی تأییدشدهٔ آن روز. برای همه از approved_leaves_covering استفاده کنید."""
+        rows = self.approved_leaves_covering(identity, work_date)
+        return rows[0] if rows else None
 
     def approved_leaves_on_date(self, work_date: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(

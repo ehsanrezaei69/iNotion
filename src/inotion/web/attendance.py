@@ -9,14 +9,21 @@ Company policy
 - Weekend: Thursday + Friday, plus official Shamsi holidays.
 - Expected hours use the current Jalali month (workdays × 8.8h).
 - Remote work only with admin approval.
-- Forgotten yesterday checkout can be closed live until 12:00 next day.
-- Wrong punch can be resubmitted as manual correction pending admin approval.
+- Yesterday's open shift can be closed live only inside the overnight window
+  (before 06:00 next day, a real night shift). Later, the real checkout time must
+  be entered and goes to the admin as a correction.
+- Manual punches by staff for today (and yesterday's check-in) apply directly.
+  Older days, yesterday's checkout, future days and changes to an existing punch
+  wait for admin approval.
+- Overtime requested by staff for themselves waits for admin approval.
 """
 
 from __future__ import annotations
 
+import logging
+import re
 from calendar import monthrange
-from datetime import datetime, time, timedelta
+from datetime import date as date_cls, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,17 +31,28 @@ from inotion.paths import default_timezone
 from inotion.web import jalali as jal
 from inotion.web.ir_phone import normalize_ir_mobile
 
+log = logging.getLogger(__name__)
+
+_HHMM_RE = re.compile(r"^\d{1,2}:\d{2}$")
+
 TZ_NAME = "Asia/Tehran"
 GRACE_END = time(9, 0, 0)
 OPTIONAL_START = time(8, 0, 0)
 EXPECTED_HOURS_PER_DAY = 8.8
 EXPECTED_NET_MINUTES = round(EXPECTED_HOURS_PER_DAY * 60)  # ۵۲۸ دقیقه = ۸٫۸ ساعت
 WEEKEND_WEEKDAYS = {3, 4}  # Thursday, Friday
+# A checkout stamped on the next calendar day still belongs to the work day until
+# this clock (manual/admin entries for night shifts).
 LIVE_YESTERDAY_UNTIL = time(12, 0, 0)
+# Live close of yesterday's open shift is recorded as-is only before this clock.
+OVERNIGHT_CLOSE_UNTIL = time(6, 0, 0)
 DEFAULT_ADMIN_PHONES = ("09125080014",)
 LEAVE_TYPES = ("daily", "hourly", "sick", "remote")
 REMOTE_MAX_DAYS = 31
 REMOTE_MAX_TASKS = 30
+LEAVE_MAX_DAYS = 31
+HOURLY_LEAVE_MIN_MINUTES = 15
+HOURLY_LEAVE_MAX_MINUTES = 12 * 60
 
 
 def tz() -> ZoneInfo:
@@ -44,7 +62,15 @@ def tz() -> ZoneInfo:
 def normalize_remote_days(
     start: str, end: str, days: list[dict[str, Any]] | None
 ) -> list[dict[str, Any]]:
-    """هر روز بازهٔ دورکاری باید ساعت داشته باشد. تسک اختیاری است."""
+    """هر روز بازهٔ دورکاری باید ساعت داشته باشد. تسک اختیاری است.
+
+    تاریخ‌ها (شروع، پایان و هر روز) می‌توانند شمسی یا میلادی باشند و میلادی ذخیره می‌شوند.
+    """
+    try:
+        start = normalize_work_date(start)
+        end = normalize_work_date(end)
+    except ValueError:
+        raise ValueError("بازه تاریخ دورکاری نامعتبر است") from None
     span = list(jal.iter_dates(start, end))
     if not span:
         raise ValueError("بازه تاریخ دورکاری نامعتبر است")
@@ -54,9 +80,10 @@ def normalize_remote_days(
         raise ValueError("برای هر روز دورکاری ساعت را وارد کنید")
     by: dict[str, dict[str, Any]] = {}
     for raw in days:
-        date = str((raw or {}).get("date") or "")[:10]
-        if len(date) != 10:
-            raise ValueError("تاریخ روز دورکاری نامعتبر است")
+        try:
+            date = normalize_work_date(str((raw or {}).get("date") or ""))
+        except ValueError:
+            raise ValueError("تاریخ روز دورکاری نامعتبر است") from None
         if date in by:
             raise ValueError("هر روز دورکاری فقط یک بار ثبت می‌شود")
         try:
@@ -313,12 +340,116 @@ def hourly_excuse_until(leave: dict[str, Any] | None, work_date: str) -> datetim
     if str(leave.get("start_date") or "") > work_date or str(leave.get("end_date") or "") < work_date:
         return None
     end = str(leave.get("end_time") or "").strip()
-    if not end or ":" not in end:
+    if not end:
         return None
-    parts = end.split(":")
-    hour, minute = int(parts[0]), int(parts[1])
-    y, m, d = (int(x) for x in work_date.split("-"))
-    return datetime(y, m, d, hour, minute, tzinfo=tz())
+    try:
+        hour, minute = (int(x) for x in normalize_hhmm(end).split(":"))
+        y, m, d = (int(x) for x in work_date.split("-"))
+        return datetime(y, m, d, hour, minute, tzinfo=tz())
+    except (TypeError, ValueError):
+        log.warning("leave %s has a bad end_time %r; ignored", leave.get("id"), end)
+        return None
+
+
+def latest_hourly_excuse(leaves: list[dict[str, Any]] | None, work_date: str) -> datetime | None:
+    """از میان همهٔ مرخصی‌های تأییدشدهٔ آن روز، دیرترین پایان مرخصی ساعتی."""
+    best: datetime | None = None
+    for leave in leaves or []:
+        until = hourly_excuse_until(leave, work_date)
+        if until is not None and (best is None or until > best):
+            best = until
+    return best
+
+
+def _clock_minutes(raw: str) -> int:
+    """ساعت HH:MM (ارقام فارسی هم) را به دقیقه از نیمه‌شب تبدیل می‌کند؛ «10:» یا «9» رد می‌شود."""
+    text = str(raw or "").strip().translate(_FA_DIGITS).replace("٫", ":").replace(".", ":")
+    if not _HHMM_RE.match(text):
+        raise ValueError(f"ساعت نامعتبر: {raw}")
+    hour, minute = (int(x) for x in normalize_hhmm(text).split(":"))
+    return hour * 60 + minute
+
+
+def normalize_leave_request(
+    *,
+    leave_type: str,
+    start_date: str,
+    end_date: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    minutes: int | None = None,
+) -> dict[str, Any]:
+    """تاریخ و ساعت مرخصی را یکدست و بررسی می‌کند.
+
+    تاریخ شمسی یا میلادی پذیرفته و میلادی برگردانده می‌شود. پایان نباید قبل از شروع باشد
+    و بازه حداکثر ۳۱ روز است. مرخصی ساعتی فقط یک روز است؛ ساعت‌ها HH:MM و پایان بعد از
+    شروع. اگر فقط شروع و مدت آمده باشد، پایان حساب می‌شود (و برعکس).
+    """
+    if leave_type not in LEAVE_TYPES:
+        raise ValueError("نوع مرخصی نامعتبر است")
+    try:
+        start = normalize_work_date(start_date)
+    except ValueError:
+        raise ValueError(f"تاریخ شروع نامعتبر است: {start_date}") from None
+    try:
+        end = normalize_work_date(end_date or start_date)
+    except ValueError:
+        raise ValueError(f"تاریخ پایان نامعتبر است: {end_date}") from None
+    if end < start:
+        raise ValueError("تاریخ پایان از شروع کوچک‌تر است")
+    span = (date_cls.fromisoformat(end) - date_cls.fromisoformat(start)).days + 1
+    if span > LEAVE_MAX_DAYS:
+        raise ValueError("بازه مرخصی حداکثر ۳۱ روز است؛ برای بیشتر، چند درخواست جدا ثبت کنید")
+    try:
+        base_minutes = int(minutes) if minutes not in (None, "") else None
+    except (TypeError, ValueError):
+        raise ValueError("مدت مرخصی نامعتبر است") from None
+    out: dict[str, Any] = {
+        "start_date": start,
+        "end_date": end,
+        "start_time": None,
+        "end_time": None,
+        "minutes": base_minutes,
+    }
+    if leave_type != "hourly":
+        return out
+    if start != end:
+        raise ValueError("مرخصی ساعتی فقط برای یک روز است")
+    try:
+        begin = _clock_minutes(start_time) if start_time not in (None, "") else None
+        finish = _clock_minutes(end_time) if end_time not in (None, "") else None
+    except (TypeError, ValueError):
+        raise ValueError("ساعت مرخصی را مثل ۰۹:۳۰ وارد کنید") from None
+    dur = base_minutes
+    if begin is not None and finish is not None:
+        if finish <= begin:
+            raise ValueError("ساعت پایان مرخصی باید بعد از شروع باشد")
+        dur = finish - begin
+    elif begin is not None and dur is not None:
+        finish = begin + dur
+    elif finish is not None and dur is not None:
+        begin = finish - dur
+    if dur is None:
+        raise ValueError("برای مرخصی ساعتی، مدت یا ساعت شروع و پایان را وارد کنید")
+    if dur < HOURLY_LEAVE_MIN_MINUTES or dur > HOURLY_LEAVE_MAX_MINUTES:
+        raise ValueError("مدت مرخصی ساعتی باید بین ۱۵ دقیقه و ۱۲ ساعت باشد")
+    if begin is not None and finish is not None:
+        if begin < 0 or finish > 24 * 60 - 1:
+            raise ValueError("مرخصی ساعتی باید در همان روز تمام شود")
+        out["start_time"] = f"{begin // 60:02d}:{begin % 60:02d}"
+        out["end_time"] = f"{finish // 60:02d}:{finish % 60:02d}"
+    out["minutes"] = dur
+    return out
+
+
+def clock_ranges_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """دو مرخصی ساعتی هم‌روز فقط وقتی هم‌پوشان‌اند که هر دو ساعت داشته باشند و بازه‌شان تداخل کند."""
+    try:
+        a0, a1 = _clock_minutes(str(a.get("start_time"))), _clock_minutes(str(a.get("end_time")))
+        b0, b1 = _clock_minutes(str(b.get("start_time"))), _clock_minutes(str(b.get("end_time")))
+    except (TypeError, ValueError):
+        return False
+    return a0 < b1 and b0 < a1
 
 
 def fmt_hhmm(minutes: int) -> str:
@@ -406,9 +537,64 @@ def identity_is_admin(identity: str | None, phone: str | None, env_raw: str | No
 
 
 def can_live_close_yesterday(now: datetime | None = None) -> bool:
-    """Forgotten yesterday checkout can be closed live until 12:00 local."""
+    """Yesterday's open shift is closed live (at the real time) only before 06:00 local.
+
+    That is a genuine night shift. Later in the morning the shift was simply
+    forgotten; the real checkout time has to be entered instead.
+    """
     local = to_local(now or now_local())
-    return local.hour < 12
+    return local.time() < OVERNIGHT_CLOSE_UNTIL
+
+
+def yesterday_checkout_message(work_date: str, *, admin: bool = False) -> str:
+    label = jal.jalali_short(work_date)
+    tail = (
+        "با «خروج دستی» برای همان روز ثبت کنید."
+        if admin
+        else "با «خروج دستی» برای همان روز بفرستید تا پس از تأیید مدیر ثبت شود."
+    )
+    return (
+        f"خروج روز {label} ثبت نشده است و خروج زنده فقط تا ساعت ۶ صبح روز بعد ثبت می‌شود. "
+        f"ساعت واقعی خروج آن روز را {tail}"
+    )
+
+
+# چرا ثبت دستی کارمند باید منتظر تأیید مدیر بماند.
+APPROVAL_MESSAGES = {
+    "existing": "درخواست اصلاح ساعت ثبت شد و منتظر تأیید مدیر است",
+    "future": "درخواست ورود/خروج برای روز آینده ثبت شد و پس از تأیید مدیر اعمال می‌شود",
+    "past_day": "ثبت دستی برای روزهای قبل از دیروز پس از تأیید مدیر اعمال می‌شود؛ درخواست ثبت شد",
+    "yesterday_checkout": "ساعت خروج دیروز ثبت شد و پس از تأیید مدیر اعمال می‌شود",
+}
+
+
+def manual_approval_reason(
+    work_date: str,
+    field: str,
+    *,
+    has_value: bool,
+    admin: bool,
+    now: datetime | None = None,
+) -> str | None:
+    """None یعنی ثبت دستی همان لحظه اعمال می‌شود؛ وگرنه کلید APPROVAL_MESSAGES.
+
+    مدیر همیشه مستقیم ثبت می‌کند. کارمند: امروز مستقیم، ورود دیروز مستقیم،
+    خروج دیروز (فراموشی خروج)، روزهای قبل‌تر، روز آینده و تغییر ساعت موجود با تأیید مدیر.
+    """
+    if admin:
+        return None
+    if has_value:
+        return "existing"
+    current = now or now_local()
+    today = work_date_of(current)
+    yesterday = yesterday_date(current)
+    if work_date > today:
+        return "future"
+    if work_date < yesterday:
+        return "past_day"
+    if work_date == yesterday and field == "check_out":
+        return "yesterday_checkout"
+    return None
 
 
 def end_of_work_date(work_date: str) -> datetime:
@@ -501,14 +687,8 @@ def local_hhmm(raw: str | None) -> str | None:
 
 
 def normalize_work_date(raw: str) -> str:
-    s = (raw or "").strip()[:10]
-    y, m, d = (int(x) for x in s.split("-"))
-    if y < 1700:
-        from inotion.web import jalali as jal  # noqa: PLC0415
-
-        gy, gm, gd = jal.jalali_to_gregorian(y, m, d)
-        return f"{gy:04d}-{gm:02d}-{gd:02d}"
-    return f"{y:04d}-{m:02d}-{d:02d}"
+    """تاریخ شمسی یا میلادی (با / یا -، ارقام فارسی) → میلادی ISO. نامعتبر: ValueError."""
+    return jal.parse_date_input(raw)
 
 
 _FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -588,9 +768,14 @@ def _work_date_of_item(raw: dict[str, Any], *, year: int | None, month: int | No
         if month is None:
             raise ValueError("ماه را هم بفرست؛ روزِ تنها کافی نیست")
         y = int(year) if year else _current_jalali_year()
-        d = int(str(day).translate(_FA_DIGITS))
-        from inotion.web import jalali as jal  # noqa: PLC0415
-
+        try:
+            d = int(str(day).translate(_FA_DIGITS))
+        except ValueError:
+            raise ValueError(f"روز نامعتبر است: {day}") from None
+        if not 1 <= d <= jal.jalali_month_length(y, int(month)):
+            raise ValueError(
+                f"روز {d} در {jal.JALALI_MONTHS[int(month) - 1]} {y} وجود ندارد و هیچ روزی ثبت نشد"
+            )
         gy, gm, gd = jal.jalali_to_gregorian(y, int(month), d)
         return f"{gy:04d}-{gm:02d}-{gd:02d}"
     if raw.get("date"):
@@ -632,23 +817,33 @@ def queue_declared_days(
     *,
     year: int | None = None,
     month: int | str | None = None,
+    admin: bool = False,
 ) -> dict[str, Any]:
     """ثبت یکجای روزهای ماه.
 
-    اول همهٔ تاریخ‌ها بررسی می‌شود و اگر سال با سال جاری نخواند هیچ چیز نوشته نمی‌شود.
-    روز ۰، نقطه یا بدون ساعت رد می‌شود.
+    اول همهٔ تاریخ‌ها بررسی می‌شود و اگر سال با سال جاری نخواند یا روزی هنوز نرسیده باشد
+    هیچ چیز نوشته نمی‌شود. روز ۰، نقطه یا بدون ساعت رد می‌شود.
     فیلد خالی همان لحظه ثبت می‌شود. اگر از قبل مقدار دیگری داشته باشد فقط درخواست می‌ماند.
+    کسر ساعت همان لحظه اعمال می‌شود، اما اضافه‌کارِ کارمند (admin=False) فقط درخواست تأیید مدیر است.
     """
+    from inotion.web.attendance_routes import resolve_attendance_identity  # noqa: PLC0415
+
     month_no = _month_number(month)
     if month not in (None, "") and month_no is None:
         raise ValueError("نام ماه شناخته نشد")
+    today = work_date_of(now_local())
     prepared: list[dict[str, Any]] = []
+    future_days: list[str] = []
     for raw in items:
         if not isinstance(raw, dict):
             raise ValueError("هر روز باید یک شیء باشد")
         work_date = _work_date_of_item(raw, year=year, month=month_no)
         jy, jm, jd = _guard_jalali_year(work_date, year=year)
-        if _clock_blank(raw.get("start")) or _clock_blank(raw.get("end")):
+        blank = _clock_blank(raw.get("start")) or _clock_blank(raw.get("end"))
+        if work_date > today and not blank:
+            future_days.append(f"{jy:04d}-{jm:02d}-{jd:02d}")
+            continue
+        if blank:
             prepared.append({
                 "skip": True,
                 "date": work_date,
@@ -674,9 +869,15 @@ def queue_declared_days(
             "jm": jm,
             "jd": jd,
         })
+    if future_days:
+        raise ValueError(
+            "هیچ روزی ثبت نشد. این روزها هنوز نرسیده‌اند و ساعتشان را نمی‌توان از قبل ثبت کرد: "
+            + "، ".join(future_days)
+        )
 
     rows: list[dict[str, Any]] = []
     applied = queued = unchanged = skipped = 0
+    caller = identity
     for item in prepared:
         work_date = item["date"]
         if item["skip"]:
@@ -688,6 +889,8 @@ def queue_declared_days(
                 "reason": "روز صفر یا خالی ثبت نمی‌شود",
             })
             continue
+        # همان شناسه‌ای که حضور این روز با آن ذخیره شده (موبایل یا ایمیل).
+        identity = resolve_attendance_identity(repo, caller, work_date)
         raw = item["raw"]
         start, end = item["start"], item["end"]
         minutes = int(round(float(raw.get("adjust_hours") or 0) * 60))
@@ -746,9 +949,18 @@ def queue_declared_days(
                 day_actions.append("adjust:dropped_stale")
             else:
                 day_actions.append("adjust:unchanged")
+        elif minutes > 0 and not admin:
+            # اضافه‌کارِ اعلامی کارمند بدون تأیید مدیر اعمال نمی‌شود.
+            if hour_pending and int(hour_pending.get("minutes") or 0) == minutes:
+                day_actions.append("adjust:already_pending")
+            else:
+                repo.upsert_pending_hour_request(
+                    identity, work_date=work_date, minutes=minutes, reason="ثبت ماهانه"
+                )
+                day_actions.append("adjust:queued")
         elif have_deduct == 0 and have_ot == 0:
             if minutes:
-                repo.apply_signed_hours(identity, work_date, minutes)
+                repo.apply_signed_hours(identity, work_date, minutes, created_by=identity)
             if hour_pending:
                 repo.delete_pending_hour_request(int(hour_pending["id"]), identity)
             day_actions.append("adjust:applied" if minutes else "adjust:unchanged")
@@ -774,15 +986,13 @@ def queue_declared_days(
             "adjust_minutes": minutes,
             "actions": day_actions,
         })
-    from inotion.web import jalali as jal  # noqa: PLC0415
-
     label = "این ماه"
     if prepared:
         label = f"{jal.JALALI_MONTHS[prepared[0]['jm'] - 1]} {prepared[0]['jy']}"
     skipped_days = [str(r["jalali_day"]) for r in rows if r.get("skipped")]
     message = (
         f"نتیجه قطعی {label}: {applied} روز همین حالا ثبت شد. "
-        f"{queued} روز چون از قبل ساعت داشت فقط درخواست تأیید مدیر شد. "
+        f"{queued} روز (ساعتِ از قبل ثبت‌شده یا اضافه‌کار) فقط درخواست تأیید مدیر شد. "
         f"{unchanged} روز از قبل همین مقدار را داشت و دست نخورد. "
         f"{skipped} روز چون ۰ یا نقطه یا خالی بود ثبت نشد"
         + (f" (روزهای {', '.join(skipped_days)})" if skipped_days else "")
