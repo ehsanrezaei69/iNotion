@@ -20,6 +20,8 @@ def _sms_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ok: bool = True
     monkeypatch.setenv("INOTION_AUTH_METHOD", "sms")
     monkeypatch.setenv("INOTION_PISHGAM_OTP_URL", "https://smsapi.example.test/otp")
     monkeypatch.setenv("INOTION_PISHGAM_TOKEN", "test-token")
+    monkeypatch.setenv("INOTION_PISHGAM_OTP_ID", "100481")
+    monkeypatch.setenv("INOTION_PISHGAM_SENDER_NUMBER", "5000123")
     monkeypatch.delenv("INOTION_ADMIN_PHONES", raising=False)
     monkeypatch.delenv("INOTION_COOKIE_SECURE", raising=False)
     captured: dict[str, str] = {}
@@ -122,6 +124,7 @@ def test_weak_session_secret_blocks_startup(
 
 def test_strong_secret_starts_and_auth_off_ignores_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _sms_app(tmp_path, monkeypatch)
+    monkeypatch.delenv("INOTION_PISHGAM_OTP_URL", raising=False)  # not required any more
     from inotion.web.app import create_app
 
     with TestClient(create_app()) as c:
@@ -130,6 +133,22 @@ def test_strong_secret_starts_and_auth_off_ignores_secret(tmp_path: Path, monkey
     monkeypatch.delenv("INOTION_SESSION_SECRET", raising=False)
     with TestClient(create_app()) as c:
         assert c.get("/api/health").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "missing", ["INOTION_PISHGAM_TOKEN", "INOTION_PISHGAM_OTP_ID", "INOTION_PISHGAM_SENDER_NUMBER"]
+)
+def test_sms_startup_requires_pishgam_send_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    _sms_app(tmp_path, monkeypatch)
+    monkeypatch.delenv("INOTION_PISHGAM_OTP_URL", raising=False)  # no longer needed
+    monkeypatch.delenv(missing)
+    from inotion.web.app import create_app
+
+    with pytest.raises(RuntimeError, match=missing):
+        with TestClient(create_app()):
+            pass
 
 
 # ── 9e: cookie lifetime ──────────────────────────────────────────────────────

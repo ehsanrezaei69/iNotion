@@ -122,6 +122,18 @@ def pishgam_token() -> str | None:
     return t or None
 
 
+PISHGAM_REQUIRED_ENV = (
+    "INOTION_PISHGAM_TOKEN",
+    "INOTION_PISHGAM_OTP_ID",
+    "INOTION_PISHGAM_SENDER_NUMBER",
+)
+
+
+def missing_pishgam_env() -> list[str]:
+    """متغیرهایی که pishgam_otp.send_otp_sms لازم دارد و تنظیم نشده‌اند."""
+    return [k for k in PISHGAM_REQUIRED_ENV if not os.environ.get(k, "").strip()]
+
+
 def oauth_scopes() -> list[str]:
     return [
         "openid",

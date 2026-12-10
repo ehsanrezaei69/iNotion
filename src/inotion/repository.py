@@ -1708,8 +1708,9 @@ class Repository:
                 (board_id, owner_email),
             )
         else:
+            # هم‌خوان با load_agent_messages(None) که همهٔ پیام‌های کاربر را برمی‌گرداند.
             cur = self._conn.execute(
-                "DELETE FROM agent_messages WHERE owner_email = ? AND board_id IS NULL",
+                "DELETE FROM agent_messages WHERE owner_email = ?",
                 (owner_email,),
             )
         self._conn.commit()

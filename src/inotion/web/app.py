@@ -92,7 +92,7 @@ class KanbanBoardCreate(BaseModel):
 
 
 class AgentStreamPayload(BaseModel):
-    message: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1, max_length=4000)
     board_id: int | None = None
     # When auth is off, client may send chosen provider; when auth is on, DB setting wins.
     ai_provider: Literal["openai", "deepseek"] | None = None
@@ -520,10 +520,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     "INOTION_GOOGLE_REDIRECT_URI is required when INOTION_AUTH_METHOD=google"
                 )
         if "sms" in methods:
-            if not settings_web.pishgam_otp_url() or not settings_web.pishgam_token():
-                raise RuntimeError(
-                    "SMS auth requires INOTION_PISHGAM_OTP_URL and INOTION_PISHGAM_TOKEN"
-                )
+            missing = settings_web.missing_pishgam_env()
+            if missing:
+                raise RuntimeError("SMS auth requires " + ", ".join(missing))
         if "email" in methods:
             if not os.environ.get("INOTION_SMTP_HOST", "").strip():
                 raise RuntimeError("Email auth requires SMTP env vars")
@@ -1170,9 +1169,9 @@ def create_app() -> FastAPI:
                     ai_provider=prov,
                     is_admin=_agent_is_admin(r, owner) if owner else False,
                 )
-            except Exception as exc:  # noqa: BLE001
-                err = str(exc).replace("\n", " ")
-                yield f"data: [ERROR] {err}\n\n"
+            except Exception:  # noqa: BLE001
+                logger.exception("agent stream failed")
+                yield "data: [ERROR] دستیار با خطا روبه‌رو شد.\n\n"
 
         return StreamingResponse(
             generate(),

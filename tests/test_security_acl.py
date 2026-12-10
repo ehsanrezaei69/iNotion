@@ -392,3 +392,40 @@ def test_today_and_inbox_match_full_iso_due(tmp_path: Path, monkeypatch: pytest.
     assert any(t["title"] == "امروز" for t in c.get("/api/tasks/upcoming?days=0").json())
     assert any(t["title"] == "امروز" for t in c.get("/api/inbox").json()["due_today"])
     assert c.get("/api/stats/daily").json()["today_total"] == 1
+
+
+# ── Agent stream hygiene (requested by the agent-tools owner) ────────────────
+
+def test_agent_stream_limits_and_hides_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = _login(tmp_path, monkeypatch, A, "احسان")
+    from inotion.web import app as appmod
+
+    assert a.post("/api/agent/stream", json={"message": "x" * 4001}).status_code == 422
+
+    def boom(*args: Any, **kwargs: Any):
+        raise ValueError("db-password=hunter2")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(appmod, "stream_agent", boom)
+    r = a.post("/api/agent/stream", json={"message": "سلام"})
+    assert r.status_code == 200
+    assert "hunter2" not in r.text
+    assert "data: [ERROR] دستیار با خطا روبه‌رو شد." in r.text
+
+
+def test_clear_agent_history_without_board_clears_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = _login(tmp_path, monkeypatch, A, "احسان")
+    b = _login(tmp_path, monkeypatch, B, "بهرام")
+    from inotion.repository import Repository
+
+    ba = _own_board(a)
+    repo = Repository()
+    repo.save_agent_message(ba, A, "user", "روی برد")
+    repo.save_agent_message(None, A, "user", "بدون برد")
+    repo.save_agent_message(None, B, "user", "مال بهرام")
+    repo.close()
+    assert len(a.get("/api/agent/history").json()) == 2
+    assert a.delete("/api/agent/history").json() == {"ok": True, "removed": 2}
+    assert a.get("/api/agent/history").json() == []
+    assert a.get(f"/api/agent/history?board_id={ba}").json() == []
+    assert [m["content"] for m in b.get("/api/agent/history").json()] == ["مال بهرام"]
