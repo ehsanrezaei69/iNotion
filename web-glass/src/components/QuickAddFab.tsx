@@ -6,14 +6,14 @@ import { Icon } from "./Icon";
 import { faDateShort, parseNlp, PRIORITY_FA } from "../utils/fa";
 
 export function QuickAddFab() {
-  const { currentBoardId, toast, refresh, loadStats, agentOpen, view, kanbanTab } = useApp();
+  const { currentBoardId, toast, refresh, loadStats, agentOpen, view, kanbanTab, readOnly } = useApp();
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (agentOpen || view !== "board") setOpen(false);
-  }, [agentOpen, view]);
+    if (agentOpen || view !== "board" || readOnly) setOpen(false);
+  }, [agentOpen, view, readOnly]);
 
   useEffect(() => {
     if (!open) return;
@@ -21,7 +21,8 @@ export function QuickAddFab() {
     return () => window.clearTimeout(t);
   }, [open]);
 
-  if (agentOpen || view !== "board") return null;
+  /* بینندهٔ برد نمی‌تواند تسک بسازد */
+  if (agentOpen || view !== "board" || readOnly) return null;
 
   const parsed = text.trim() ? parseNlp(text) : null;
   const hasHints = parsed && (parsed.due_at || parsed.priority !== "medium");

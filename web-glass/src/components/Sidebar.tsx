@@ -32,7 +32,7 @@ export function Sidebar() {
   const {
     view, setView, boards, currentBoardId, setBoard, setPaletteOpen,
     setNewBoardOpen, setShareOpen, toggleTheme, toggleDensity, theme,
-    setAgentOpen, setSettingsOpen, me, toast, refreshBoards,
+    setAgentOpen, setSettingsOpen, me, toast, refreshBoards, readOnly,
   } = useApp();
 
   const ownedCount = boards.filter((b) => !(b.is_owner === 0 || b.is_owner === false)).length;
@@ -128,10 +128,12 @@ export function Sidebar() {
           })}
         </div>
         <div className="side-board-actions">
-          <button className="mini-btn" onClick={() => setShareOpen(true)} title="اشتراک برد با تیم">
-            <Icon name="share" size={14} />
-            اشتراک
-          </button>
+          {!readOnly && (
+            <button className="mini-btn" onClick={() => setShareOpen(true)} title="اشتراک برد با تیم">
+              <Icon name="share" size={14} />
+              اشتراک
+            </button>
+          )}
           <button
             type="button"
             className="mini-btn danger"

@@ -1,5 +1,5 @@
 /** دروازه ورود — گلس‌مورفیسم با روش‌های پیامک / رمز / ایمیل / گوگل */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api, ApiError } from "../api";
 import { useApp } from "../store";
 import { Icon } from "./Icon";
@@ -8,12 +8,23 @@ import { enNum, faNum } from "../utils/fa";
 
 type Method = "sms" | "email" | "password" | "google";
 
+/** Enter فقط وقتی کار می‌کند که دکمهٔ متناظر فعال باشد (بدون تکرار کلید و حین IME) */
+function onEnter(enabled: boolean, action: () => void) {
+  return (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter" || e.repeat || e.nativeEvent.isComposing) return;
+    e.preventDefault();
+    if (enabled) action();
+  };
+}
+
 export function AuthGate() {
-  const { afterLogin, toast } = useApp();
+  const { afterLogin, toast, authNotice } = useApp();
   const [methods, setMethods] = useState<Method[]>([]);
   const [tab, setTab] = useState<Method>("sms");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  /* قفل همزمان: state ممکن است بین دو Enter پشت‌سرهم هنوز به‌روز نشده باشد */
+  const busyRef = useRef(false);
 
   // پیامک
   const [phone, setPhone] = useState("");
@@ -41,20 +52,36 @@ export function AuthGate() {
   }, []);
 
   const run = async (fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof ApiError ? e.detail : "خطایی رخ داد؛ دوباره تلاش کنید");
+      /* ApiError.message: detail فارسی سرور یا متن فارسی جایگزین (مثلاً برای 429 / too soon) */
+      setError(e instanceof Error && e.message ? e.message : "خطایی رخ داد؛ دوباره تلاش کنید");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
+  const canSendOtp = !busy && phone.trim().length >= 10;
+  const canVerifyOtp = !busy && otp.trim().length >= 4;
+  const canLoginPw = !busy && Boolean(pwEmail.trim()) && Boolean(pw);
+  const canSendEmail = !busy && Boolean(email.trim());
+  const canVerifyEmail = !busy && emailOtp.trim().length >= 4;
+
   const sendOtp = () =>
     run(async () => {
-      await api.smsRequest(enNum(phone.trim()));
+      try {
+        await api.smsRequest(enNum(phone.trim()));
+      } catch (e) {
+        /* کد قبلی تازه فرستاده شده؛ کاربر را به مرحلهٔ ورود کد ببر */
+        if (e instanceof ApiError && e.status === 429 && /too soon/i.test(e.detail)) setOtpSent(true);
+        throw e;
+      }
       setOtpSent(true);
       toast("کد ورود پیامک شد", "info");
     });
@@ -101,6 +128,13 @@ export function AuthGate() {
           <p className="auth-sub">فضای کاری هوشمند شما — وظایف، تیم و دستیار هوش مصنوعی</p>
         </div>
 
+        {authNotice && !error && (
+          <p className="auth-notice" role="status">
+            <Icon name="alert" size={15} />
+            {authNotice}
+          </p>
+        )}
+
         {methods.length > 1 && (
           <div className="auth-tabs" role="tablist">
             {tabs
@@ -143,14 +177,14 @@ export function AuthGate() {
                     placeholder="مثلاً ۰۹۱۲۳۴۵۶۷۸۹"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && sendOtp()}
+                    onKeyDown={onEnter(canSendOtp, () => void sendOtp())}
                     autoFocus
                   />
                 </label>
                 <button
                   className="btn btn-primary btn-full"
-                  disabled={busy || phone.trim().length < 10}
-                  onClick={sendOtp}
+                  disabled={!canSendOtp}
+                  onClick={() => void sendOtp()}
                 >
                   {busy ? "در حال ارسال…" : "ارسال کد ورود"}
                 </button>
@@ -168,7 +202,7 @@ export function AuthGate() {
                     maxLength={12}
                     value={otp}
                     onChange={(e) => setOtp(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && verifyOtp()}
+                    onKeyDown={onEnter(canVerifyOtp, () => void verifyOtp())}
                     autoFocus
                   />
                 </label>
@@ -180,20 +214,23 @@ export function AuthGate() {
                     placeholder="نام شما"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
+                    onKeyDown={onEnter(canVerifyOtp, () => void verifyOtp())}
                   />
                 </label>
                 <button
                   className="btn btn-primary btn-full"
-                  disabled={busy || otp.trim().length < 4}
-                  onClick={verifyOtp}
+                  disabled={!canVerifyOtp}
+                  onClick={() => void verifyOtp()}
                 >
                   {busy ? "در حال بررسی…" : "ورود به آینوشن"}
                 </button>
                 <button
                   className="btn btn-ghost btn-full"
+                  disabled={busy}
                   onClick={() => {
                     setOtpSent(false);
                     setOtp("");
+                    setError("");
                   }}
                 >
                   تغییر شماره موبایل
@@ -225,13 +262,13 @@ export function AuthGate() {
                 placeholder="••••••••"
                 value={pw}
                 onChange={(e) => setPw(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && loginPw()}
+                onKeyDown={onEnter(canLoginPw, () => void loginPw())}
               />
             </label>
             <button
               className="btn btn-primary btn-full"
-              disabled={busy || !pwEmail.trim() || !pw}
-              onClick={loginPw}
+              disabled={!canLoginPw}
+              onClick={() => void loginPw()}
             >
               {busy ? "در حال ورود…" : "ورود"}
             </button>
@@ -264,8 +301,8 @@ export function AuthGate() {
                 </label>
                 <button
                   className="btn btn-primary btn-full"
-                  disabled={busy || !email.trim()}
-                  onClick={sendEmail}
+                  disabled={!canSendEmail}
+                  onClick={() => void sendEmail()}
                 >
                   {busy ? "در حال ارسال…" : "ارسال کد ورود"}
                 </button>
@@ -282,14 +319,14 @@ export function AuthGate() {
                     maxLength={8}
                     value={emailOtp}
                     onChange={(e) => setEmailOtp(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && verifyEmail()}
+                    onKeyDown={onEnter(canVerifyEmail, () => void verifyEmail())}
                     autoFocus
                   />
                 </label>
                 <button
                   className="btn btn-primary btn-full"
-                  disabled={busy || emailOtp.trim().length < 4}
-                  onClick={verifyEmail}
+                  disabled={!canVerifyEmail}
+                  onClick={() => void verifyEmail()}
                 >
                   {busy ? "در حال بررسی…" : "ورود به آینوشن"}
                 </button>

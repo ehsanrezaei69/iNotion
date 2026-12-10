@@ -36,6 +36,52 @@ async function req<T>(url: string, method = "GET", body?: unknown): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+interface LayoutColumn {
+  key: string;
+  position: number;
+  is_done?: boolean;
+}
+
+/** نگاشت سه ستون ثابت این رابط به ستون‌های واقعی برد + نگه‌داشتن تسک‌های ستون‌های دیگر */
+function mapLayoutToColumns(
+  layout: { todo: number[]; doing: number[]; done: number[] },
+  cols: LayoutColumn[],
+  rootTasks: { id: number; status: string; position: number }[],
+): Record<string, number[]> {
+  const sorted = [...cols].sort((a, b) => a.position - b.position);
+  const keys = new Set(sorted.map((c) => c.key));
+  const open = sorted.filter((c) => !c.is_done);
+  const first = sorted[0].key;
+  const resolve = (k: "todo" | "doing" | "done"): string => {
+    if (keys.has(k)) return k;
+    if (k === "done") return sorted.find((c) => c.is_done)?.key ?? sorted[sorted.length - 1].key;
+    if (k === "doing") return (open[1] ?? open[0])?.key ?? first;
+    return open[0]?.key ?? first;
+  };
+  const out: Record<string, number[]> = {};
+  sorted.forEach((c) => {
+    out[c.key] = [];
+  });
+  const placed = new Set<number>();
+  (["todo", "doing", "done"] as const).forEach((k) => {
+    const target = resolve(k);
+    layout[k].forEach((id) => {
+      if (placed.has(id)) return;
+      placed.add(id);
+      out[target].push(id);
+    });
+  });
+  /* تسک‌های ستون‌های سفارشی که در این رابط نمایش داده نمی‌شوند، سر جای خود بمانند */
+  [...rootTasks]
+    .sort((a, b) => a.position - b.position)
+    .forEach((t) => {
+      if (placed.has(t.id)) return;
+      placed.add(t.id);
+      out[keys.has(t.status) ? t.status : first].push(t.id);
+    });
+  return out;
+}
+
 /* ── احراز هویت ── */
 export const api = {
   health: () => req<{ status: string }>("/api/health"),
@@ -83,8 +129,27 @@ export const api = {
     req<Task>(`/api/task-boards/${boardId}/tasks/${taskId}`, "PATCH", payload),
   deleteTask: (boardId: number, taskId: number) =>
     req<{ ok: boolean }>(`/api/task-boards/${boardId}/tasks/${taskId}`, "DELETE"),
-  saveLayout: (boardId: number, layout: { todo: number[]; doing: number[]; done: number[] }) =>
-    req(`/api/task-boards/${boardId}/layout`, "PUT", layout),
+  /**
+   * ذخیرهٔ چیدمان کانبان با کلیدهای واقعی ستون‌های برد (مثل web-glass).
+   * بردهای دارای ستون سفارشی چیدمان ثابت todo/doing/done را رد می‌کنند (400)،
+   * و سرور می‌خواهد هر تسک ریشه دقیقاً یک‌بار در payload باشد.
+   */
+  saveLayout: async (
+    boardId: number,
+    layout: { todo: number[]; doing: number[]; done: number[] },
+    rootTasks: { id: number; status: string; position: number }[] = [],
+  ) => {
+    let cols: LayoutColumn[] = [];
+    try {
+      cols = await req<LayoutColumn[]>(`/api/task-boards/${boardId}/columns`);
+    } catch {
+      cols = [];
+    }
+    if (!cols.length) return req(`/api/task-boards/${boardId}/layout`, "PUT", layout);
+    return req(`/api/task-boards/${boardId}/layout`, "PUT", {
+      columns: mapLayoutToColumns(layout, cols, rootTasks),
+    });
+  },
   boardTags: (boardId: number) => req<Tag[]>(`/api/task-boards/${boardId}/tags`),
 
   filterTasks: (filters: Filters, boardId?: number | null) => {

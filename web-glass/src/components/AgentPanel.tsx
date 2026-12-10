@@ -1,6 +1,8 @@
 /** پنل دستیار هوشمند — چت استریمینگ + ورودی صوتی */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, streamAgent, transcribeAudio } from "../api";
+import {
+  api, CANCEL_TEXT_DEFAULT, CONFIRM_TEXT_DEFAULT, isAbortError, streamAgent, transcribeAudio,
+} from "../api";
 import { useApp } from "../store";
 import { AgentMark, Icon } from "./Icon";
 import { faNum } from "../utils/fa";
@@ -12,6 +14,28 @@ const SUGGESTIONS = [
   "امروز چه کارهایی باید انجام دهم؟",
   "کسر کار ۳۰ دقیقه با دلیل جلسه بیرون از شرکت بزن",
 ];
+
+/**
+ * پشتیبان برای پیام‌های تاریخچه (رویداد confirm_required ذخیره نمی‌شود):
+ * آیا پیام دستیار منتظر «تأیید» / «لغو» کاربر است؟
+ */
+function asksForConfirm(text: string): boolean {
+  return /ت[أا]یید/.test(text) && /لغو/.test(text);
+}
+
+/** دکمه‌های تأیید/لغو برای آخرین پیام (یا null) */
+function confirmFor(last: AgentMessage | undefined, now: number) {
+  if (!last || last.role !== "assistant" || last.streaming) return null;
+  if (last.confirm) {
+    /* رویداد صریح سرور: فقط تا زمان انقضا */
+    if (last.confirm.expiresAt !== null && now >= last.confirm.expiresAt) return null;
+    return { confirmText: last.confirm.confirmText, cancelText: last.confirm.cancelText };
+  }
+  if (!last.error && asksForConfirm(last.text)) {
+    return { confirmText: CONFIRM_TEXT_DEFAULT, cancelText: CANCEL_TEXT_DEFAULT };
+  }
+  return null;
+}
 
 export function AgentPanel() {
   const { agentOpen, setAgentOpen, aiProvider, currentBoardId, refresh, toast, loadStats, reloadSettings } =
@@ -28,10 +52,15 @@ export function AgentPanel() {
   const chunksRef = useRef<Blob[]>([]);
   const recTimer = useRef<number | null>(null);
   const recPhase = useRef<"idle" | "recording" | "transcribing">("idle");
-  const historyLoaded = useRef(false);
+  /* بردی که تاریخچه‌اش در پنل است (undefined = هنوز بارگذاری نشده) */
+  const historyBoard = useRef<number | null | undefined>(undefined);
+  /* رندر دوباره هنگام انقضای درخواست تأیید */
+  const [, setExpiryTick] = useState(0);
+  const streamAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
+      streamAbort.current?.abort();
       if (recTimer.current) window.clearInterval(recTimer.current);
       const rec = recorderRef.current;
       if (rec && rec.state !== "inactive") {
@@ -55,24 +84,29 @@ export function AgentPanel() {
     });
   }, []);
 
-  /* تاریخچه گفتگو */
+  /* تاریخچه گفتگو — با عوض شدن برد دوباره بارگذاری می‌شود (پس از پایان استریم جاری) */
   useEffect(() => {
-    if (!agentOpen || historyLoaded.current) return;
-    historyLoaded.current = true;
+    if (!agentOpen || busy || historyBoard.current === currentBoardId) return;
+    const boardId = currentBoardId;
+    const ctrl = new AbortController();
     api
-      .agentHistory(currentBoardId)
+      .agentHistory(boardId, ctrl.signal)
       .then((rows) => {
+        historyBoard.current = boardId;
         const msgs: AgentMessage[] = (rows || [])
           .map((r) => ({
             role: r.role === "user" ? ("user" as const) : ("assistant" as const),
             text: r.text || r.content || "",
           }))
           .filter((m) => m.text.trim());
-        if (msgs.length) setMessages(msgs);
-        else scrollDown();
+        setMessages(msgs);
+        scrollDown();
       })
-      .catch(() => {});
-  }, [agentOpen, currentBoardId, scrollDown]);
+      .catch(() => {
+        /* خطا: در باز شدن/تغییر بعدی دوباره تلاش می‌شود */
+      });
+    return () => ctrl.abort();
+  }, [agentOpen, busy, currentBoardId, scrollDown]);
 
   useEffect(() => {
     if (!agentOpen) return;
@@ -85,37 +119,77 @@ export function AgentPanel() {
     };
   }, [agentOpen, messages, scrollDown]);
 
+  /* پنهان کردن دکمه‌های تأیید پس از expires_in */
+  const lastExpiry = messages[messages.length - 1]?.confirm?.expiresAt ?? null;
+  useEffect(() => {
+    if (lastExpiry === null) return;
+    const ms = lastExpiry - Date.now();
+    if (ms <= 0) return;
+    const t = window.setTimeout(() => setExpiryTick((x) => x + 1), ms + 50);
+    return () => window.clearTimeout(t);
+  }, [lastExpiry]);
+
   const send = async (raw?: string) => {
     const msg = (raw ?? input).trim();
-    if (!msg || busy) return;
+    /* قفل همزمان: دو کلیک/Enter پشت‌سرهم پیش از رندر دوباره ارسال نشود */
+    if (!msg || busy || streamAbort.current) return;
     setInput("");
     if (taRef.current) taRef.current.style.height = "auto";
     setMessages((m) => [...m, { role: "user", text: msg }]);
     setBusy(true);
     setMessages((m) => [...m, { role: "assistant", text: "", streaming: true }]);
+    const ctrl = new AbortController();
+    streamAbort.current = ctrl;
     try {
-      await streamAgent(msg, currentBoardId, aiProvider, (full) => {
-        setMessages((m) => {
-          const copy = [...m];
-          const last = copy[copy.length - 1];
-          if (last?.role === "assistant") copy[copy.length - 1] = { ...last, text: full };
-          return copy;
-        });
-        scrollDown();
-      });
+      await streamAgent(
+        msg,
+        currentBoardId,
+        aiProvider,
+        (full) => {
+          setMessages((m) => {
+            const copy = [...m];
+            const last = copy[copy.length - 1];
+            if (last?.role === "assistant") copy[copy.length - 1] = { ...last, text: full };
+            return copy;
+          });
+          scrollDown();
+        },
+        {
+          signal: ctrl.signal,
+          /* event: confirm_required → دکمه‌ها روی همین پاسخ؛ خلاصه جداگانه به‌صورت متن استریم می‌شود */
+          onConfirmRequired: (ev) => {
+            const confirm = {
+              confirmText: ev.confirmText,
+              cancelText: ev.cancelText,
+              expiresAt: ev.expiresIn ? Date.now() + ev.expiresIn * 1000 : null,
+            };
+            setMessages((m) => {
+              const copy = [...m];
+              const last = copy[copy.length - 1];
+              if (last?.role === "assistant") copy[copy.length - 1] = { ...last, confirm };
+              return copy;
+            });
+          },
+        },
+      );
     } catch (e) {
+      if (isAbortError(e) && ctrl.signal.aborted) return; /* پنل بسته/حذف شد */
       setMessages((m) => {
         const copy = [...m];
         const last = copy[copy.length - 1];
         if (last?.role === "assistant")
           copy[copy.length - 1] = {
             ...last,
-            text: e instanceof Error ? e.message : "خطا در ارتباط با دستیار",
+            /* اگر بخشی از پاسخ رسیده بود حفظ شود */
+            text: [last.text, e instanceof Error ? e.message : "خطا در ارتباط با دستیار"]
+              .filter(Boolean)
+              .join("\n"),
             error: true,
           };
         return copy;
       });
     } finally {
+      if (streamAbort.current === ctrl) streamAbort.current = null;
       setMessages((m) => {
         const copy = [...m];
         const last = copy[copy.length - 1];
@@ -230,6 +304,8 @@ export function AgentPanel() {
 
   if (!agentOpen) return null;
 
+  const confirmBtns = busy ? null : confirmFor(messages[messages.length - 1], Date.now());
+
   return (
     <aside className="agent glass" aria-label="دستیار هوشمند" role="region">
       <div className="agent-head">
@@ -305,6 +381,27 @@ export function AgentPanel() {
         )}
         {transcribing && (
           <div className="rec-bar rec-bar-wait">در حال تبدیل صدا به متن…</div>
+        )}
+        {confirmBtns && (
+          <div className="agent-confirm" role="group" aria-label="تأیید یا لغو عملیات">
+            <div className="agent-confirm-btns">
+              {/* متن دقیق confirm_text / cancel_text سرور به‌عنوان پیام عادی کاربر فرستاده می‌شود */}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void send(confirmBtns.confirmText)}
+              >
+                {confirmBtns.confirmText}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => void send(confirmBtns.cancelText)}
+              >
+                {confirmBtns.cancelText}
+              </button>
+            </div>
+          </div>
         )}
         <div className="agent-input-row">
           <textarea

@@ -4,24 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>آینوشن — فضای کاری هوشمند</title>
-  <script>
-    (function () {
-      try {
-        var t = localStorage.getItem("inotion-theme");
-        if (t) document.documentElement.setAttribute("data-theme", t);
-        var a = localStorage.getItem("inotion-accent");
-        if (a) document.documentElement.setAttribute("data-accent", a);
-      } catch (e) {}
-    })();
-  </script>
-  <script>
-    (function () {
-      var link = document.createElement("link");
-      link.rel = "manifest";
-      link.href = "/manifest.json";
-      document.head.appendChild(link);
-    })();
-  </script>
+  <!-- تم و مانیفست پیش از رندر؛ فایل خارجی برای سازگاری با CSP (بدون اسکریپت درون‌خطی) -->
+  <script src="/static/boot.js"></script>
   <link rel="icon" href="/static/icon-geom-192.png" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
   <meta name="theme-color" content="#3b82f6" />

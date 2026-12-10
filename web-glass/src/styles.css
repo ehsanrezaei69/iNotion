@@ -1391,6 +1391,8 @@ body.is-dnd .content { overscroll-behavior: none; }
   box-shadow: var(--glass-hi);
 }
 .att-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.att-link { color: inherit; text-decoration: none; }
+a.att-link:hover { color: var(--brand-2); text-decoration: underline; }
 .att-add {
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
   border: 1.5px dashed var(--field-brd); border-radius: 11px;
@@ -1610,6 +1612,9 @@ body.is-dnd .content { overscroll-behavior: none; }
 }
 
 .agent-input { padding: 11px 12px 14px; border-top: 1px solid var(--field-brd); }
+.agent-confirm { margin-bottom: 9px; }
+.agent-confirm-btns { display: flex; gap: 8px; }
+.agent-confirm-btns .btn { flex: 1; justify-content: center; }
 .rec-bar {
   display: flex; align-items: center; gap: 8px;
   font-size: 11.5px; color: var(--rose); font-weight: 600;
@@ -2309,6 +2314,45 @@ body.is-dnd .content { overscroll-behavior: none; }
 /* ═══ بوت ══════════════════════════════════════════════════════ */
 .boot { height: 100dvh; display: grid; place-items: center; }
 .boot .agent-orb { animation-duration: 2.2s; }
+.boot-error .auth-sub { margin-bottom: 18px; line-height: 1.9; }
+
+/* ═══ بنر قطعی اتصال / پیام صفحهٔ ورود ═════════════════════════ */
+.net-banner {
+  position: fixed; z-index: 9999;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  left: 50%; transform: translateX(-50%);
+  width: min(680px, calc(100vw - 24px));
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-radius: 14px;
+  background: rgba(120, 53, 15, 0.92); color: #fff7ed;
+  border: 1px solid rgba(232, 161, 60, 0.55);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  font-size: 13px; font-weight: 600; line-height: 1.7;
+}
+.net-banner-msg { flex: 1; min-width: 0; }
+.net-banner-retry {
+  flex: none; border: 0; cursor: pointer; font: inherit; font-size: 12.5px;
+  padding: 6px 12px; border-radius: 10px; background: #fff7ed; color: #78350f;
+}
+.net-banner-retry:disabled { opacity: 0.6; cursor: default; }
+/* ═══ برد فقط‌مشاهده (role = viewer) ═══════════════════════════ */
+.ro-badge {
+  display: inline-flex; align-items: center; gap: 5px; vertical-align: middle;
+  margin-inline-start: 8px; padding: 3px 10px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; color: var(--amber);
+  background: rgba(232, 161, 60, 0.12); border: 1px solid rgba(232, 161, 60, 0.34);
+}
+.kanban-tools .ro-badge { margin-inline-start: 0; }
+/* fieldset فقط برای غیرفعال‌سازی گروهی؛ در چیدمان اثری ندارد */
+.ro-fieldset { display: contents; border: 0; margin: 0; padding: 0; min-width: 0; }
+.ro-fieldset:disabled .input,
+.ro-fieldset:disabled select,
+.ro-fieldset:disabled textarea { opacity: 0.85; cursor: default; }
+.auth-notice {
+  display: flex; align-items: center; gap: 7px; justify-content: center;
+  color: var(--amber); font-size: 12.5px; font-weight: 600; margin: 0 0 14px;
+}
 
 /* ═══ تراکم فشرده ══════════════════════════════════════════════ */
 [data-density="compact"] .kcard { padding: 9px 12px; }

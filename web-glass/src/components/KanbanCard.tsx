@@ -42,10 +42,14 @@ export function TaskPersonMark({ task }: { task: Task }) {
   );
 }
 
-export function KanbanCard({ task, onOpen }: { task: Task; onOpen: () => void }) {
+export function KanbanCard({
+  task, onOpen, dragDisabled = false,
+}: { task: Task; onOpen: () => void; dragDisabled?: boolean }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: task.id,
     data: { status: task.status },
+    /* بینندهٔ برد: جابه‌جایی غیرفعال */
+    disabled: dragDisabled,
   });
   const skipClick = useRef(false);
   useEffect(() => {

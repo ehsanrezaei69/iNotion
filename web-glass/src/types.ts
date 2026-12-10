@@ -74,15 +74,15 @@ export interface Board {
   owner_name?: string | null;
   owner_email?: string | null;
   task_count?: number;
-  role?: string;
+  /** نقش کاربر فعلی روی برد؛ viewer روی هر نوشتن 403 می‌گیرد */
+  role?: "owner" | "editor" | "viewer" | string;
 }
 
+/** /api/users/search فقط همین سه فیلد را برمی‌گرداند (بدون ایمیل/موبایل) */
 export interface UserSearchResult {
   identity?: string;
-  email?: string;
-  phone?: string;
   name?: string;
-  username?: string;
+  username?: string | null;
 }
 
 export interface BoardMember {
@@ -100,6 +100,8 @@ export interface Attachment {
   id: number;
   filename: string;
   size_bytes?: number;
+  /** GET /api/attachments/{id}/download (کنترل دسترسی سمت سرور) */
+  download_url?: string;
 }
 
 export interface Comment {
@@ -176,6 +178,8 @@ export interface AgentMessage {
   text: string;
   streaming?: boolean;
   error?: boolean;
+  /** رویداد confirm_required همین پاسخ: متن دقیق دکمه‌ها و زمان انقضا (ms از epoch) */
+  confirm?: { confirmText: string; cancelText: string; expiresAt: number | null };
 }
 
 /* ── حضور و غیاب ── */

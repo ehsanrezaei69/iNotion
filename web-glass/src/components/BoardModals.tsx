@@ -145,7 +145,7 @@ export function ShareBoardModal() {
       const named = await api.searchUsers("", 50).catch(() => []);
       const map: Record<string, string> = {};
       named.forEach((u) => {
-        const id = (u.identity || u.email || "").toLowerCase();
+        const id = (u.identity || "").toLowerCase();
         if (id && u.name) map[id] = u.name;
       });
       setNames(map);
@@ -242,7 +242,7 @@ export function ShareBoardModal() {
                 <div className="suggest glass-strong">
                   {suggest.length === 0 && <div className="suggest-empty">کاربری پیدا نشد</div>}
                   {suggest.map((u, i) => {
-                    const uid = u.identity || u.email || u.phone || "";
+                    const uid = u.identity || "";
                     return (
                       <button
                         key={uid + i}
