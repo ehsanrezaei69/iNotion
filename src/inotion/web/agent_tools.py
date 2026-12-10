@@ -187,8 +187,40 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "save_board_columns",
+            "description": (
+                "نام و ترتیب همه لیست‌های کانبان برد جاری را یک‌جا ذخیره می‌کند. "
+                "items باید همه کلیدهای فعلی را داشته باشد، به ترتیبی که باید دیده شوند. "
+                "جابه‌جایی دو نام با هم هم با همین ابزار انجام می‌شود."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {"type": "string"},
+                                "title": {"type": "string"},
+                                "color": {"type": "string", "description": "رنگ دایره لیست مثل #6d5ce7. اگر نفرستی رنگ قبلی می‌ماند."},
+                            },
+                            "required": ["key", "title"],
+                        },
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "delete_board_column",
-            "description": "لیست خالی کانبان را حذف می‌کند. لیستی که تسک دارد یا لیست پایان کار حذف نمی‌شود.",
+            "description": (
+                "لیست خالی کانبان را حذف می‌کند، حتی اگر لیست پایان کار باشد. "
+                "لیستی که تسکِ اصلی دارد حذف نمی‌شود. آخرین لیست برد هم حذف نمی‌شود."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"key": {"type": "string"}},
@@ -798,8 +830,13 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_my_tags",
-            "description": "برچسب‌های خود کاربر روی برد جاری (نه برچسب همهٔ تیم).",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "برچسب‌های ذخیره‌شدهٔ همین کاربر از همهٔ بردها، برای انتخاب سریع. q اختیاری است و داخل نام جستجو می‌کند.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "description": "بخشی از نام برچسب"},
+                },
+            },
         },
     },
 ]
@@ -929,6 +966,16 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
             except ValueError as e:
                 return _err(str(e))
             return _j({"ok": True, "column": col})
+
+    if name == "save_board_columns":
+        if not ctx.board_id:
+            return _err("بردی انتخاب نشده")
+        with _board_repo(ctx) as r:
+            try:
+                cols = r.save_board_columns(int(ctx.board_id), list(args.get("items") or []))
+            except ValueError as e:
+                return _err(str(e))
+            return _j({"ok": True, "columns": cols})
 
     if name == "delete_board_column":
         if not ctx.board_id:
@@ -1470,6 +1517,6 @@ def _execute(name: str, args: dict[str, Any], ctx: AgentCtx) -> str:
 
     if name == "list_my_tags":
         with _board_repo(ctx) as r:
-            return _j({"tags": r.list_tags()})
+            return _j({"tags": r.list_saved_tags(str(args.get("q") or ""))})
 
     return _err(f"ابزار ناشناخته: {name}")

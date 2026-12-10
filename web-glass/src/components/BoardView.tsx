@@ -37,6 +37,7 @@ const kanbanCollision: CollisionDetection = (args) => {
 const DOTS = ["var(--status-todo)", "var(--status-doing)", "#3b82f6", "#8b5cf6", "#14b8a6", "#f97316", "#ec4899"];
 
 function columnDot(col: BoardColumn, index: number): string {
+  if (col.color) return col.color;
   if (col.is_done) return "var(--status-done)";
   return DOTS[index % DOTS.length];
 }
