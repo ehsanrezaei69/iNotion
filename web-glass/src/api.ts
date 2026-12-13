@@ -199,6 +199,9 @@ export const api = {
   smsRequest: (phone: string) => req("/api/auth/sms/request", "POST", { phone }),
   smsVerify: (phone: string, code: string, name: string | null) =>
     req("/api/auth/sms/verify", "POST", { phone, code, name }),
+  /** نام نمایشی خود کاربر (بعد از ورود، از تنظیمات) */
+  setUserName: (user: string, name: string) =>
+    req<{ ok: boolean; identity: string; name: string }>("/api/users/set-name", "POST", { user, name }),
   emailRequest: (email: string, username: string | null) =>
     req("/api/auth/email/request", "POST", { email, username }),
   emailVerify: (email: string, code: string) =>

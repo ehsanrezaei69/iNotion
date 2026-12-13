@@ -74,6 +74,32 @@ def test_missing_name_keeps_challenge_for_retry(tmp_path: Path, monkeypatch: pyt
     assert c.get("/api/auth/me").json()["name"] == "کارمند تازه"
 
 
+def _sms_login(c: TestClient, cap: dict[str, str], name: str | None = None) -> int:
+    c.cookies.clear()
+    assert c.post("/api/auth/sms/request", json={"phone": EMP}).status_code == 200
+    body: dict[str, str] = {"phone": EMP, "code": cap["code"]}
+    if name is not None:
+        body["name"] = name
+    return c.post("/api/auth/sms/verify", json=body).status_code
+
+
+def test_named_user_logs_in_without_name_and_login_never_renames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, cap = _sms_app(tmp_path, monkeypatch)
+    assert _sms_login(c, cap, "نام اول") == 200
+    # ورود بعدی: نام لازم نیست
+    assert _sms_login(c, cap) == 200
+    assert c.get("/api/auth/me").json()["name"] == "نام اول"
+    # نامی که هنگام ورود فرستاده شود، نام موجود را عوض نمی‌کند
+    assert _sms_login(c, cap, "نام دیگر") == 200
+    assert c.get("/api/auth/me").json()["name"] == "نام اول"
+    # تغییر نام بعد از ورود، از تنظیمات
+    r = c.post("/api/users/set-name", json={"user": EMP, "name": "نام تازه"})
+    assert r.status_code == 200, r.text
+    assert c.get("/api/auth/me").json()["name"] == "نام تازه"
+
+
 # ── 9c: master OTP is scoped ─────────────────────────────────────────────────
 
 def test_master_otp_disabled_without_phone_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

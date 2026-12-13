@@ -8,6 +8,9 @@ import { enNum, faNum } from "../utils/fa";
 
 type Method = "sms" | "email" | "password" | "google";
 
+/** detail سرور وقتی کاربر تازه است و نام ندارد (MSG_NAME_REQUIRED در auth_routes.py) */
+const NAME_REQUIRED = "نام کامل الزامی است";
+
 /** Enter فقط وقتی کار می‌کند که دکمهٔ متناظر فعال باشد (بدون تکرار کلید و حین IME) */
 function onEnter(enabled: boolean, action: () => void) {
   return (e: KeyboardEvent<HTMLInputElement>) => {
@@ -31,6 +34,8 @@ export function AuthGate() {
   const [otp, setOtp] = useState("");
   const [name, setName] = useState("");
   const [otpSent, setOtpSent] = useState(false);
+  /* فقط اولین ورود: سرور بعد از تأیید کد می‌گوید نام لازم است */
+  const [needName, setNeedName] = useState(false);
   // ایمیل
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
@@ -68,7 +73,7 @@ export function AuthGate() {
   };
 
   const canSendOtp = !busy && phone.trim().length >= 10;
-  const canVerifyOtp = !busy && otp.trim().length >= 4;
+  const canVerifyOtp = !busy && otp.trim().length >= 4 && (!needName || Boolean(name.trim()));
   const canLoginPw = !busy && Boolean(pwEmail.trim()) && Boolean(pw);
   const canSendEmail = !busy && Boolean(email.trim());
   const canVerifyEmail = !busy && emailOtp.trim().length >= 4;
@@ -88,7 +93,16 @@ export function AuthGate() {
 
   const verifyOtp = () =>
     run(async () => {
-      await api.smsVerify(enNum(phone.trim()), enNum(otp.trim()), name.trim() || null);
+      try {
+        await api.smsVerify(enNum(phone.trim()), enNum(otp.trim()), needName ? name.trim() || null : null);
+      } catch (e) {
+        /* کد درست است ولی حساب تازه است: فیلد نام را نشان بده؛ کد هنوز معتبر است */
+        if (e instanceof ApiError && e.status === 400 && e.detail === NAME_REQUIRED) {
+          setNeedName(true);
+          return;
+        }
+        throw e;
+      }
       await afterLogin();
     });
 
@@ -206,17 +220,26 @@ export function AuthGate() {
                     autoFocus
                   />
                 </label>
-                <label className="field">
-                  <span className="field-label">نام و نام خانوادگی (بار اول)</span>
-                  <input
-                    className="input"
-                    type="text"
-                    placeholder="نام شما"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    onKeyDown={onEnter(canVerifyOtp, () => void verifyOtp())}
-                  />
-                </label>
+                {needName && (
+                  <>
+                    <p className="auth-sent" role="status">
+                      اولین ورود شماست؛ نام و نام خانوادگی خود را وارد کنید.
+                    </p>
+                    <label className="field">
+                      <span className="field-label">نام و نام خانوادگی</span>
+                      <input
+                        className="input"
+                        type="text"
+                        placeholder="نام شما"
+                        maxLength={120}
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        onKeyDown={onEnter(canVerifyOtp, () => void verifyOtp())}
+                        autoFocus
+                      />
+                    </label>
+                  </>
+                )}
                 <button
                   className="btn btn-primary btn-full"
                   disabled={!canVerifyOtp}
@@ -230,6 +253,8 @@ export function AuthGate() {
                   onClick={() => {
                     setOtpSent(false);
                     setOtp("");
+                    setNeedName(false);
+                    setName("");
                     setError("");
                   }}
                 >

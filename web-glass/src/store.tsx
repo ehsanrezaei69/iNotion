@@ -99,6 +99,8 @@ interface AppActions {
   loadStats: () => Promise<void>;
   reloadSettings: () => Promise<void>;
   afterLogin: () => Promise<void>;
+  /** پروفایل (/api/auth/me) را دوباره بخوان؛ مثلاً بعد از تغییر نام */
+  refreshMe: () => Promise<void>;
   retryConnection: () => Promise<void>;
   /** آیا کاربر روی این برد اجازهٔ نوشتن دارد؟ (برد ناشناخته/بدون role → بله) */
   canEditBoard: (boardId?: number | null) => boolean;
@@ -435,6 +437,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const refreshMe = useCallback(async () => {
+    const d = await api.me();
+    setMe(d);
+    setIsAdmin(Boolean(d.is_admin));
+  }, []);
+
   const afterLogin = useCallback(async () => {
     loggedInRef.current = true;
     setLoggedIn(true);
@@ -687,7 +695,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toggleTheme, toggleDensity, setBg, setAccent, setAgentOpen, setAiProvider, setAiPersist,
       openTask, openNewTask, closeTaskModal, setNewBoardOpen, setShareOpen,
       setSettingsOpen, setPaletteOpen, setMobileBoardsOpen, setKanbanTab, setAttCache, setIsAdmin,
-      loadInbox, loadStats, reloadSettings, afterLogin, setTasks, retryConnection, canEditBoard,
+      loadInbox, loadStats, reloadSettings, afterLogin, refreshMe, setTasks, retryConnection, canEditBoard,
     }),
     [
       booted, loggedIn, me, isAdmin, boards, columns, currentBoardId, view, tasks, filters, tags,
@@ -696,7 +704,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       netDown, retrying, authNotice, bootError, readOnly,
       toast, setView, setBoard, setFilters, clearFilters, refresh, refreshBoards, reloadColumns,
       toggleTheme, toggleDensity, setBg, setAccent, setAgentOpen, openTask, openNewTask, closeTaskModal,
-      loadInbox, loadStats, reloadSettings, afterLogin, retryConnection, canEditBoard,
+      loadInbox, loadStats, reloadSettings, afterLogin, refreshMe, retryConnection, canEditBoard,
     ],
   );
 

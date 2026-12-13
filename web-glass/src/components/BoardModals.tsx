@@ -310,17 +310,36 @@ const ACCENT_OPTIONS: { id: string; label: string; swatch: string }[] = [
 export function SettingsModal() {
   const {
     settingsOpen, setSettingsOpen, aiProvider, setAiProvider, aiPersist,
-    toggleTheme, toast, me, bg, setBg, accent, setAccent,
+    toggleTheme, toast, me, bg, setBg, accent, setAccent, refreshMe,
   } = useApp();
   const [provider, setProvider] = useState(aiProvider);
+  const [displayName, setDisplayName] = useState(me?.name || "");
 
   useEffect(() => {
     if (settingsOpen) setProvider(aiProvider);
   }, [settingsOpen, aiProvider]);
 
+  useEffect(() => {
+    if (settingsOpen) setDisplayName(me?.name || "");
+  }, [settingsOpen, me?.name]);
+
   if (!settingsOpen) return null;
 
   const save = async () => {
+    const newName = displayName.trim();
+    if (me?.logged_in && newName !== (me.name || "").trim()) {
+      if (!newName) {
+        toast("نام نمی‌تواند خالی باشد", "error");
+        return;
+      }
+      try {
+        await api.setUserName(me.identity || me.phone || me.email || "", newName);
+        await refreshMe();
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "نام ذخیره نشد", "error");
+        return;
+      }
+    }
     if (aiPersist) {
       try {
         const d = await api.patchUserSettings({ ai_provider: provider });
@@ -347,6 +366,19 @@ export function SettingsModal() {
           </button>
         </div>
         <div className="modal-body">
+          {me?.logged_in && (
+            <label className="field">
+              <span className="field-label">نام نمایشی</span>
+              <input
+                className="input"
+                type="text"
+                maxLength={120}
+                placeholder="نام و نام خانوادگی"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+              />
+            </label>
+          )}
           <span className="field-label">مدل هوش مصنوعی دستیار</span>
           <div className="model-picker">
             <button

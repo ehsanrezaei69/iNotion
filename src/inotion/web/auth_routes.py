@@ -37,6 +37,8 @@ MSG_TOO_MANY = "تعداد درخواست‌ها زیاد است؛ چند دقی
 MSG_OTP_LOCKED = "تعداد تلاش بیش از حد است؛ کد جدید بگیرید"
 MSG_SMS_FAILED = "ارسال پیامک ناموفق بود؛ کمی بعد دوباره تلاش کنید"
 MSG_EMAIL_FAILED = "ارسال ایمیل ناموفق بود؛ کمی بعد دوباره تلاش کنید"
+# فرانت (web-glass/AuthGate) با همین متن تشخیص می‌دهد که باید فیلد نام را نشان دهد.
+MSG_NAME_REQUIRED = "نام کامل الزامی است"
 OTP_MAX_ATTEMPTS = 5
 
 # (limit, window_seconds)
@@ -421,12 +423,18 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
     code = normalize_otp_code(body.code)
     name_in = (body.name or "").strip() or None
 
-    def _require_name(r: Repository) -> None:
-        # قبل از پاک کردن چالش؛ وگرنه تلاش دوباره با نام «no code» می‌گیرد.
+    def _signup_name(r: Repository) -> str | None:
+        """نام فقط در اولین ورود ثبت می‌شود؛ کاربر نام‌دار با ورود نامش عوض نمی‌شود
+        (تغییر نام بعد از ورود، از تنظیمات است).
+
+        قبل از پاک کردن چالش صدا زده می‌شود؛ وگرنه تلاش دوباره با نام «no code» می‌گیرد.
+        """
         existing = r.get_user_by_email(phone)
-        has_name = bool(existing and (existing.get("name") or "").strip())
-        if not has_name and not name_in:
-            raise HTTPException(status_code=400, detail="نام کامل الزامی است")
+        if existing and (existing.get("name") or "").strip():
+            return None
+        if not name_in:
+            raise HTTPException(status_code=400, detail=MSG_NAME_REQUIRED)
+        return name_in
 
     def _verify() -> str | None:
         master = settings_web.master_otp_code()
@@ -438,15 +446,15 @@ def sms_verify_otp(request: Request, body: SmsOtpVerifyBody) -> dict[str, Any]:
                 and hmac.compare_digest(code.encode("utf-8"), master.encode("utf-8"))
                 and _master_otp_allowed(phone)
             ):
-                _require_name(r)
+                new_name = _signup_name(r)
                 r.delete_otp_challenge(phone)
-                r.upsert_user_phone(phone, name=name_in)
+                r.upsert_user_phone(phone, name=new_name)
                 user = r.get_user_by_login(phone)
                 return str(user["email"]) if user else phone
             _check_challenge(r, phone, code)
-            _require_name(r)
+            new_name = _signup_name(r)
             r.delete_otp_challenge(phone)
-            r.upsert_user_phone(phone, name=name_in)
+            r.upsert_user_phone(phone, name=new_name)
             return None
         finally:
             r.close()

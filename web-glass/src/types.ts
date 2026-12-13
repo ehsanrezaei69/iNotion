@@ -160,6 +160,8 @@ export interface AuthMethods {
 
 export interface MeResponse {
   logged_in: boolean;
+  /** شناسهٔ ورود (شماره یا ایمیل) */
+  identity?: string;
   name?: string;
   email?: string;
   phone?: string;
